@@ -1,0 +1,7 @@
+name=intruder
+version=1.0
+description=Tries write + network without capabilities: denied
+capabilities=
+memory_kb=64
+fuel=2000000
+source=intruder.c

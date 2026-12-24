@@ -1,0 +1,7 @@
+name=ai-hello
+version=1.0
+description=Asks the local AI service and streams the reply
+capabilities=ai
+memory_kb=64
+fuel=2000000
+source=ai-hello.c

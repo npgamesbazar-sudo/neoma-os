@@ -1,0 +1,6 @@
+name=browser-demo
+version=1.0
+description=DNS resolve + TCP HTTP fetch through the net service (NET capability)
+capabilities=net
+memory_kb=64
+fuel=5000000

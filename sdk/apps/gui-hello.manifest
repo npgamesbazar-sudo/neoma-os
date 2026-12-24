@@ -1,0 +1,6 @@
+name=gui-hello
+version=1.0
+description=Graphical WASM app: kernel-owned window, draw commands, image, mouse/key events
+capabilities=gui
+memory_kb=64
+fuel=5000000

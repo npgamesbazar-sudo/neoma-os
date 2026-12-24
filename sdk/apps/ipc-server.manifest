@@ -1,0 +1,7 @@
+name=ipc-server
+version=1.0
+description=IPC echo server: replies pong, quit ends it
+capabilities=ipc
+memory_kb=64
+fuel=2000000
+source=ipc-server.c

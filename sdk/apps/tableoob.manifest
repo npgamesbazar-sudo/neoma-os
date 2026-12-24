@@ -1,0 +1,7 @@
+name=tableoob
+version=1.0
+description=Security fixture: table index out of bounds traps
+capabilities=
+memory_kb=64
+fuel=2000000
+source=tableoob

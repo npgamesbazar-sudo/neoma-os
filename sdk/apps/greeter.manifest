@@ -1,0 +1,7 @@
+name=greeter
+version=1.0
+description=Interactive Hello World: asks your name
+capabilities=input
+memory_kb=64
+fuel=2000000
+source=greeter.c

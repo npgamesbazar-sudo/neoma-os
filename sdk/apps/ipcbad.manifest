@@ -1,0 +1,7 @@
+name=ipcbad
+version=1.0
+description=IPC security fixture: oversized, dead endpoint, queue full
+capabilities=ipc
+memory_kb=64
+fuel=2000000
+source=ipcbad.c

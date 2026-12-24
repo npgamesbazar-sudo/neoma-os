@@ -1,0 +1,7 @@
+name=input-demo
+version=1.0
+description=Echoes input lines uppercased until quit
+capabilities=input
+memory_kb=64
+fuel=2000000
+source=input-demo.c

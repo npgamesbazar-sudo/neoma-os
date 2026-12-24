@@ -1,0 +1,11 @@
+name=corrupt
+version=1.0
+description=Truncated/bit-flipped fixture: validation must reject it
+file=corrupt.noem
+params=159616
+context=64
+vocab=85
+d_model=64
+layers=3
+heads=4
+memory_kb=683

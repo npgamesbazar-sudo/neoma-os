@@ -1,0 +1,11 @@
+name=noema-tiny
+version=1.0
+description=Tiny char transformer trained on the Noema corpus
+file=noema-tiny.noem
+params=159616
+context=64
+vocab=85
+d_model=64
+layers=3
+heads=4
+memory_kb=683

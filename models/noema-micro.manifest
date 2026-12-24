@@ -1,0 +1,11 @@
+name=noema-micro
+version=1.0
+description=Tiny char transformer trained on the Noema corpus
+file=noema-micro.noem
+params=63792
+context=64
+vocab=85
+d_model=48
+layers=2
+heads=4
+memory_kb=582

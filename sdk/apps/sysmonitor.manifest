@@ -1,0 +1,7 @@
+name=sysmonitor
+version=1.0
+description=Samples pid, uptime, fuel, memory pages
+capabilities=read
+memory_kb=64
+fuel=2000000
+source=sysmonitor.c

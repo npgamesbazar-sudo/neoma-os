@@ -1,0 +1,7 @@
+name=memhog
+version=1.0
+description=Exceeds its memory limit: grow denied, store traps
+capabilities=
+memory_kb=64
+fuel=2000000
+source=memhog.c

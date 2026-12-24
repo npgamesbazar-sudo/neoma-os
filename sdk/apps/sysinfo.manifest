@@ -1,0 +1,7 @@
+name=sysinfo
+version=1.0
+description=Exercises pid, time, object read, sleep, fuel
+capabilities=read
+memory_kb=64
+fuel=2000000
+source=sysinfo.c

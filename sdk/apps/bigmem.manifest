@@ -1,0 +1,7 @@
+name=bigmem
+version=1.0
+description=Multi-page memory: grow to 256 KiB and verify
+capabilities=
+memory_kb=256
+fuel=2000000
+source=bigmem.c

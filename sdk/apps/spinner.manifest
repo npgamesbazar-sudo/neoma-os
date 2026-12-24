@@ -1,0 +1,7 @@
+name=spinner
+version=1.0
+description=Infinite loop: fuel exhaustion / stop demo
+capabilities=
+memory_kb=64
+fuel=2000000
+source=spinner.c

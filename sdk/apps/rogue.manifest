@@ -1,0 +1,7 @@
+name=rogue
+version=1.0
+description=Imports a non-existent host function: rejected at load
+capabilities=
+memory_kb=64
+fuel=2000000
+source=rogue.c

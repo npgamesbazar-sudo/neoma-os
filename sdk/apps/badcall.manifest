@@ -1,0 +1,7 @@
+name=badcall
+version=1.0
+description=Security fixture: indirect call signature mismatch traps
+capabilities=
+memory_kb=64
+fuel=2000000
+source=badcall

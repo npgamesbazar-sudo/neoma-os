@@ -1,0 +1,7 @@
+name=invalid
+version=1.0
+description=Corrupt module bytes: rejected by the validator
+capabilities=
+memory_kb=64
+fuel=2000000
+source=invalid

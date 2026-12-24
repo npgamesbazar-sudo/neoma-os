@@ -1,0 +1,7 @@
+name=calculator
+version=1.0
+description=Expression calculator via function table
+capabilities=input
+memory_kb=64
+fuel=2000000
+source=calculator.c

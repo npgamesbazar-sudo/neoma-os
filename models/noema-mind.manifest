@@ -1,0 +1,12 @@
+name=noema-mind
+version=1.0
+description=BPE transformer trained on the Noema corpus
+file=noema-mind.noem
+params=629280
+context=192
+vocab=768
+tokenizer=bpe
+d_model=112
+layers=4
+heads=4
+memory_kb=1163

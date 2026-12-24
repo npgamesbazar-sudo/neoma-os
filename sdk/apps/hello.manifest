@@ -1,0 +1,7 @@
+name=hello
+version=1.0
+description=Hello World: print + recursive fib
+capabilities=
+memory_kb=64
+fuel=2000000
+source=hello.c
