@@ -75,27 +75,39 @@ void pci_print(void){
 #define ATA_CTL 0x3F6
 static char ata_model_str[44];
 static u32 ata_sector_count;
-/* Poll budgets are generous: under emulation on a loaded host a cache
- * flush can take far longer than 200k port reads, and a spurious
- * timeout here fails diagnostics/installer mid-transfer (seen in CI). */
+/* Waits are bounded by wall time (5s of 100Hz ticks), not just poll
+ * count: under emulation on a loaded host a cache flush (host fsync)
+ * can outlast millions of port reads, and a spurious timeout here
+ * fails diagnostics/installer mid-transfer (seen in CI). The poll
+ * cap still bounds the wait if ticks are not advancing yet (early
+ * boot, interrupts off). */
+#define ATA_WAIT_TICKS 500
+#define ATA_WAIT_POLLS 5000000
 static int ata_wait_bsy(void){
-    for(int i=0;i<2000000;i++){
+    u32 deadline=ticks+ATA_WAIT_TICKS;
+    for(int i=0;i<ATA_WAIT_POLLS;i++){
         u8 s=inb(ATA_IO+7);
         if(s==0xFF) return -1;              /* floating bus: no drive */
         if(!(s&0x80)) return 0;
+        if((i&4095)==4095&&(int)(ticks-deadline)>=0) break;
     }
     return -1;
 }
 static int ata_wait_drq(void){
-    for(int i=0;i<2000000;i++){
+    u32 deadline=ticks+ATA_WAIT_TICKS;
+    for(int i=0;i<ATA_WAIT_POLLS;i++){
         u8 s=inb(ATA_IO+7);
         if(s==0xFF) return -1;              /* floating bus: no drive */
-        if(s&0x80) continue;                /* BSY: ERR/DRQ not valid yet;
+        if(s&0x80){                         /* BSY: ERR/DRQ not valid yet;
                                                a stale ERR latched by the
                                                previous command (e.g. FLUSH)
                                                must not fail this transfer */
+            if((i&4095)==4095&&(int)(ticks-deadline)>=0) break;
+            continue;
+        }
         if(s&0x01) return -1;               /* ERR */
         if(s&0x08) return 0;                /* DRQ set */
+        if((i&4095)==4095&&(int)(ticks-deadline)>=0) break;
     }
     return -1;
 }
@@ -136,27 +148,41 @@ static int ata_xfer_drive(int drive,u32 lba,u8 count,void*buf,int write){
     u16 *p=(u16*)buf;
     for(int s=0;s<count;s++){
         u32 cur=lba+(u32)s;
-        if(ata_wait_bsy()!=0) return -1;
-        outb(ATA_IO+6,(u8)((drive?0xF0:0xE0)|((cur>>24)&0x0F)));
-        for(int i=0;i<4;i++) (void)inb(ATA_CTL);
-        outb(ATA_IO+2,1);
-        outb(ATA_IO+3,(u8)cur);
-        outb(ATA_IO+4,(u8)(cur>>8));
-        outb(ATA_IO+5,(u8)(cur>>16));
-        outb(ATA_IO+7,write?0x30:0x20);
-        for(int i=0;i<4;i++) (void)inb(ATA_CTL);  /* 400ns: let BSY assert
-                                                     before polling status */
-        if(ata_wait_drq()!=0) return -1;
-        for(int i=0;i<256;i++){
-            if(write) outw(ATA_IO,p[s*256+i]);
-            else p[s*256+i]=inw(ATA_IO);
+        int ok=0;
+        /* One retry per sector: transfers are idempotent (same LBA,
+         * same data), and a transient ERR/timeout under emulation
+         * must not abort a 32768-sector installer clone (seen in CI). */
+        for(int attempt=0;attempt<2&&!ok;attempt++){
+            if(ata_wait_bsy()!=0) continue;
+            outb(ATA_IO+6,(u8)((drive?0xF0:0xE0)|((cur>>24)&0x0F)));
+            for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+            outb(ATA_IO+2,1);
+            outb(ATA_IO+3,(u8)cur);
+            outb(ATA_IO+4,(u8)(cur>>8));
+            outb(ATA_IO+5,(u8)(cur>>16));
+            outb(ATA_IO+7,write?0x30:0x20);
+            for(int i=0;i<4;i++) (void)inb(ATA_CTL);  /* 400ns: let BSY
+                                                         assert before
+                                                         polling status */
+            if(ata_wait_drq()!=0) continue;
+            for(int i=0;i<256;i++){
+                if(write) outw(ATA_IO,p[s*256+i]);
+                else p[s*256+i]=inw(ATA_IO);
+            }
+            for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+            ok=1;
         }
-        for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+        if(!ok) return -1;
     }
     if(write){
-        if(ata_wait_bsy()!=0) return -1;
-        outb(ATA_IO+7,0xE7);                /* FLUSH CACHE */
-        if(ata_wait_bsy()!=0) return -1;
+        int ok=0;
+        for(int attempt=0;attempt<2&&!ok;attempt++){
+            if(ata_wait_bsy()!=0) continue;
+            outb(ATA_IO+7,0xE7);            /* FLUSH CACHE */
+            for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+            ok=ata_wait_bsy()==0;
+        }
+        if(!ok) return -1;
     }
     return 0;
 }
