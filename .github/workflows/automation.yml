@@ -104,7 +104,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload images as workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: noema-images
           path: |
@@ -149,7 +149,7 @@ jobs:
 
       - name: Upload boot screenshot
         if: always() && matrix.suite == 'main'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: boot-screenshot
           path: screenshot.png
