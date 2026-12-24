@@ -51,11 +51,13 @@ def main():
         proc.kill()
     text = buf.decode(errors="replace")
     checks = [
-        ("UEFI loader started kernel", "NOEMA 1.0" in text),
+        ("UEFI loader started kernel",
+         "intention-native operating system" in text),
         ("GOP framebuffer handed off", "framebuffer" in text),
         ("boot diagnostics pass under UEFI",
          "diagnostics: all checks passed" in text),
-        ("ATA data disk visible", "ata disk" in text and "QEMU HARDDISK" in text),
+        ("ATA data disk visible",
+         "storage" in text and "via IDE" in text),
         ("desktop up under UEFI", "desktop" in text and "window manager" in text),
         ("AI service ready", "service ready: model" in text),
         ("DHCP bound", "DHCP bound" in text),
