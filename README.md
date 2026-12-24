@@ -4,7 +4,9 @@
 intention, and the system plans it in the open, checks permissions, and acts —
 inside boundaries you can see, grant, expire, and revoke.
 
-![Noema desktop](screenshot.png)
+**Website & live demo:** https://npgamesbazar-sudo.github.io/neoma-os/
+(boot Noema in your browser; screenshots and the full story are there)
+
 
 Noema is a from-scratch OS: its own two-stage BIOS bootloader, its own
 32-bit kernel (~356 KB; models live in a disk model store), native graphical desktop
