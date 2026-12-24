@@ -1,0 +1,337 @@
+# Noema OS - full GitHub automation in one workflow.
+#
+# What runs when:
+#   push to main / pull request / tag v*
+#       build -> QEMU test matrix (main, UEFI, hardware) + release suite
+#   push to main (or manual run on main)
+#       GitHub Pages deploy: website from docs/ with a freshly built
+#       disk image injected, so the live web demo always boots the
+#       current main. First run also enables Pages for the repo.
+#   tag v* (or manual run with a version input)
+#       GitHub Release: deterministic tarball (tools/release.py),
+#       noema.img, esp.img, SHA256SUMS, auto-generated notes.
+#   nightly schedule (02:17 UTC) / manual run
+#       parser fuzzing campaign (TLS + WASM, ASan/UBSan) on top of CI.
+#   weekly schedule (Mon 03:41 UTC) / manual run with run_codeql
+#       CodeQL analysis of the C codebase (manual build mode).
+#   pull request
+#       dependency review of any Actions/dependency changes.
+#
+# Optional secret: NOEMA_UPDATE_KEY_PEM
+#   Ed25519 private key (PEM) for signed updates. If set, release/CI
+#   images embed its public half, so one trust root signs updates for
+#   every published build. If unset, each build mints an ephemeral key
+#   and its update channel is effectively per-build. Never commit it.
+#
+# See AUTOMATION.md for the map, settings checklist, and limits.
+
+name: Noema automation
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 2 * * *"    # nightly: CI + fuzzing
+    - cron: "41 3 * * 1"    # weekly (Mon): CodeQL
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to publish (e.g. v1.2). Leave empty for CI + Pages only."
+        required: false
+        type: string
+      run_codeql:
+        description: "Also run CodeQL analysis"
+        required: false
+        type: boolean
+        default: false
+
+# Least privilege by default; jobs that publish elevate their own token.
+permissions:
+  contents: read
+
+concurrency:
+  group: noema-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------- build
+  build:
+    name: Build disk + UEFI images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-noema
+
+      - name: Sanity - Python tools compile, no signing key tracked
+        run: |
+          python3 -m compileall -q tools
+          if git ls-files | grep -qx 'build/update_key.pem'; then
+            echo "::error::build/update_key.pem must never be committed"
+            exit 1
+          fi
+
+      - name: Install update-signing key from secret (if configured)
+        env:
+          NOEMA_UPDATE_KEY_PEM: ${{ secrets.NOEMA_UPDATE_KEY_PEM }}
+        run: |
+          if [ -n "$NOEMA_UPDATE_KEY_PEM" ]; then
+            mkdir -p build
+            printf '%s\n' "$NOEMA_UPDATE_KEY_PEM" > build/update_key.pem
+            chmod 600 build/update_key.pem
+            echo "Using NOEMA_UPDATE_KEY_PEM secret as the update trust root."
+          else
+            echo "::notice::NOEMA_UPDATE_KEY_PEM not set - this build mints an ephemeral update key (see AUTOMATION.md)."
+          fi
+
+      - name: Build Noema (BIOS disk image + UEFI ESP)
+        run: |
+          make -j"$(nproc)"
+          make esp.img
+          ls -lh noema.img esp.img build/kernel.bin
+          sha256sum noema.img esp.img build/kernel.bin | tee SHA256SUMS
+          {
+            echo "### Noema build ${{ github.sha }}"
+            echo ""
+            echo "| artifact | bytes |"
+            echo "| --- | ---: |"
+            for f in noema.img esp.img build/kernel.bin; do
+              echo "| $f | $(stat -c%s "$f") |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload images as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noema-images
+          path: |
+            noema.img
+            esp.img
+            SHA256SUMS
+          retention-days: 30
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- tests
+  test:
+    name: QEMU suite (${{ matrix.suite }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: main
+            script: tools/test_qemu.py
+          - suite: uefi
+            script: tools/test_uefi.py
+          - suite: hardware
+            script: tools/test_hw.py
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built images
+        uses: actions/download-artifact@v4
+        with:
+          name: noema-images
+
+      - name: Install QEMU + OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf python3-pil openssl
+
+      - name: Run ${{ matrix.suite }} suite against the built image
+        run: python3 ${{ matrix.script }}
+
+      - name: Upload boot screenshot
+        if: always() && matrix.suite == 'main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-screenshot
+          path: screenshot.png
+          retention-days: 30
+          if-no-files-found: ignore
+
+  test-release:
+    name: QEMU suite (installer + signed updates)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-noema
+      # This suite signs update bundles with build/update_key.pem, so it
+      # must build its own image (the private key is never an artifact).
+      - name: Build and run release suite
+        run: |
+          make -j"$(nproc)"
+          make esp.img
+          python3 tools/test_release.py
+
+  # ---------------------------------------------------------------- pages
+  pages:
+    name: Deploy website + live demo to GitHub Pages
+    needs: build
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download freshly built disk image
+        uses: actions/download-artifact@v4
+        with:
+          name: noema-images
+
+      - name: Assemble site with current-main demo image
+        run: |
+          mkdir -p _site
+          cp -r docs/. _site/
+          gzip -9 -c noema.img | base64 -w0 > _site/noema.img.gz.b64
+          echo "demo image: $(stat -c%s _site/noema.img.gz.b64) base64 bytes"
+          ls -lh _site
+
+      # enablement: true turns Pages on for the repo on first run,
+      # so no manual Settings -> Pages step is needed.
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # -------------------------------------------------------------- release
+  release:
+    name: Publish GitHub Release
+    needs: [build, test, test-release]
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.version != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-noema
+
+      - name: Download tested images
+        uses: actions/download-artifact@v4
+        with:
+          name: noema-images
+
+      - name: Package deterministic release tarball
+        id: pkg
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then VERSION="${GITHUB_REF_NAME}"; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # Tarball carries real binaries, not their .b64 transport copies.
+          find . -name '*.b64' -not -path './.git/*' -print -delete
+          python3 tools/release.py "$VERSION" "noema-os-$VERSION.tar.gz"
+          sha256sum "noema-os-$VERSION.tar.gz" noema.img esp.img \
+            | tee SHA256SUMS-release.txt
+          ls -lh "noema-os-$VERSION.tar.gz"
+
+      - name: Create GitHub Release with assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.version }}
+          name: Noema OS ${{ steps.pkg.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            noema-os-${{ steps.pkg.outputs.version }}.tar.gz
+            noema.img
+            esp.img
+            SHA256SUMS-release.txt
+          body: |
+            ## Noema OS ${{ steps.pkg.outputs.version }}
+
+            Intention-native, capability-secured operating system,
+            built and QEMU-tested by GitHub Actions from this commit.
+
+            - `noema.img` - 16 MiB bootable BIOS disk image
+              (`qemu-system-x86_64 -drive file=noema.img,format=raw,if=ide,index=0 -boot c -m 256`)
+            - `esp.img` - UEFI ESP (BOOTX64.EFI), boot alongside `noema.img`
+            - `noema-os-${{ steps.pkg.outputs.version }}.tar.gz` - full source +
+              images with a SHA-256 release manifest inside
+            - Live in-browser demo: https://npgamesbazar-sudo.github.io/neoma-os/
+
+            Verify downloads against `SHA256SUMS-release.txt`.
+
+  # ----------------------------------------------------------------- fuzz
+  fuzz:
+    name: Parser fuzzing (TLS + WASM)
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-noema
+      - name: Fuzz TLS flights, Ed25519 forgeries, WASM modules
+        run: python3 tools/fuzz_parsers.py 4000 1200
+
+  # --------------------------------------------------------------- codeql
+  codeql:
+    name: CodeQL (C/C++)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '41 3 * * 1') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_codeql)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-noema
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: c-cpp
+          build-mode: manual
+      - name: Build under CodeQL tracing
+        run: |
+          make -j"$(nproc)"
+          make esp.img
+      - name: Analyze
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:c-cpp"
+
+  # ---------------------------------------------------- dependency review
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          comment-summary-in-pr: on-failure
