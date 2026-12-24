@@ -75,8 +75,11 @@ void pci_print(void){
 #define ATA_CTL 0x3F6
 static char ata_model_str[44];
 static u32 ata_sector_count;
+/* Poll budgets are generous: under emulation on a loaded host a cache
+ * flush can take far longer than 200k port reads, and a spurious
+ * timeout here fails diagnostics/installer mid-transfer (seen in CI). */
 static int ata_wait_bsy(void){
-    for(int i=0;i<200000;i++){
+    for(int i=0;i<2000000;i++){
         u8 s=inb(ATA_IO+7);
         if(s==0xFF) return -1;              /* floating bus: no drive */
         if(!(s&0x80)) return 0;
@@ -84,10 +87,15 @@ static int ata_wait_bsy(void){
     return -1;
 }
 static int ata_wait_drq(void){
-    for(int i=0;i<200000;i++){
+    for(int i=0;i<2000000;i++){
         u8 s=inb(ATA_IO+7);
+        if(s==0xFF) return -1;              /* floating bus: no drive */
+        if(s&0x80) continue;                /* BSY: ERR/DRQ not valid yet;
+                                               a stale ERR latched by the
+                                               previous command (e.g. FLUSH)
+                                               must not fail this transfer */
         if(s&0x01) return -1;               /* ERR */
-        if(!(s&0x80)&&(s&0x08)) return 0;   /* not BSY, DRQ set */
+        if(s&0x08) return 0;                /* DRQ set */
     }
     return -1;
 }
@@ -100,6 +108,7 @@ int ata_init(void){
     if(ata_wait_bsy()!=0) return storage_init();
     outb(ATA_IO+2,0); outb(ATA_IO+3,0); outb(ATA_IO+4,0); outb(ATA_IO+5,0);
     outb(ATA_IO+7,0xEC);                    /* IDENTIFY */
+    for(int i=0;i<4;i++) (void)inb(ATA_CTL);
     if(inb(ATA_IO+7)==0) return storage_init();
     if(ata_wait_drq()!=0) return storage_init();
     u16 id[256];
@@ -135,6 +144,8 @@ static int ata_xfer_drive(int drive,u32 lba,u8 count,void*buf,int write){
         outb(ATA_IO+4,(u8)(cur>>8));
         outb(ATA_IO+5,(u8)(cur>>16));
         outb(ATA_IO+7,write?0x30:0x20);
+        for(int i=0;i<4;i++) (void)inb(ATA_CTL);  /* 400ns: let BSY assert
+                                                     before polling status */
         if(ata_wait_drq()!=0) return -1;
         for(int i=0;i<256;i++){
             if(write) outw(ATA_IO,p[s*256+i]);
@@ -179,6 +190,7 @@ u32 ata_slave_sectors(void){
     if(ata_wait_bsy()!=0) return 0;
     outb(ATA_IO+2,0); outb(ATA_IO+3,0); outb(ATA_IO+4,0); outb(ATA_IO+5,0);
     outb(ATA_IO+7,0xEC);
+    for(int i=0;i<4;i++) (void)inb(ATA_CTL);
     if(inb(ATA_IO+7)==0) return 0;
     if(ata_wait_drq()!=0) return 0;
     u16 id[256];
