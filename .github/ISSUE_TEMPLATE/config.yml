@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Live web demo
+    url: https://npgamesbazar-sudo.github.io/neoma-os/
+    about: Boot Noema in your browser before filing - some limits are web-build only.
+  - name: Architecture and audit docs
+    url: https://github.com/npgamesbazar-sudo/neoma-os/tree/main/docs
+    about: Design, security boundaries, and honestly stated limits.

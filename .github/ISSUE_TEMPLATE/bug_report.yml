@@ -1,0 +1,46 @@
+name: Bug report
+description: Something in Noema OS does not work as it should
+title: "[bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Noema. The fastest path to a fix is a boot
+        log: run `make run-headless` (or boot the web demo) and paste
+        the serial output around the failure.
+  - type: input
+    id: version
+    attributes:
+      label: Noema version / commit
+      description: e.g. v1.1, or the commit SHA, or "web demo"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did it happen?
+      options:
+        - QEMU (BIOS)
+        - QEMU (UEFI / OVMF)
+        - Web demo (v86 in browser)
+        - Real hardware
+        - Build system (make / tools)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Serial log / error output
+      render: text
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. boot  2. type `...`  3. ..."

@@ -1,0 +1,28 @@
+name: Set up Noema build environment
+description: >
+  Install the freestanding x86 toolchain, clang/lld (WASM apps + UEFI
+  loader), QEMU + OVMF for the test suites, and restore the binary
+  assets that are stored base64-encoded (*.b64) in this repository.
+
+runs:
+  using: composite
+  steps:
+    - name: Install toolchain and QEMU
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          gcc-multilib clang lld make python3 python3-pil openssl \
+          qemu-system-x86 ovmf
+        gcc --version | head -1
+        clang --version | head -1
+        qemu-system-x86_64 --version | head -1
+
+    - name: Restore base64-encoded binary assets
+      shell: bash
+      run: |
+        if [ -f tools/unpack_binaries.py ]; then
+          python3 tools/unpack_binaries.py
+        else
+          echo "no tools/unpack_binaries.py - binaries already present"
+        fi

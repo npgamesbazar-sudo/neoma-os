@@ -1,0 +1,16 @@
+# Dependabot: keep the GitHub Actions used by automation.yml current.
+# (Noema itself has no package-manager dependencies - it is freestanding
+# C/assembly plus Python build tools, by design.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+    labels:
+      - dependencies
+      - ci

@@ -1,0 +1,38 @@
+name: Feature request
+description: Propose a capability, app, driver, or design change
+title: "[feature] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should Noema do that it cannot do today?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why does it matter?
+      description: Who benefits, and what does it unlock?
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Permission boundary
+      description: >
+        Noema is capability-secured: which capabilities would this need
+        (READ / WRITE / EXEC / NET / AI / ...), who grants them, and
+        what gets audited? "The AI just does it" is not an answer here.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Kernel / scheduler / memory
+        - GUI / desktop / apps
+        - Networking / TLS / browser
+        - AI service / models / plans
+        - WASM runtime / SDK
+        - Storage / installer / updates
+        - Drivers / hardware
+        - Docs / website
+        - Other
