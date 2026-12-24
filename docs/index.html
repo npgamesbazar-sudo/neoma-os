@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noema OS 1.0 — running in your browser</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: #05070d; color: #d7e3f4;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 20px 14px 28px;
+    background-image: radial-gradient(900px 500px at 50% -10%, #10203d 0%, #05070d 60%);
+  }
+  h1 { font-size: 20px; font-weight: 650; margin: 4px 0 2px; letter-spacing: .02em; }
+  h1 .orbit { color: #37e0d4; }
+  .sub { color: #8fa3bf; font-size: 13.5px; margin: 0 0 14px; text-align: center; }
+  #wrap {
+    width: min(1024px, 100%); border: 1px solid #1d3a5f; border-radius: 12px;
+    overflow: hidden; background: #000; box-shadow: 0 18px 60px rgba(0,0,0,.55),
+      0 0 0 1px rgba(55,224,212,.08), 0 0 42px rgba(55,224,212,.07);
+  }
+  #screen_container { width: 100%; aspect-ratio: 4 / 3; background: #000; cursor: pointer; }
+  #screen_container canvas { width: 100% !important; height: 100% !important; display: block; }
+  #screen_container div { font: 14px/1.35 ui-monospace, monospace; color: #cfe; padding: 8px; }
+  .bar {
+    width: min(1024px, 100%); display: flex; flex-wrap: wrap; gap: 8px;
+    align-items: center; margin-top: 12px;
+  }
+  #status { flex: 1 1 260px; font-size: 13.5px; color: #9fd8d2; min-height: 20px; }
+  button {
+    background: #0d1b30; color: #d7e3f4; border: 1px solid #24507e;
+    border-radius: 8px; padding: 8px 14px; font-size: 13.5px; cursor: pointer;
+  }
+  button:hover { background: #123058; border-color: #37e0d4; }
+  .notes {
+    width: min(1024px, 100%); margin-top: 14px; font-size: 13px; line-height: 1.55;
+    color: #8fa3bf; border-top: 1px solid #14263f; padding-top: 12px;
+  }
+  .notes b { color: #c9d9ef; font-weight: 600; }
+  code { color: #9fd8d2; font-family: ui-monospace, monospace; font-size: 12.5px; }
+</style>
+</head>
+<body>
+  <h1><span class="orbit">◉</span> Noema OS 1.0</h1>
+  <p class="sub">The real operating system, booting in your browser via the v86 x86 emulator. No install, nothing leaves your device.</p>
+
+  <div id="wrap">
+    <div id="screen_container">
+      <div style="white-space: pre;"></div>
+      <canvas style="display: none"></canvas>
+    </div>
+  </div>
+
+  <div class="bar">
+    <div id="status">Loading emulator and disk image…</div>
+    <button id="btn-full" type="button">Fullscreen</button>
+    <button id="btn-restart" type="button">Restart</button>
+  </div>
+
+  <div class="notes">
+    <b>How to use:</b> wait for the desktop, then <b>click the screen</b> to capture mouse and keyboard
+    (Esc releases the mouse). Click dock icons, drag windows, open the Terminal and type
+    <code>help</code>, <code>desktop demo</code>, or state an intention like
+    <code>do find files about security</code>.
+    <br><br>
+    <b>Web-build limits, honestly:</b> this is the genuine Noema 1.0 kernel, desktop, native apps,
+    terminal, intent console and object store. The browser emulator (v86) cannot run Noema's ring-3
+    cells, so in this web build the local AI service, WASM apps and network service are disabled and
+    refuse gracefully instead of crashing. Those run in the full build under QEMU
+    (<code>make run</code>). Each visit boots a fresh copy; changes are not saved.
+  </div>
+
+<script src="https://cdn.jsdelivr.net/npm/v86@0.5.494/build/libv86.js"></script>
+<script>
+(function () {
+  var status = document.getElementById("status");
+  var emulator = null;
+
+  function setStatus(t) { status.textContent = t; }
+
+  async function fetchBuffer(url) {
+    var r = await fetch(url);
+    if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
+    return await r.arrayBuffer();
+  }
+
+  async function fetchDiskImage() {
+    // Disk image is stored base64-encoded (GitHub text push); decode + gunzip.
+    var r = await fetch("noema.img.gz.b64");
+    if (!r.ok) throw new Error("noema.img.gz.b64 -> HTTP " + r.status);
+    if (!("DecompressionStream" in window)) {
+      throw new Error("This browser lacks DecompressionStream; please use a current Chrome, Edge, Firefox or Safari.");
+    }
+    var b64 = (await r.text()).replace(/\s+/g, "");
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).arrayBuffer();
+  }
+
+  async function boot() {
+    try {
+      setStatus("Downloading Noema disk image (1.1 MB)…");
+      var results = await Promise.all([
+        fetchBuffer("https://cdn.jsdelivr.net/gh/copy/v86@master/bios/seabios.bin"),
+        fetchBuffer("https://cdn.jsdelivr.net/gh/copy/v86@master/bios/vgabios.bin"),
+        fetchDiskImage()
+      ]);
+      setStatus("Booting Noema…");
+      emulator = new V86({
+        wasm_path: "https://cdn.jsdelivr.net/npm/v86@0.5.494/build/v86.wasm",
+        memory_size: 256 * 1024 * 1024,
+        vga_memory_size: 32 * 1024 * 1024,
+        screen_container: document.getElementById("screen_container"),
+        bios: { buffer: results[0] },
+        vga_bios: { buffer: results[1] },
+        hda: { buffer: results[2] },
+        autostart: true
+      });
+      var serial = "";
+      emulator.add_listener("serial0-output-byte", function (b) {
+        serial += String.fromCharCode(b);
+        if (serial.indexOf("Noema is ready") !== -1) {
+          setStatus("Running — click the screen to use mouse and keyboard.");
+          serial = "";
+        }
+      });
+      emulator.add_listener("emulator-ready", function () {
+        setStatus("Booting Noema… (a few seconds)");
+      });
+    } catch (e) {
+      setStatus("Failed to start: " + e.message);
+    }
+  }
+
+  document.getElementById("btn-restart").addEventListener("click", function () {
+    if (emulator) { setStatus("Restarting…"); emulator.restart(); }
+  });
+  document.getElementById("btn-full").addEventListener("click", function () {
+    var el = document.getElementById("wrap");
+    if (el.requestFullscreen) el.requestFullscreen();
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>
