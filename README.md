@@ -30,7 +30,7 @@ docs/BROWSER.md for the honest capability matrix,
 a **WebAssembly app runtime + SDK** (interpreter inside ring-3
 cells, call_indirect + type checking, 256 KiB memory, input + IPC + GUI + sockets,
 capability-gated host ABI), and **real open-source AI models running
-locally (v1.6 "Many Minds")**: seven bundled packs — SmolLM2-135M
+locally (v1.6 "Many Minds")**: nine bundled packs — SmolLM2-135M
 (Q8_0/imatrix Q4_0), SmolLM2-360M, Qwen2.5-Coder-0.5B, Qwen3-0.6B
 chat/code plus bge-small + all-MiniLM embeddings (Apache-2.0/MIT) —
 each in its own ring-3 cell with
@@ -38,8 +38,21 @@ read-only shared weight pages and a demand-paged bounded KV cache, picked
 by a deterministic router (`ai route`), installable only through
 approval-gated SHA-256-verified `ai pull`, with semantic cited search
 (`ai search`), per-cell token quotas, and the core noema-mind model as
-offline fallback — see `docs/MODELS.md`. It boots from a 16 MiB core disk
-image in QEMU (or the 1296 MiB full AI image, `make ai-image && make run-ai`; router picks per RAM profile: 256 MiB 135M-Q4, 512 MiB 360M/Coder, 768 MiB Qwen3, always + bge),
+offline fallback — see `docs/MODELS.md`. **v1.7 "Voice & Language"**
+adds UTF-8 + Devanagari text everywhere (Noto Sans Devanagari OFL
+atlas, cluster shaping with conjuncts, Romanized-Nepali IME,
+English/Nepali UI), English speech in a ring-3 voice cell
+(Whisper-tiny.en ASR pack, MIT; own formant TTS + CMUdict G2P,
+round-trip WER ~21% host-measured) behind a default-deny
+microphone capability (sensor session, top-bar indicator, audit,
+revoke kills session; transcript only runs as an intention after
+explicit confirm). Honest scope: English speech only, Nepali
+read/type (Nepali ASR/TTS deferred — no permissive profile-fitting
+model; ngo-nepali-asr catalogue entry is experimental/slow/
+not-bundled, v1.8 fine-tune path in docs/MODELS.md), VM file-audio
+WAV path (no mic/speaker hardware claimed), TCG speech is batch
+not realtime. Voice cloning is not shipped. It boots from a 16 MiB core disk
+image in QEMU (or the ~1.33 GiB full AI image, `make ai-image && make run-ai`; router picks per RAM profile: 256 MiB 135M-Q4, 512 MiB 360M/Coder, 768 MiB Qwen3, always + bge),
 via BIOS or UEFI
 (`esp.img` FAT16 ESP with `BOOTX64.EFI`, kernel embedded), installs
 to a second disk from inside the OS (`install`), and applies
@@ -185,7 +198,7 @@ help                     # everything else
 
 ## What's real, what's next
 
-| Area | Status in v1.6 |
+| Area | Status in v1.7 |
 |---|---|
 | Bootloader (BIOS, e820, VESA, protected mode) | ✅ real, from scratch |
 | Kernel: IDT/PIC/PIT, keyboard, serial, paging, frame allocator, heap | ✅ real |
@@ -208,6 +221,7 @@ help                     # everything else
 | Signed updates | ✅ Ed25519-verified bundles from slave disk, downgrade/tamper rejection, backup slot + `update rollback`, audited |
 | Fuzzing/audit | ✅ ASan/UBSan host fuzz: 2000 mutated TLS flights + 200 Ed25519 forgeries + 600 mutated WASM modules, zero crashes (`tools/fuzz_parsers.py`, `docs/AUDIT.md. Icons are [Lucide](https://lucide.dev) (ISC; Feather-derived MIT) and the UI font is Liberation Sans (OFL 1.1) — see docs/THIRD_PARTY.md`) |
 | Hardware breadth | ✅ AHCI/SATA (DMA) + virtio-blk storage backends behind one interface, USB HID keyboard/mouse via UHCI, virtio-tablet absolute pointer (modern transport), ACPI S5 poweroff + reset on BIOS and UEFI; `hw` / `hw diag` commands |
+| Voice & language | ✅ **v1.7**: UTF-8/Devanagari shaping + Romanized IME + EN/NE UI; Whisper-tiny.en ASR + formant TTS/G2P in ring-3 voice cell (disk-extent blob, hash-verified), mic default-deny + sensor indicator + audit + confirm-before-intent, AI Assistant Mic/Speak/Stop + Permissions/Models/Audit tabs, ai-services permission layer (116 tests). English speech only; Nepali read/type; VM WAV file-audio; TCG batch |
 | SMP, xHCI/EHCI, virtio-gpu, NVMe | 🔜 roadmap |
 
 Full detail: `docs/ARCHITECTURE.md`. Phase-by-phase status against the

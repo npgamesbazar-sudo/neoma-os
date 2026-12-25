@@ -2,9 +2,10 @@
 """Build noema-ai.img: core image + pack store v2 with open-model packs.
 
 Packs are NOT in git (weights are large; licences Apache-2.0/MIT
-with NOTICE in docs/MODELS.md). v1.6 "Many Minds": the default is
+with NOTICE in docs/MODELS.md). v1.6 "Many Minds" + v1.7 voice packs: the default is
 ONE full sparse AI image bundling every pack (135M Q8/Q4, MiniLM,
-360M, Qwen2.5-Coder, Qwen3-0.6B, bge-small; ~1.25 GiB of packs) —
+360M, Qwen2.5-Coder, Qwen3-0.6B, bge-small, whisper-tiny-en,
+g2p-dict; ~1.28 GiB of packs) —
 Sush's decision 2026-12-25. Bundling is not loading: the in-OS
 router RAM budgets govern what actually loads per profile, and
 `ai pull` remains for future optional models. This builder takes
@@ -18,7 +19,7 @@ copy of noema.img. A hash mismatch aborts the build.
 Regenerate packs from pinned sources with tools/convert_pack.py /
 tools/gguf_to_pack.py (see docs/MODELS.md for exact provenance).
 Usage: make_ai_image.py [core.img] [out.img] [pack ...]
-Default packs: all seven (full image). Pass pack names to build a
+Default packs: all nine (full image). Pass pack names to build a
 subset image instead.
 """
 import hashlib
@@ -57,6 +58,15 @@ PACKS = {
     "bge-small-en-v1.5": ("models/bge-small-en-v1.5.pack.json",
                           "bge-small-en-v1.5-q8_0.noempack",
                           "embed", "q8_0", 33212160, 512, 38),
+    # v1.7 Voice & Language: English ASR + TTS dictionary packs.
+    # Bundled in the full AI image like the model packs; the voice
+    # cell blob itself is in every core image (LBA 10240).
+    "whisper-tiny-en": ("models/whisper-tiny-en.pack.json",
+                        "whisper-tiny-en.noemvoice",
+                        "transcribe", "q8/q4", 39000000, 448, 96),
+    "g2p-dict": ("models/g2p-dict.pack.json",
+                 "g2p.dict.bin",
+                 "speak", "dict", 0, 0, 8),
 }
 
 
@@ -75,6 +85,7 @@ def find_pack(filename):
         candidates.append(env)
     candidates += [os.path.join(ROOT, "..", "noema-openmind-prep", "packs"),
                    os.path.join(ROOT, "..", "noema-manyminds-prep", "packs"),
+                   os.path.join(ROOT, "..", "noema-voice-packs"),
                    os.path.join(ROOT, "packs")]
     for d in candidates:
         path = os.path.join(d, filename)

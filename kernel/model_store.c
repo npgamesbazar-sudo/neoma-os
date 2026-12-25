@@ -173,14 +173,26 @@ static const struct catalogue_entry catalogue[]={
   "https://huggingface.co/BAAI/bge-small-en-v1.5",
   "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
   "d8e60d39fbfc0ca6a333b3c459a750800660f21eafef1700390cb10cf25977ca"},
- {"whisper-tiny","transcribe","apache-2.0","-",0,72,260,50,0,0,0,
-  "no ASR cell yet (v1.7 Voice); licence card vs upstream MIT to verify",
-  "https://huggingface.co/openai/whisper-tiny",
-  "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",NULL},
+ {"whisper-tiny-en","transcribe","mit","q8/q4",31826416,30,96,50,0,0,1,NULL,
+  "https://huggingface.co/openai/whisper-tiny.en",
+  "87c7102498dcde7456f24cfd30239ca606ed9063",
+  "2653f5f41ed591cf7c453905b67c169fd7d2bf8bfbd859734b7fcb9a8eb1a902"},
+ {"g2p-dict","speak","bsd-2-clause","dict",144269,0,8,40,0,0,1,NULL,
+  "cmudict-pruned (own G2P + formant synth, docs/VOICE_TTS.md)",
+  "cmudict-pruned",
+  "d36386394360b767e8476de8c9c08e43055ce4ca5bd405b519f1898a2f8be94e"},
  {"kokoro-82m","speak","apache-2.0","-",0,88,143,50,0,0,0,
-  "no TTS cell yet (v1.7 Voice); needs permissive phonemizer",
+  "gated: no ONNX runtime yet; v1.7 ships formant TTS (g2p-dict), "
+  "KittenTTS-micro catalogued in models/kitten-tts-micro.pack.json",
   "https://huggingface.co/hexgrad/Kokoro-82M",
   "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL},
+ {"ngo-nepali-asr-v2-q4","transcribe","mit","q4_k",0,452,900,0,0,0,0,
+  "no large-ASR cell yet; accurate Nepali (local WER 14% on TTS "
+  "clip, FLEURS 31.7%) but slow on CPU (host RTF ~15) and "
+  ">768 MiB resident - host companion / large-RAM only, "
+  "never router-picked on 256/512/768 profiles",
+  "https://huggingface.co/nepalgetonline/ngo-nepali-asr-v2",
+  "b4a5ef1f56d7614e7e1d7948151effb3d46cdac9",NULL},
  {"smolvlm-256m-q4","describe","apache-2.0","q4_0",0,138,286,50,0,0,0,
   "no vision cell yet (SigLIP encoder + projector)",
   "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct",
@@ -194,7 +206,8 @@ static const struct catalogue_entry*catalogue_find(const char*name){
 }
 static int licence_ok(const char*lic){
     return !strcmp(lic,"apache-2.0")||!strcmp(lic,"mit")||
-           !strcmp(lic,"core");
+           !strcmp(lic,"MIT")||!strcmp(lic,"bsd-2-clause")||
+           !strcmp(lic,"BSD-2-Clause")||!strcmp(lic,"core");
 }
 static int rank_for(const struct catalogue_entry*c,const char*task){
     if(!strcmp(task,"chat")) return c->rank_chat;
@@ -552,6 +565,40 @@ int pack_spawn_service(const char*name,int*is_embed_out){
                               blob,blob_len,PR_AI,&opts);
     if(pid>=0)
         audit_log(PR_AI,is_embed?"embed cell spawned":"llm cell spawned",1);
+    return pid;
+}
+
+/* Spawn the ring-3 voice cell (v1.7) for a voice pack (asr/tts).
+ * Blob comes from the hash-verified disk extent (voice_cmd.c);
+ * pack bytes are RO shared frames from the same cache as llm/embed. */
+int pack_spawn_voice(const char*name,const u8*blob,u32 blob_len,
+                     u32 demand_cap){
+    const struct pack_entry*e=pack_find(name);
+    if(!e) return -1;
+    struct pack_cache*c=cache_load(e);
+    if(!c) return -1;
+    if(demand_cap>USER_DEMAND_SIZE) demand_cap=USER_DEMAND_SIZE;
+    u8 preload[512];
+    memset(preload,0,sizeof preload);
+    struct pack_launch*cfg=(struct pack_launch*)preload;
+    cfg->magic=PACK_LAUNCH_MAGIC;
+    cfg->pack_len=e->bytes;
+    cfg->ctx_cap=0;
+    cfg->demand_cap=demand_cap;
+    strncpy(cfg->name,e->name,sizeof cfg->name-1);
+    struct cell_spawn opts;
+    memset(&opts,0,sizeof opts);
+    opts.preload=preload;
+    opts.preload_len=sizeof preload;
+    opts.arena_size=512*1024;
+    opts.shared_frames=c->frames;
+    opts.shared_count=c->count;
+    opts.shared_va=USER_SHARED_VA;
+    opts.demand_va=USER_DEMAND_VA;
+    opts.demand_size=USER_DEMAND_SIZE;
+    opts.demand_cap=demand_cap;
+    int pid=task_create_user2("voice-service",blob,blob_len,PR_AI,&opts);
+    if(pid>=0) audit_log(PR_AI,"voice cell spawned",1);
     return pid;
 }
 

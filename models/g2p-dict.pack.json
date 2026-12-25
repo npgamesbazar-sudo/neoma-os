@@ -1,0 +1,18 @@
+{
+ "format": "g2pdict",
+ "format_version": 1,
+ "languages": [
+  "en"
+ ],
+ "licence": "bsd-2-clause",
+ "licence_detail": "CMUdict (BSD-style) pruned + own rules/custom entries; tools/voice/gen_g2p.py",
+ "name": "g2p-dict",
+ "nepali": "unsupported (English formant TTS only)",
+ "pack_bytes": 144269,
+ "pack_file": "g2p.dict.bin",
+ "pack_sha256": "d36386394360b767e8476de8c9c08e43055ce4ca5bd405b519f1898a2f8be94e",
+ "revision": "cmudict-pruned",
+ "runtime_arena_bytes": 1048576,
+ "source": "CMUdict via prep g2p/cmudict.dict, pruned by tools/voice/gen_g2p.py",
+ "task": "speak"
+}

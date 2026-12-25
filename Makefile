@@ -13,7 +13,7 @@ KERNEL_SRCS = kernel/lib.c kernel/console.c kernel/arch.c kernel/sched.c \
               kernel/shell.c kernel/main.c kernel/syscall.c kernel/wasm_cmd.c \
               kernel/ai_cmd.c kernel/gui.c kernel/virtio_net.c kernel/net_cmd.c \
               kernel/tls.c kernel/update.c kernel/acpi.c kernel/model_store.c \
-              kernel/browser.c \
+              kernel/browser.c kernel/voice_cmd.c \
               kernel/storage.c kernel/usb.c kernel/virtio_input.c
 KERNEL_OBJS = build/entry.o build/user_blobs.o build/wasm_registry.o \
               build/wasm_blobs.o build/model_registry.o \
@@ -41,6 +41,7 @@ USER_BINS   = $(USER_PROGS:%=build/%.ubin)
 #   LBA 1169..2320 signed-update backup slot (576 KiB, = kernel cap)
 #   LBA 2321..8191 core .noem model store
 #   LBA 8192..    object-store persistence region (payload < LBA 8306)
+#   LBA 10240..12287  v1.7 voice cell (1 MiB, hash-verified)
 #   LBA 12288..14335  v1.5 QuickJS renderer cell (1 MiB, hash-verified)
 #   LBA 14336..16383  v1.5 approved-download region (1 MiB)
 #   LBA 16384..   pack store v2 (.noempack directory + extents; AI image)
@@ -84,7 +85,12 @@ build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscal
 # it over budget. Hot paths stay -O2: GUI/compositor, TLS crypto,
 # lib (memcpy/snprintf), the WASM interpreter cell below, and the
 # SSE AI/LLM/embed cells (their own rules).
-build/gui.o build/tls.o build/lib.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
+# v1.7: gui.c drops to -Os (text stack + AI tabs + voice_cmd pushed
+# kernel to 581,040 B / 8,784 headroom at -O2; -Os saves ~13.8 KiB.
+# Compositor perf tradeoff accepted for slot safety across toolchains.)
+build/gui.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
+	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
+build/tls.o build/lib.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
 	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
 
 build/entry.o: kernel/entry.S | build
@@ -113,6 +119,24 @@ build/llm_service.ubin build/embed_service.ubin: build/%.ubin: user/%.c user/pac
 	$(OBJCOPY) -O binary build/$*.u.elf $@
 	@test $$(stat -c%s $@) -le 262144 || { echo "user program $* exceeds 256 KiB code pages"; exit 1; }
 	@echo "user cell $*: $$(stat -c%s $@) bytes (SSE pack service)"
+
+# Voice cell (v1.7): Whisper ASR + formant TTS/G2P, SSE float,
+# blob on disk extent LBA 10240 hash-verified (kernel slot full).
+build/voice_service.ubin: user/voice_service.c user/whisper.h user/tts.h user/g2p.h user/packrt.h user/libnoema.h kernel/syscall.h user/user.ld | build
+	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding \
+	      -fno-pie -fno-stack-protector -fno-builtin -fno-math-errno \
+	      -msse -msse2 -mfpmath=sse -nostdinc -Ikernel -Iuser \
+	      -c $< -o build/voice_service.u.o
+	$(LD) $(LDFLAGS) -T user/user.ld build/voice_service.u.o -o build/voice_service.u.elf
+	$(OBJCOPY) -O binary build/voice_service.u.elf $@
+	@test $$(stat -c%s $@) -le 262144 || { echo "voice_service exceeds 256 KiB code pages"; exit 1; }
+	@echo "user cell voice_service: $$(stat -c%s $@) bytes (SSE voice)"
+
+build/voice_hash.h: build/voice_service.ubin tools/gen_voice_hash.py | build
+	python3 tools/gen_voice_hash.py build/voice_service.ubin $@
+
+build/voice_cmd.o: kernel/voice_cmd.c kernel/kernel.h kernel/syscall.h kernel/tls.h build/voice_hash.h | build
+	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 
 build/wasmrt.ubin: user/wasmrt.c user/libnoema.h kernel/syscall.h user/user.ld | build
 	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -Iuser -c $< -o build/wasmrt.u.o
@@ -189,11 +213,13 @@ build/update_pubkey.h: tools/gen_update_key.py | build
 build/update.o: kernel/update.c kernel/kernel.h kernel/tls.h build/update_pubkey.h | build
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 
-noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin models/*.noem
+noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin build/voice_service.ubin models/*.noem
 	dd if=/dev/zero of=$@ bs=512 count=$(IMAGE_SECTORS) status=none
 	dd if=build/stage1.bin of=$@ bs=512 seek=0 conv=notrunc status=none
 	dd if=build/stage2.bin of=$@ bs=512 seek=1 conv=notrunc status=none
 	dd if=build/kernel.bin of=$@ bs=512 seek=17 conv=notrunc status=none
+	dd if=build/voice_service.ubin of=$@ bs=512 seek=10240 conv=notrunc status=none
+	@echo "voice cell written at LBA 10240"
 	@if [ -s build/renderer.ubin ]; then \
 		dd if=build/renderer.ubin of=$@ bs=512 seek=12288 conv=notrunc status=none; \
 		echo "renderer cell written at LBA 12288"; \
@@ -241,8 +267,8 @@ run-uefi: noema.img esp.img
 		-device virtio-net-pci,netdev=net1 \
 		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
 
-# AI image: core + pack store v2, v1.6 full image bundling all
-# seven packs (135M Q8/Q4, MiniLM, 360M, Coder, Qwen3, bge;
+# AI image: core + pack store v2, v1.7 full image bundling all nine
+# packs (135M Q8/Q4, MiniLM, 360M, Coder, Qwen3, bge, whisper, g2p;
 # hash-verified by tools/make_ai_image.py; packs live outside git).
 # Router RAM budgets govern loading: 256 MiB -> 135M-Q4 + bge,
 # 512 MiB -> 360M chat / Coder code + bge, 768 MiB -> Qwen3 chat.
@@ -278,6 +304,9 @@ test-ai: ai-image
 test-browser: noema.img
 	python3 -u tools/test_browser.py
 
+test-voice: noema.img
+	python3 -u tools/test_voice.py
+
 test: noema.img
 	python3 tools/test_qemu.py
 
@@ -290,7 +319,19 @@ test-release: noema.img esp.img
 test-hw: noema.img esp.img
 	python3 tools/test_hw.py
 
+# ai-services: permission-gated multimodal service layer (merged from the
+# former Nexus Phase 19 ecosystem). Host-side Rust crate, zero external
+# dependencies, tests pass with no model weights present. Not part of the
+# kernel image; contracts map onto ring-3 cells + capability gates.
+CARGO ?= $(shell command -v cargo 2>/dev/null || echo $$HOME/.cargo/bin/cargo)
+
+test-ai-services:
+	cd ai-services && $(CARGO) test --offline
+
+audit-ai-services:
+	cd ai-services && $(CARGO) run --release --offline --example security_demo
+
 clean:
 	rm -rf build noema.img esp.img noema-ai.img
 
-.PHONY: all run run-headless run-uefi run-ai run-ai-256 run-ai-768 ai-image test test-ai test-browser test-uefi test-release test-hw clean
+.PHONY: all run run-headless run-uefi run-ai run-ai-256 run-ai-768 ai-image test test-ai test-browser test-voice test-uefi test-release test-hw test-ai-services audit-ai-services clean

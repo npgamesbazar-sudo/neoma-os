@@ -246,8 +246,8 @@ def main():
 
     vm = VM()
     try:
-        check("boot banner 1.6 Many Minds",
-              vm.wait('NOEMA 1.6 "Many Minds"', 60))
+        check("boot banner 1.7 Voice & Language",
+              vm.wait('NOEMA 1.7 "Voice & Language"', 60))
         check("router autoloads 360M chat at 512 MiB",
               b"router: chat -> pack 'smollm2-360m-q4'" in vm.buf
               or vm.wait("router: chat -> pack 'smollm2-360m-q4'", 300))
@@ -260,11 +260,12 @@ def main():
         vm.wait("[net] DHCP bound", 60)
 
         out = vm.capture("ai models", 60)
-        check("ai models lists all seven bundled packs",
+        check("ai models lists all nine bundled packs",
               all(n in out for n in ("smollm2-135m-q8", "smollm2-135m-q4",
                                      "all-minilm-l6-v2", "smollm2-360m-q4",
                                      "qwen2.5-coder-0.5b-q4", "qwen3-0.6b-q4",
-                                     "bge-small-en-v1.5", "installed")),
+                                     "bge-small-en-v1.5", "whisper-tiny-en",
+                                     "g2p-dict", "installed")),
               out[-400:])
         out = vm.capture("ai route chat 160", 60)
         check("router: 256-profile budget picks 135M-Q4",

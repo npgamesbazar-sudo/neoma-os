@@ -1,0 +1,36 @@
+{
+ "arch": "whisper",
+ "config": {
+  "d_model": 384,
+  "decoder_layers": 4,
+  "encoder_layers": 4,
+  "eot_id": 50256,
+  "ffn": 1536,
+  "heads": 6,
+  "max_source_positions": 1500,
+  "max_target_positions": 448,
+  "mel_bins": 80,
+  "notimestamps_id": 50362,
+  "sot_id": 50257,
+  "vocab_size": 51864
+ },
+ "format": "noemvoice",
+ "format_version": 1,
+ "languages": [
+  "en"
+ ],
+ "licence": "mit",
+ "licence_detail": "MIT (OpenAI Whisper weights; HF repo metadata tags apache-2.0)",
+ "max_audio_seconds": 30,
+ "name": "whisper-tiny-en",
+ "nepali": "unsupported (english-only model; no Nepali ASR claim)",
+ "pack_bytes": 31826416,
+ "pack_file": "whisper-tiny-en.noemvoice",
+ "pack_sha256": "2653f5f41ed591cf7c453905b67c169fd7d2bf8bfbd859734b7fcb9a8eb1a902",
+ "quantization": "Q8_0 matrices/positions, Q4_0 tied token embedding, F32 conv1/biases/norms/front-end tables; tools/voice/convert_whisper.py",
+ "revision": "87c7102498dcde7456f24cfd30239ca606ed9063",
+ "runtime_arena_bytes": 67108864,
+ "source": "https://huggingface.co/openai/whisper-tiny.en",
+ "source_safetensors_sha256": "db59695928ded6043adaef491a53ef4e12da9611184d77c53baa691a60b958ad",
+ "task": "transcribe"
+}

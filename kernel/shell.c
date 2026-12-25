@@ -170,6 +170,7 @@ static void cmd_help(void){
 "  sysinfo | mem | health | diag | pci | disk | net [ping] | uptime\n"
 "  wasm [list|info|load|run|start|stop|diag]   WASM app runtime\n"
             "  ai [status|models|load|ask|chat|plan|remember|diag]       local AI service\n"
+"  voice [status|listen|speak <text>|stop|confirm|mic grant|mic revoke]  speech (en) + mic gate\n"
 "  desktop [status|open <app>|demo|ask|diag]   graphical desktop\n"
 "  browser [open <url>|tab|ai|agent|cookies|history|diag]  AI web browser\n"
 "  net [status|dhcp|dns|ping|tcp|udp|http|https|tlsdiag|diag] network\n"
@@ -219,8 +220,11 @@ static int parse_right(const char*s,u32*out){
         {"read",RIGHT_READ},{"write",RIGHT_WRITE},{"exec",RIGHT_EXEC},
         {"net",RIGHT_NET},{"sys",RIGHT_SYS},{"cloud",RIGHT_CLOUD},
         {"input",RIGHT_INPUT},{"ipc",RIGHT_IPC},{"ai",RIGHT_AI},
-        {"gui",RIGHT_GUI},{"network",RIGHT_NET}};
-    for(int i=0;i<11;i++) if(strcasecmp(s,table[i].name)==0){ *out=table[i].bit; return 0; }
+        {"gui",RIGHT_GUI},{"network",RIGHT_NET},{"mic",RIGHT_MIC},
+        {"camera",RIGHT_CAMERA},{"screen",RIGHT_SCREEN},
+        {"screen-ctrl",RIGHT_SCREEN_CTRL},
+        {"voice-clone",RIGHT_VOICE_CLONE}};
+    for(int i=0;i<16;i++) if(strcasecmp(s,table[i].name)==0){ *out=table[i].bit; return 0; }
     return -1;
 }
 static int parse_principal(const char*s){
@@ -249,6 +253,7 @@ static void shell_exec(char*line){
     else if(!strcmp(cmd,"install")) install_command(rest);
     else if(!strcmp(cmd,"update")) update_command(rest);
     else if(!strcmp(cmd,"ai")) ai_command(rest);
+    else if(!strcmp(cmd,"voice")) voice_command(rest);
     else if(!strcmp(cmd,"desktop")||!strcmp(cmd,"gui")) gui_command(rest);
     else if(!strcmp(cmd,"browser")||!strcmp(cmd,"web")) browser_command(rest);
     else if(!strcmp(cmd,"health")) health_print();
@@ -258,7 +263,7 @@ static void shell_exec(char*line){
     else if(!strcmp(cmd,"sysinfo")){
         char brand[64]; cpu_brand(brand);
         u32 total_kb,used_kb; pmm_stats(&total_kb,&used_kb);
-        heading("Noema 1.2");
+        heading("Noema 1.7");
         kprintf("  cpu          %s\n",brand);
         kprintf("  display      %s",console_is_gfx()?"VESA framebuffer":"VGA text");
         if(boot_info_ptr&&boot_info_ptr->lfb)

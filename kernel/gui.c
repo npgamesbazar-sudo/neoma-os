@@ -27,8 +27,19 @@
 #include "syscall.h"
 #include "font.h"
 #include "ui_font.h"
+#include "devanagari.h"
+#include "ime.h"
 #include "icon_atlas.h"
 #include "browser.h"
+
+/* Kernel-slot budget (576 KiB): the Makefile compiles gui.c -O2
+ * for the compositor, but cold app-panel/click/key code and the
+ * v1.7 text/IME engine are size-optimized - at -O2 their inlining
+ * alone pushed the kernel ~15 KiB over budget once the Devanagari
+ * atlases landed. Per-pixel loops (blend/fill/icon/glyph blits
+ * and draw_desktop_gui) stay -O2. */
+#define GUI_COLD __attribute__((optimize("Os")))
+#define GUI_COLD_NOINLINE __attribute__((noinline,optimize("Os")))
 
 /* spacing/radius tokens: 4px grid; control 6, card 8, window 12,
  * dock 18, pill full. Content margin 20, label-to-control gap 8. */
@@ -51,6 +62,12 @@ static const char *app_names[APP_COUNT]={
 static const char *app_titles[APP_COUNT]={
     "Terminal","Files","System Monitor","Settings","Text Editor",
     "Calculator","AI Assistant","Network","Browser","WASM App"
+};
+/* Nepali UI labels (v1.7 language setting): desktop icons, AI tabs
+ * and Settings sidebar switch; window titles stay as created. */
+static const char *app_titles_ne[APP_COUNT]={
+    "टर्मिनल","फाइलहरू","निगरानी","सेटिङहरू","सम्पादक",
+    "क्याल्कुलेटर","AI सहायक","नेटवर्क","ब्राउजर","WASM एप"
 };
 /* harmonised icon tiles: one lightness/saturation family */
 static const u32 app_colors[APP_COUNT]={
@@ -79,6 +96,8 @@ struct window {
     char calc_expr[64]; char calc_result[64];
     char ai_text[1400]; int ai_busy;
     int ai_pending_action;      /* 1 grant, 2 delete object */
+    int ai_tab;                 /* 0 Assistant 1 Permissions 2 Models 3 Audit */
+    u32 ai_pending_right; int ai_pending_principal; /* action 3: sensor grant */
     char ai_pending_arg[64];
     int settings_page;
     int editor_dirty;
@@ -95,6 +114,11 @@ static int focus_id=-1;
 static int z_counter=1;
 
 static int gui_active;
+static int lang_ne;             /* UI language: 0 English, 1 Nepali */
+static int ime_on;              /* Romanized Nepali input method */
+static char ime_compose[48];    /* composing roman word (live preview) */
+static int ime_compose_len,ime_compose_owner; /* owner: window id*4+field */
+static int topbar_clock_x;
 static void draw_desktop_gui(void);
 static volatile u32 *fb;
 static u32 fb_pitch,scr_w,scr_h;
@@ -435,6 +459,40 @@ static struct ui_font ui_faces[5]={
 };
 static u8 icon_raw32[ICON_ATLAS32_RAW];
 static u8 icon_raw20[ICON_ATLAS20_RAW];
+/* Devanagari atlases (devanagari.h): 2-bit alpha, LZ77 stream,
+ * decoded to BSS on first use like the Latin faces. Face 0 = body
+ * 13px (also caption/bold contexts), face 1 = title 16px (also
+ * display); no scaling anywhere. */
+static u8 dev_raw_body[DEV_BODY_RAW],dev_raw_title[DEV_TITLE_RAW];
+static u16 dev_off_body[DEV_BODY_GLYPHS],dev_off_title[DEV_TITLE_GLYPHS];
+struct dev_face { const u8*meta,*clusters,*lz; u8*raw; u16*off;
+                  int glyphs,nclusters,ascent,raw_len,lz_len; };
+static struct dev_face dev_faces[2]={
+    {dev_body_meta,dev_body_clusters,dev_body_lz,dev_raw_body,
+     dev_off_body,DEV_BODY_GLYPHS,DEV_BODY_CLUSTERS,DEV_BODY_ASCENT,
+     DEV_BODY_RAW,sizeof dev_body_lz},
+    {dev_title_meta,dev_title_clusters,dev_title_lz,dev_raw_title,
+     dev_off_title,DEV_TITLE_GLYPHS,DEV_TITLE_CLUSTERS,DEV_TITLE_ASCENT,
+     DEV_TITLE_RAW,sizeof dev_title_lz},
+};
+static void GUI_COLD_NOINLINE dev_lz_decode(u8*dst,int cap,const u8*src,int src_len){
+    int o=0,i=0;
+    while(i<src_len&&o<cap){
+        int tag=src[i++];
+        if(tag<128){                    /* literal run */
+            int n=tag+1;
+            if(n>cap-o) n=cap-o;
+            if(n>src_len-i) n=src_len-i;
+            memcpy(dst+o,src+i,n); o+=n; i+=tag+1;
+        } else {                        /* match, window 2048 */
+            if(i>=src_len) break;
+            int len=((tag>>3)&15)+3;
+            int off=((tag&7)<<8|src[i++])+1;
+            if(off>o) break;            /* corrupt stream: stop */
+            for(int k=0;k<len&&o<cap;k++,o++) dst[o]=dst[o-off];
+        }
+    }
+}
 static int assets_ready;
 static void rle_decode(u8*dst,int cap,const u8*src,int src_len){
     int o=0,i=0;
@@ -474,6 +532,17 @@ static void ensure_assets(void){
                ui_font_title_data_rle,sizeof ui_font_title_data_rle);
     rle_decode(font_buf_display,sizeof font_buf_display,
                ui_font_display_data_rle,sizeof ui_font_display_data_rle);
+    for(int fi=0;fi<2;fi++){
+        struct dev_face*df=&dev_faces[fi];
+        dev_lz_decode(df->raw,df->raw_len,df->lz,df->lz_len);
+        int off=0;
+        for(int gi=0;gi<df->glyphs;gi++){
+            const u8*m=df->meta+gi*3;
+            int v=m[0]|(m[1]<<8)|(m[2]<<16);
+            df->off[gi]=(u16)off;
+            off+=(((v&31)*((v>>5)&31))+3)/4;
+        }
+    }
     rle_decode(icon_raw32,sizeof icon_raw32,
                icon_atlas32_rle,sizeof icon_atlas32_rle);
     rle_decode(icon_raw20,sizeof icon_raw20,
@@ -484,15 +553,6 @@ static void ensure_assets(void){
 #define F_BOLD  (&ui_faces[2])
 #define F_TITLE (&ui_faces[3])
 #define F_DISP  (&ui_faces[4])
-static int ui_text_width(const struct ui_font*f,const char*s){
-    int w=0;
-    for(;*s;s++){
-        unsigned char c=(unsigned char)*s;
-        if(c<32||c>126) c='?';
-        w+=f->glyphs[c-32].adv;
-    }
-    return w;
-}
 static void draw_ui_glyph(int x,int y,const struct ui_font*f,char ch,u32 fg){
     unsigned char c=(unsigned char)ch;
     if(c<32||c>126) c='?';
@@ -511,58 +571,251 @@ static void draw_ui_glyph(int x,int y,const struct ui_font*f,char ch,u32 fg){
         }
     }
 }
-static void draw_ui_text(int x,int y,const struct ui_font*f,
-                         const char*s,u32 fg){
-    ensure_assets();
-    for(;*s;s++){
-        unsigned char c=(unsigned char)*s;
-        if(c<32||c>126) c='?';
-        draw_ui_glyph(x,y,f,(char)c,fg);
-        x+=f->glyphs[c-32].adv;
+/* ---- UTF-8 text engine with Devanagari shaping (v1.7) ----
+ * Strings are UTF-8 end to end. Latin uses the Liberation faces;
+ * Devanagari clusters segment as base (halant base)* signs*, look
+ * up a pre-shaped conjunct-core glyph in the atlas, then overlay
+ * matra/anusvara/chandrabindu/nukta glyphs compositionally (their
+ * bearings are combining-style). I-matra is drawn left of the core
+ * with a headline bar joining it. Unknown conjuncts fall back to
+ * halant-visible sequential glyphs - honest, never dropped.
+ * Caption/bold contexts use the body Devanagari atlas, display
+ * the title atlas; a title-atlas miss falls back to the body
+ * glyph. No scaling. ASCII metrics are byte-for-byte the old ones. */
+static int GUI_COLD_NOINLINE utf8_decode(const char*s,int*cp){
+    u8 c=(u8)s[0];
+    if(c<0x80){ *cp=c; return 1; }
+    int n=c>=0xF0?4:c>=0xE0?3:c>=0xC2?2:0;
+    if(!n){ *cp='?'; return 1; }
+    for(int i=1;i<n;i++)
+        if(((u8)s[i]&0xC0)!=0x80){ *cp='?'; return 1; }
+    int v=c&(0x7F>>n);
+    for(int i=1;i<n;i++) v=(v<<6)|((u8)s[i]&0x3F);
+    if(v<(n==2?0x80:n==3?0x800:0x10000)||v>0x10FFFF||
+       (v>=0xD800&&v<0xE000)){ *cp='?'; return 1; }
+    *cp=v; return n;
+}
+static int GUI_COLD_NOINLINE dev_is_sign(int cp){
+    return (cp>=0x900&&cp<=0x903)||(cp>=0x93A&&cp<=0x94C)||
+           (cp>=0x951&&cp<=0x957)||(cp>=0x962&&cp<=0x963);
+}
+/* one Devanagari cluster: fills cps[], returns bytes consumed.
+ * Rules adapted from the prep shaping cport (deva.c, differential-
+ * tested vs cluster.py); rendering keeps invalid UTF-8 as '?'
+ * instead of failing, and halant only joins a following consonant. */
+static int GUI_COLD_NOINLINE dev_cluster_scan(const char*s,int*cps,int*ncps){
+    int cp,n=utf8_decode(s,&cp),i=n,count=0;
+    cps[count++]=cp;
+    while(s[i]&&count<12){
+        int c2,n2=utf8_decode(s+i,&c2);
+        if(c2==0x94D){                  /* halant */
+            int c3,n3=s[i+n2]?utf8_decode(s+i+n2,&c3):0;
+            if(c3>=0x915&&c3<=0x939){
+                cps[count++]=c2; cps[count++]=c3; i+=n2+n3; continue;
+            }
+            if(c3==0x200D){            /* half-form: join next base */
+                int c4,n4=s[i+n2+n3]?utf8_decode(s+i+n2+n3,&c4):0;
+                cps[count++]=c2; cps[count++]=c3; i+=n2+n3;
+                if(c4>=0x915&&c4<=0x939&&count<12){
+                    cps[count++]=c4; i+=n4;
+                }
+                continue;
+            }
+            cps[count++]=c2; i+=n2; break;  /* final visible halant */
+        }
+        if(dev_is_sign(c2)||c2==0x200C||c2==0x200D){
+            cps[count++]=c2; i+=n2; continue;
+        }
+        break;
+    }
+    *ncps=count;
+    return i;
+}
+static void GUI_COLD_NOINLINE dev_meta(const struct dev_face*df,int idx,
+                     int*w,int*h,int*left,int*top,int*adv){
+    const u8*m=df->meta+idx*3;
+    int v=m[0]|(m[1]<<8)|(m[2]<<16);
+    *w=v&31; *h=(v>>5)&31; *left=((v>>10)&15)-8;
+    *top=((v>>14)&31)-8; *adv=(v>>19)&31;
+}
+static int GUI_COLD_NOINLINE dev_cp_glyph(const struct dev_face*df,int cp){
+    if(cp<0x900||cp>0x96F) return -1;
+    int idx=dev_cp_index[cp-0x900];
+    if(idx>=df->glyphs) return -1;
+    int w,h,l,t,a; dev_meta(df,idx,&w,&h,&l,&t,&a);
+    return w?idx:-1;                    /* empty slot: fallback */
+}
+static int GUI_COLD_NOINLINE dev_conj_glyph(const struct dev_face*df,const int*cps,int n){
+    const u8*p=df->clusters;
+    for(int ci=0;ci<df->nclusters;ci++){
+        int len=*p++;
+        if(len==n){
+            int ok=1;
+            for(int k=0;k<n;k++)
+                if(p[k]!=cps[k]-0x900){ ok=0; break; }
+            if(ok) return DEV_CP_GLYPHS+ci;
+        }
+        p+=len;
+    }
+    return -1;
+}
+static void __attribute__((noinline)) dev_draw_glyph(const struct dev_face*df,int idx,
+                           int x,int y,u32 fg){
+    int w,h,left,top,adv;
+    dev_meta(df,idx,&w,&h,&left,&top,&adv);
+    const u8*data=df->raw+df->off[idx];
+    for(int j=0;j<h;j++){
+        int yy=y+top+j;
+        if(yy<clip_y0||yy>=clip_y1) continue;
+        u32*row=&backbuffer[yy*(int)scr_w];
+        for(int i=0;i<w;i++){
+            int xx=x+left+i;
+            if(xx<clip_x0||xx>=clip_x1) continue;
+            int px=j*w+i;
+            int a=((data[px/4]>>(6-2*(px&3)))&3)*85;
+            if(a) row[xx]=blend_color(fg,row[xx],a);
+        }
     }
 }
-static void draw_ui_text_clip(int x,int y,const struct ui_font*f,
+/* draw/measure one glyph that may fall back title -> body atlas;
+ * returns advance, or -1 if no glyph anywhere. y = Latin ascent
+ * top; Devanagari baseline-aligns to the Latin face. */
+static int GUI_COLD_NOINLINE dev_glyph_adv(const struct ui_font*f,struct dev_face*df,
+                         int idx,int x,int y,u32 fg,int draw,
+                         int*top_out,int*right_out){
+    if(idx<0&&df==&dev_faces[1]){       /* caller retries on body */
+        return -1;
+    }
+    if(idx<0) return -1;
+    int w,h,left,top,adv;
+    dev_meta(df,idx,&w,&h,&left,&top,&adv);
+    int dy=y+f->ascent-df->ascent;
+    if(draw) dev_draw_glyph(df,idx,x,dy,fg);
+    if(top_out) *top_out=dy+top;
+    if(right_out) *right_out=x+left+w;
+    return adv;
+}
+static int GUI_COLD_NOINLINE dev_cp_adv(const struct ui_font*f,struct dev_face*df,int cp,
+                      int x,int y,u32 fg,int draw,int*top,int*right){
+    int adv=dev_glyph_adv(f,df,dev_cp_glyph(df,cp),x,y,fg,draw,top,right);
+    if(adv<0&&df==&dev_faces[1])
+        adv=dev_glyph_adv(f,&dev_faces[0],
+                          dev_cp_glyph(&dev_faces[0],cp),
+                          x,y,fg,draw,top,right);
+    return adv;
+}
+static int GUI_COLD_NOINLINE dev_cluster_adv(const struct ui_font*f,const int*cps,int n,
+                           int x,int y,u32 fg,int draw){
+    struct dev_face*df=(f==F_TITLE||f==F_DISP)?&dev_faces[1]
+                                               :&dev_faces[0];
+    int core=n;
+    while(core>1&&dev_is_sign(cps[core-1])) core--;
+    int pen=x,core_top=y,core_right=x,imatra=0;
+    for(int i=core;i<n;i++) if(cps[i]==0x93F) imatra=1;
+    int ima_right=x;
+    if(imatra){                         /* i-matra left of core */
+        int adv=dev_cp_adv(f,df,0x93F,pen,y,fg,draw,NULL,&ima_right);
+        pen+=adv>0?adv:0;
+    }
+    int core_x=pen,core_adv=-1;
+    if(core==1){
+        core_adv=dev_cp_adv(f,df,cps[0],pen,y,fg,draw,
+                            &core_top,&core_right);
+    } else {
+        core_adv=dev_glyph_adv(f,df,dev_conj_glyph(df,cps,core),
+                               pen,y,fg,draw,&core_top,&core_right);
+        if(core_adv<0&&df==&dev_faces[1])
+            core_adv=dev_glyph_adv(f,&dev_faces[0],
+                        dev_conj_glyph(&dev_faces[0],cps,core),
+                        pen,y,fg,draw,&core_top,&core_right);
+    }
+    if(core_adv<0){                     /* halant-visible fallback */
+        core_adv=0;
+        for(int i=0;i<core;i++){
+            int cp=cps[i];
+            if(cp==0x200C||cp==0x200D) continue;
+            int adv=dev_cp_adv(f,df,cp,pen+core_adv,y,fg,draw,
+                               i==0?&core_top:NULL,
+                               i==0?&core_right:NULL);
+            if(adv<0){
+                if(draw) draw_ui_glyph(pen+core_adv,y,f,'?',fg);
+                adv=f->glyphs['?'-32].adv;
+            }
+            if(cp==0x94D) adv=df==&dev_faces[1]?4:3;
+            core_adv+=adv;
+            core_right=pen+core_adv;
+        }
+    }
+    pen+=core_adv;
+    if(imatra&&draw&&core_right>ima_right-2)
+        fill_rect(ima_right-2,core_top,core_right-ima_right+2,
+                  df==&dev_faces[1]?2:1,fg);
+    (void)core_x;
+    for(int i=core;i<n;i++){            /* matras/signs overlay */
+        int cp=cps[i];
+        if(cp==0x93F||cp==0x200C||cp==0x200D) continue;
+        int adv=dev_cp_adv(f,df,cp,pen,y,fg,draw,NULL,NULL);
+        if(adv>0) pen+=adv;
+    }
+    return pen-x;
+}
+/* one cluster (any script): returns advance, sets *bytes */
+static int GUI_COLD_NOINLINE text_cluster(const struct ui_font*f,const char*s,int x,int y,
+                        u32 fg,int draw,int*bytes){
+    int cp,n=utf8_decode(s,&cp);
+    if(cp>=0x900&&cp<=0x97F){
+        int cps[12],ncps;
+        *bytes=dev_cluster_scan(s,cps,&ncps);
+        return dev_cluster_adv(f,cps,ncps,x,y,fg,draw);
+    }
+    *bytes=n;
+    int ch=cp;
+    if(cp<32||cp==127) ch='?';
+    else if(cp>126){
+        ch=(cp==0x2013||cp==0x2014)?'-':
+           (cp==0x2018||cp==0x2019)?'\'':
+           (cp==0x201C||cp==0x201D)?'"':
+           cp==0x2022?'*':cp==0x2026?'.':cp==0xA0?' ':'?';
+    }
+    if(draw) draw_ui_glyph(x,y,f,(char)ch,fg);
+    return f->glyphs[ch-32].adv;
+}
+static int GUI_COLD_NOINLINE ui_text_width(const struct ui_font*f,const char*s){
+    int w=0;
+    while(*s){
+        int bytes;
+        w+=text_cluster(f,s,0,0,0,0,&bytes);
+        s+=bytes;
+    }
+    return w;
+}
+static void GUI_COLD_NOINLINE draw_ui_text(int x,int y,const struct ui_font*f,
+                         const char*s,u32 fg){
+    ensure_assets();
+    while(*s){
+        int bytes;
+        x+=text_cluster(f,s,x,y,fg,1,&bytes);
+        s+=bytes;
+    }
+}
+static void GUI_COLD_NOINLINE draw_ui_text_clip(int x,int y,const struct ui_font*f,
                               const char*s,u32 fg,int max_px){
     if(ui_text_width(f,s)<=max_px){ draw_ui_text(x,y,f,s,fg); return; }
-    int ell=ui_text_width(f,"...");
-    int pen=x;
-    for(;*s;s++){
-        unsigned char c=(unsigned char)*s;
-        if(c<32||c>126) c='?';
-        int adv=f->glyphs[c-32].adv;
+    ensure_assets();
+    int ell=ui_text_width(f,"..."),pen=x;
+    while(*s){
+        int bytes,adv=text_cluster(f,s,0,0,0,0,&bytes);
         if(pen-x+adv+ell>max_px) break;
-        draw_ui_glyph(pen,y,f,(char)c,fg);
-        pen+=adv;
+        text_cluster(f,s,pen,y,fg,1,&bytes);
+        pen+=adv; s+=bytes;
     }
     draw_ui_text(pen,y,f,"...",fg);
 }
-static int ui_wrap_lines(const struct ui_font*f,const char*s,int w){
-    if(w<8) w=8;
-    int lines=1,pen=0;
-    const char*p=s;
-    while(*p){
-        if(*p=='\n'){ lines++; pen=0; p++; continue; }
-        if(*p==' '){ pen+=f->glyphs[0].adv; p++; continue; }
-        const char*word=p;
-        while(*p&&*p!=' '&&*p!='\n') p++;
-        char buf[96];
-        int n=(int)(p-word); if(n>95) n=95;
-        memcpy(buf,word,n); buf[n]=0;
-        int ww=ui_text_width(f,buf);
-        if(pen>0&&pen+ww>w){ lines++; pen=0; }
-        if(ww>w){                      /* long word: char-break */
-            for(int i=0;buf[i];i++){
-                int adv=f->glyphs[(unsigned char)buf[i]-32].adv;
-                if(pen+adv>w){ lines++; pen=0; }
-                pen+=adv;
-            }
-        } else pen+=ww;
-    }
-    return lines;
-}
-/* word-wrapped proportional text; returns y after the last line */
-static int draw_ui_wrap(int x,int y,int w,const struct ui_font*f,
-                        const char*s,u32 fg,int max_lines){
+/* word-wrap shared by measure + draw; words are byte runs between
+ * spaces/newlines (UTF-8 continuation bytes never match those),
+ * long words break at cluster boundaries. */
+static int GUI_COLD_NOINLINE ui_wrap(const struct ui_font*f,const char*s,int w,
+                   int x,int y,u32 fg,int max_lines,int draw){
     if(w<8) w=8;
     int lines=0,pen=0;
     const char*p=s;
@@ -574,25 +827,52 @@ static int draw_ui_wrap(int x,int y,int w,const struct ui_font*f,
         }
         const char*word=p;
         while(*p&&*p!=' '&&*p!='\n') p++;
-        char buf[96];
-        int n=(int)(p-word); if(n>95) n=95;
+        char buf[160];
+        int n=(int)(p-word);
+        if(n>159){ n=159; while(n>0&&(word[n]&0xC0)==0x80) n--; }
         memcpy(buf,word,n); buf[n]=0;
         int ww=ui_text_width(f,buf);
         if(pen>0&&pen+ww>w){ lines++; pen=0; if(lines>=max_lines) break; }
         if(ww>w){
-            for(int i=0;buf[i]&&lines<max_lines;i++){
-                int adv=f->glyphs[(unsigned char)buf[i]-32].adv;
-                if(pen+adv>w){ lines++; pen=0; if(lines>=max_lines) break; }
-                char one[2]={buf[i],0};
-                draw_ui_text(x+pen,y+lines*f->line_h,f,one,fg);
-                pen+=adv;
+            const char*q=buf;
+            while(*q&&lines<max_lines){
+                int bytes,adv=text_cluster(f,q,0,0,0,0,&bytes);
+                if(pen+adv>w){ lines++; pen=0;
+                               if(lines>=max_lines) break; }
+                if(draw) text_cluster(f,q,x+pen,y+lines*f->line_h,
+                                      fg,1,&bytes);
+                pen+=adv; q+=bytes;
             }
         } else {
-            draw_ui_text(x+pen,y+lines*f->line_h,f,buf,fg);
+            if(draw) draw_ui_text(x+pen,y+lines*f->line_h,f,buf,fg);
             pen+=ww;
         }
     }
+    return lines;
+}
+static int GUI_COLD_NOINLINE ui_wrap_lines(const struct ui_font*f,const char*s,int w){
+    return ui_wrap(f,s,w,0,0,0,1000000,0)+1;
+}
+/* word-wrapped proportional text; returns y after the last line */
+static int GUI_COLD_NOINLINE draw_ui_wrap(int x,int y,int w,const struct ui_font*f,
+                        const char*s,u32 fg,int max_lines){
+    ensure_assets();
+    int lines=ui_wrap(f,s,w,x,y,fg,max_lines,1);
     return y+(lines+1)*f->line_h;
+}
+/* monospace contexts (Editor/Terminal): ASCII keeps its 8px cell;
+ * a Devanagari cluster draws proportionally (body atlas) and
+ * occupies round(advance/8) cells, so cursor math stays exact. */
+static int GUI_COLD_NOINLINE mono_cluster(const char*s,int x,int y,u32 fg,int draw,
+                        int*bytes){
+    if((u8)s[0]<0x80){
+        *bytes=1;
+        if(draw&&s[0]>=32&&s[0]<127) draw_glyph(x,y,s[0],fg);
+        return 1;
+    }
+    int adv=text_cluster(F_BODY,s,x,y+1,fg,draw,bytes);
+    int cells=(adv+4)/8;   /* rounded: headline may touch next cell */
+    return cells<1?1:cells;
 }
 /* legacy name now means proportional body text */
 static void draw_text(int x,int y,const char*s,u32 fg){
@@ -833,7 +1113,7 @@ static struct window*launch_app(int type){
     int w=600,h=460;
     switch(type){
         case APP_TERMINAL: w=640; h=460; break;
-        case APP_AI:       w=440; h=540; break;
+        case APP_AI:       w=720; h=560; break;
         case APP_CALC:     w=320; h=480; break;
         case APP_SETTINGS: w=760; h=560; break;
         case APP_FILES:    w=720; h=500; break;
@@ -939,9 +1219,74 @@ static void input_box(int x,int y,int w,const char*text,
                       const char*placeholder,int focused){
     input_box_icon(x,y,w,text,placeholder,focused,-1);
 }
-static void text_input_key(char*buf,int*len,int max,int ch,int code){
+/* Romanized IME (v1.7): one global composing word. Typed roman
+ * letters accumulate, render as a live Devanagari preview in the
+ * AI/Editor/Terminal inputs, and convert into the field on a word
+ * boundary (space/punctuation/enter). Switching fields mid-word
+ * discards the composition. owner = window id*4+field, -1 = no IME. */
+static int GUI_COLD_NOINLINE ime_compose_char(int ch){
+    return (ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||ch=='~'||ch=='\'';
+}
+static void GUI_COLD_NOINLINE ime_flush_field(char*buf,int*len,int max,int owner){
+    if(!ime_compose_len||owner!=ime_compose_owner) return;
+    char dev[160];
+    int n=ime_convert(ime_compose,dev,sizeof dev);
+    ime_compose_len=0; ime_compose[0]=0;
+    if(n<=0) return;
+    if(*len+n>=max) n=max-1-*len;
+    if(n<=0) return;
+    memcpy(buf+*len,dev,n); *len+=n; buf[*len]=0;
+}
+/* 1 if the key was consumed by composition */
+static int GUI_COLD_NOINLINE ime_field_key(char*buf,int*len,int max,int ch,int code,
+                         int owner){
+    if(!ime_on||owner<0) return 0;
+    if(ime_compose_len&&owner!=ime_compose_owner){
+        ime_compose_len=0; ime_compose[0]=0;    /* focus moved: drop */
+    }
     if(ch=='\b'||ch==0x7F||code==0x109){
-        if(*len>0) buf[--(*len)]=0;
+        if(ime_compose_len){
+            ime_compose[--ime_compose_len]=0; dirty=1; return 1;
+        }
+        return 0;
+    }
+    if(ime_compose_char(ch)){
+        if(ime_compose_len<(int)sizeof ime_compose-1){
+            ime_compose[ime_compose_len++]=(char)ch;
+            ime_compose[ime_compose_len]=0;
+            ime_compose_owner=owner;
+        }
+        dirty=1; return 1;
+    }
+    if(ime_compose_len) ime_flush_field(buf,len,max,owner);
+    return 0;                   /* delimiter itself is caller's */
+}
+static int GUI_COLD_NOINLINE ime_preview(int owner,char*out,int cap){
+    if(!ime_on||!ime_compose_len||owner!=ime_compose_owner) return 0;
+    int n=ime_convert(ime_compose,out,cap);
+    return n>0?n:0;
+}
+/* byte offset of the last cluster in buf[0..len) */
+static int GUI_COLD_NOINLINE last_cluster_start(const char*buf,int len){
+    int i=0,prev=0;
+    while(i<len){
+        prev=i;
+        if((u8)buf[i]<0x80) i++;
+        else {
+            int cps[12],ncps,cp;
+            int n=utf8_decode(buf+i,&cp);
+            int adv=(cp>=0x900&&cp<=0x97F)
+                    ?dev_cluster_scan(buf+i,cps,&ncps):n;
+            i+=i+adv>len?len-i:adv;
+        }
+    }
+    return prev;
+}
+static void GUI_COLD_NOINLINE text_input_key(char*buf,int*len,int max,int ch,int code,
+                           int owner){
+    if(ime_field_key(buf,len,max,ch,code,owner)) return;
+    if(ch=='\b'||ch==0x7F||code==0x109){
+        if(*len>0){ *len=last_cluster_start(buf,*len); buf[*len]=0; }
     } else if(ch>=32&&ch<127&&*len<max-1){
         buf[*len]=(char)ch;
         buf[++(*len)]=0;
@@ -949,8 +1294,7 @@ static void text_input_key(char*buf,int*len,int max,int ch,int code){
     dirty=1;
 }
 
-static void draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
-    (void)w;
+static void GUI_COLD draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
     int surf_h=ch-28;
     fill_rounded(cx,cy,cw,surf_h,8,COL_SUNKEN);
     border_rounded(cx,cy,cw,surf_h,8,COL_EDGE);
@@ -966,24 +1310,56 @@ static void draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
     if(start_row<0) start_row=0;
     if(start_row+rows>total_rows) start_row=total_rows-rows;
     if(start_row<0) start_row=0;
+    /* The console grid stores UTF-8 bytes one per cell; rendering
+     * re-segments each row into clusters and compacts the pen, so
+     * Devanagari occupies its real width, not one cell per byte.
+     * Pure-ASCII rows land on exactly the old cell positions. */
+    ensure_assets();
+    int cur_y=console_cursor_y()-start_row;
+    int cursor_pen=-1;
     clip_set(cx+pad,cy+pad,cols*8,rows*16);
     for(int r=0;r<rows;r++){
         int gy=start_row+r;
         if(gy>=total_rows) break;
-        for(int cix=0;cix<cols;cix++){
-            int gx=start_col+cix;
-            if(gx>=total_cols) break;
-            char ch=console_grid_char(gx,gy);
-            if(ch!=' ')
-                draw_glyph(cx+pad+cix*8,cy+pad+r*16,ch,
-                           console_palette_color(console_grid_color(gx,gy)));
+        char rowbuf[144];
+        int rn=0;
+        for(int gx=start_col;gx<total_cols&&rn<143;gx++)
+            rowbuf[rn++]=console_grid_char(gx,gy);
+        rowbuf[rn]=0;
+        int pen=cx+pad,i=0;
+        while(i<rn){
+            if(gy==cursor_row&&start_col+i>=console_cursor_x()&&
+               cursor_pen<0) cursor_pen=pen;
+            int bytes,cells;
+            u32 col=console_palette_color(
+                        console_grid_color(start_col+i,gy));
+            if(rowbuf[i]==' '){ bytes=1; cells=1; }
+            else cells=mono_cluster(rowbuf+i,pen,cy+pad+r*16,col,1,
+                                    &bytes);
+            pen+=cells*8; i+=bytes;
+            if(pen>cx+pad+cols*8) break;
         }
+        if(gy==cursor_row&&cursor_pen<0) cursor_pen=pen;
     }
     clip_reset();
-    int cur_x=console_cursor_x()-start_col;
-    int cur_y=console_cursor_y()-start_row;
-    if(cur_x>=0&&cur_x<cols&&cur_y>=0&&cur_y<rows&&(ticks/50)%2==0)
-        fill_rect(cx+pad+cur_x*8,cy+pad+cur_y*16+14,8,2,accent_color);
+    if(cur_y>=0&&cur_y<rows&&cursor_pen>=0){
+        char prev[160];
+        int pn=ime_preview(w->id*4+3,prev,sizeof prev);
+        if(pn>0){               /* live IME composition preview */
+            int pen=cursor_pen;
+            const char*q=prev;
+            while(*q){
+                int bytes,cells=mono_cluster(q,pen,cy+pad+cur_y*16,
+                                             accent_color,1,&bytes);
+                pen+=cells*8; q+=bytes;
+            }
+            fill_rect(cursor_pen,cy+pad+cur_y*16+15,
+                      pen-cursor_pen,1,accent_color);
+            cursor_pen=pen;
+        }
+        if((ticks/50)%2==0)
+            fill_rect(cursor_pen,cy+pad+cur_y*16+14,8,2,accent_color);
+    }
     draw_scrollbar(cx+cw-10,cy+8,surf_h-16,total_rows,rows,start_row);
     draw_ui_text(cx,cy+ch-18,F_CAP,"Session: intent console",COL_DIM);
     draw_ui_text(cx+cw-ui_text_width(F_CAP,"Shared with serial"),
@@ -1007,7 +1383,7 @@ static int file_list_indices(struct window*w,int*idx,int max){
     }
     return n;
 }
-static void draw_files(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
     input_box(cx,cy,cw,w->input,"Search objects by meaning",
               w->field_focus==0);
     int idx0[MAX_OBJECTS];
@@ -1101,7 +1477,7 @@ static void draw_files(struct window*w,int cx,int cy,int cw,int ch){
     draw_button_icon(cx+FILES_MAIN_X+268,by,88,32,"Delete",2,ICON_TRASH);
     draw_button(cx+FILES_MAIN_X+364,by,80,32,"Sync",0);
 }
-static void files_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD files_click(struct window*w,int lx,int ly,int cw,int ch){
     if(ly<36){ w->field_focus=0; dirty=1; return; }
     int body_y=FILES_LIST_Y,body_h=ch-FILES_LIST_Y-48;
     if(point_in(lx,ly,0,body_y,FILES_SIDE_W,body_h)){
@@ -1173,7 +1549,7 @@ static void stat_card(int x,int y,int w,const char*label,
     draw_ui_text_clip(x+16,y+28,F_TITLE,value,COL_TEXT,w-32);
     draw_ui_text_clip(x+16,y+56,F_CAP,sub,COL_DIM,w-32);
 }
-static void draw_monitor(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_monitor(struct window*w,int cx,int cy,int cw,int ch){
     (void)w;
     u32 total_kb,used_kb,ht,hu,fb;
     pmm_stats(&total_kb,&used_kb);
@@ -1233,12 +1609,12 @@ static void draw_monitor(struct window*w,int cx,int cy,int cw,int ch){
 }
 
 static void settings_save(void){
-    char buf[192];
+    char buf[224];
     snprintf(buf,sizeof buf,
              "theme=%s\naccent=%d\nwallpaper=%d\nmouse_speed=%d\n"
-             "icons=%d\nseconds=%d\n",
+             "icons=%d\nseconds=%d\nlang=%s\nime=%d\n",
              TH->name,accent_idx,wallpaper_style,mouse_speed,
-             icons_visible,seconds_visible);
+             icons_visible,seconds_visible,lang_ne?"ne":"en",ime_on);
     obj_replace(PR_USER,"desktop-settings","desktop settings",buf);
     obj_sync();
 }
@@ -1274,6 +1650,8 @@ static void settings_parse(const char*content){
     }
     if((p=strcasestr(content,"icons="))) icons_visible=atoi(p+6)!=0;
     if((p=strcasestr(content,"seconds="))) seconds_visible=atoi(p+8)!=0;
+    if((p=strcasestr(content,"lang="))) lang_ne=(p[5]=='n'&&p[6]=='e');
+    if((p=strcasestr(content,"ime="))) ime_on=atoi(p+4)!=0;
 }
 static void settings_load(void){
     struct object*o=obj_find("desktop-settings");
@@ -1297,7 +1675,7 @@ static void settings_card_rect(int i,int cw,int*x,int*y){
     *x=SET_MAIN_X+(i%4)*(w+8);
     *y=SET_CARD_Y+(i/4)*(SET_CARD_H+8);
 }
-static void draw_theme_card(int i,int x,int y,int w,int h){
+static void GUI_COLD draw_theme_card(int i,int x,int y,int w,int h){
     const struct theme*t=&themes[i];
     int selected=(i==theme_idx);
     int ph=h-32;                        /* preview height */
@@ -1337,9 +1715,10 @@ static void setting_row(int x,int y,int w,const char*label,
     draw_switch(x+w-44,y+4,on);
 }
 static const char*set_pages[4]={"Appearance","Desktop","System","Permissions"};
+static const char*set_pages_ne[4]={"उपस्थिति","डेस्कटप","प्रणाली","अनुमतिहरू"};
 static const int set_page_icons[4]={ICON_PALETTE,ICON_MONITOR_UI,
                                     ICON_CPU,ICON_SHIELD};
-static void draw_settings(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
     char buf[160];
     int main_x=cx+SET_MAIN_X,main_w=cw-SET_MAIN_X;
     /* sidebar */
@@ -1354,7 +1733,8 @@ static void draw_settings(struct window*w,int cx,int cy,int cw,int ch){
         if(sel) fill_rounded(cx+8,iy+10,3,20,1,accent_color);
         draw_icon(set_page_icons[i],cx+20,iy+10,20,
                   sel?accent_color:COL_DIM);
-        draw_ui_text(cx+50,iy+12,F_BODY,set_pages[i],
+        draw_ui_text(cx+50,iy+12,F_BODY,
+                     lang_ne?set_pages_ne[i]:set_pages[i],
                      sel?COL_TEXT:COL_DIM);
     }
     draw_ui_text(cx+20,cy+ch-44,F_BOLD,"Noema 1.4",COL_DIM);
@@ -1430,6 +1810,14 @@ static void draw_settings(struct window*w,int cx,int cy,int cw,int ch){
             draw_ui_text(bx+(40-ui_text_width(F_BODY,buf))/2,y+10,
                          F_BODY,buf,mouse_speed==i+1?COL_TEXT:COL_DIM);
         }
+        y+=64;
+        setting_row(main_x,y,main_w,"Language - भाषा (Nepali)",
+                    "AI tabs, Settings and desktop labels in Nepali",
+                    lang_ne);
+        y+=64;
+        setting_row(main_x,y,main_w,"Romanized Nepali input",
+                    "Type namaste, get नमस्ते in AI, Editor, Terminal",
+                    ime_on);
         return;
     }
     if(w->settings_page==2){
@@ -1504,7 +1892,7 @@ static void draw_settings(struct window*w,int cx,int cy,int cw,int ch){
                  "grants it proposes wait for your confirmation.",
                  COL_DIM,3);
 }
-static void settings_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD settings_click(struct window*w,int lx,int ly,int cw,int ch){
     (void)ch;
     if(point_in(lx,ly,0,0,SET_SIDE_W,ch)){
         for(int i=0;i<4;i++)
@@ -1559,6 +1947,16 @@ static void settings_click(struct window*w,int lx,int ly,int cw,int ch){
             if(point_in(lx,ly,sx+4+i*43,y+2,40,32)){
                 mouse_speed=i+1; settings_save(); dirty=1; return;
             }
+        y+=64;
+        if(point_in(lx,ly,SET_MAIN_X+main_w-48,y,48,36)){
+            lang_ne=!lang_ne; settings_save(); dirty=1; return;
+        }
+        y+=64;
+        if(point_in(lx,ly,SET_MAIN_X+main_w-48,y,48,36)){
+            ime_on=!ime_on;
+            if(!ime_on){ ime_compose_len=0; ime_compose[0]=0; }
+            settings_save(); dirty=1; return;
+        }
         return;
     }
     if(w->settings_page==2){
@@ -1615,7 +2013,7 @@ static int br_pending_bar(void){
     return browser_agent_pending()||browser_download_pending()||
            browser_trust_pending(host,sizeof host,fp,sizeof fp);
 }
-static void draw_browser(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_browser(struct window*w,int cx,int cy,int cw,int ch){
     browser_init();
     browser_pump();
     browser_sync_input(w);
@@ -1770,7 +2168,7 @@ static void draw_browser(struct window*w,int cx,int cy,int cw,int ch){
         draw_button(cx+cw-86,by+3,80,30,"Deny",2);
     }
 }
-static void browser_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD browser_click(struct window*w,int lx,int ly,int cw,int ch){
     int sidebar_w=br_sidebar_w(cw);
     int page_w=cw-sidebar_w-(sidebar_w?12:0);
     /* tab strip */
@@ -1861,7 +2259,7 @@ static void browser_click(struct window*w,int lx,int ly,int cw,int ch){
         dirty=1;
     }
 }
-static void browser_key(struct window*w,int ch,int code){
+static void GUI_COLD browser_key(struct window*w,int ch,int code){
     if(code==0x101){ browser_scroll_by(-3); dirty=1; return; }
     if(code==0x102){ browser_scroll_by(3); dirty=1; return; }
     if(code==0x107){ browser_scroll_by(-18); dirty=1; return; }
@@ -1893,12 +2291,12 @@ static void browser_key(struct window*w,int ch,int code){
         }
         dirty=1;
     } else {
-        text_input_key(w->input,&w->input_len,sizeof w->input,ch,code);
+        text_input_key(w->input,&w->input_len,sizeof w->input,ch,code,-1);
     }
 }
 
 #define NET_BTN_Y 332
-static void draw_network(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_network(struct window*w,int cx,int cy,int cw,int ch){
     (void)ch;
     struct net_link_info info;
     virtio_link_info(&info);
@@ -1973,7 +2371,7 @@ static void draw_network(struct window*w,int cx,int cy,int cw,int ch){
                           "Apps need the NET capability: grant app network 60",
                           COL_DIM,cw);
 }
-static void network_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD network_click(struct window*w,int lx,int ly,int cw,int ch){
     (void)cw;(void)ch;
     int y=NET_BTN_Y;
     if(point_in(lx,ly,0,y,132,32)){
@@ -2001,7 +2399,7 @@ static void network_click(struct window*w,int lx,int ly,int cw,int ch){
     dirty=1;
 }
 
-static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_editor(struct window*w,int cx,int cy,int cw,int ch){
     input_box(cx,cy,cw-356,w->editor_name,"Object name",
               w->field_focus==1);
     draw_button_icon(cx+cw-344,cy,80,32,"New",0,ICON_FILE);
@@ -2014,9 +2412,12 @@ static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
     int pad=14,gutter=44;
     int cols=(cw-gutter-pad-12)/8,rows=(eh-2*pad)/16;
     int line=0,col=0,cur_line=0,cur_col=0;
-    for(int i=0;i<w->editor_cursor&&i<w->editor_len;i++){
-        if(w->editor[i]=='\n'){ cur_line++; cur_col=0; }
-        else if(++cur_col>=cols){ cur_line++; cur_col=0; }
+    for(int i=0;i<w->editor_cursor&&i<w->editor_len;){
+        if(w->editor[i]=='\n'){ cur_line++; cur_col=0; i++; continue; }
+        int bytes,cells=mono_cluster(w->editor+i,0,0,0,0,&bytes);
+        if(cur_col>0&&cur_col+cells>cols){ cur_line++; cur_col=0; }
+        cur_col+=cells; i+=bytes;
+        if(cur_col>=cols){ cur_line++; cur_col=0; }
     }
     int start_line=cur_line-rows+1;
     if(start_line<0) start_line=0;
@@ -2027,9 +2428,12 @@ static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
     fill_rect(cx+gutter,ey+8,1,eh-16,COL_EDGE);
     int total_lines=1;
     { int l=0,c=0;
-      for(int i=0;i<w->editor_len;i++){
-          if(w->editor[i]=='\n'){ l++; c=0; }
-          else if(++c>=cols){ l++; c=0; }
+      for(int i=0;i<w->editor_len;){
+          if(w->editor[i]=='\n'){ l++; c=0; i++; continue; }
+          int bytes,cells=mono_cluster(w->editor+i,0,0,0,0,&bytes);
+          if(c>0&&c+cells>cols){ l++; c=0; }
+          c+=cells; i+=bytes;
+          if(c>=cols){ l++; c=0; }
       }
       total_lines=l+1; }
     for(int r=0;r<rows&&start_line+r<total_lines;r++){
@@ -2040,18 +2444,39 @@ static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
                      start_line+r==cur_line?COL_TEXT:COL_DIM);
     }
     clip_set(cx+gutter+pad,ey+pad,cols*8,rows*16);
+    ensure_assets();
     line=0; col=0;
-    for(int i=0;i<w->editor_len;i++){
-        char c=w->editor[i];
-        if(c=='\n'){ line++; col=0; continue; }
+    for(int i=0;i<w->editor_len;){
+        if(w->editor[i]=='\n'){ line++; col=0; i++; continue; }
+        int bytes,cells=mono_cluster(w->editor+i,0,0,0,0,&bytes);
+        if(col>0&&col+cells>cols){ line++; col=0; }
         if(line>=start_line&&line<start_line+rows)
-            draw_glyph(cx+gutter+pad+col*8,
-                       ey+pad+(line-start_line)*16,c,COL_TEXT);
-        if(++col>=cols){ line++; col=0; }
+            mono_cluster(w->editor+i,cx+gutter+pad+col*8,
+                         ey+pad+(line-start_line)*16,COL_TEXT,1,&bytes);
+        col+=cells; i+=bytes;
+        if(col>=cols){ line++; col=0; }
+    }
+    int prev_cells=0;
+    if(w->field_focus==0&&cur_line>=start_line&&
+       cur_line<start_line+rows){
+        char prev[160];
+        if(ime_preview(w->id*4+1,prev,sizeof prev)>0){
+            int pen=cx+gutter+pad+cur_col*8;
+            const char*q=prev;
+            while(*q){
+                int bytes,cells=mono_cluster(q,pen,
+                    ey+pad+(cur_line-start_line)*16,accent_color,1,
+                    &bytes);
+                pen+=cells*8; prev_cells+=cells; q+=bytes;
+            }
+            fill_rect(cx+gutter+pad+cur_col*8,
+                      ey+pad+(cur_line-start_line)*16+15,
+                      prev_cells*8,1,accent_color);
+        }
     }
     clip_reset();
     if(w->field_focus==0&&(ticks/50)%2==0&&cur_line>=start_line)
-        fill_rect(cx+gutter+pad+cur_col*8,
+        fill_rect(cx+gutter+pad+(cur_col+prev_cells)*8,
                   ey+pad+(cur_line-start_line)*16+14,8,2,accent_color);
     draw_scrollbar(cx+cw-10,ey+8,eh-16,
                    cur_line+8>rows?cur_line+8:rows,rows,start_line);
@@ -2063,6 +2488,13 @@ static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
     snprintf(buf,sizeof buf,"Ln %d, Col %d  -  %d characters  -  Ctrl+S",
              cur_line+1,cur_col+1,w->editor_len);
     draw_ui_text(cx+cw-ui_text_width(F_CAP,buf),cy+ch-18,F_CAP,buf,COL_DIM);
+}
+static void GUI_COLD_NOINLINE editor_insert(struct window*w,const char*str,int n){
+    if(n<=0||w->editor_len+n>=(int)sizeof w->editor) return;
+    memmove(w->editor+w->editor_cursor+n,w->editor+w->editor_cursor,
+            w->editor_len-w->editor_cursor+1);
+    memcpy(w->editor+w->editor_cursor,str,n);
+    w->editor_cursor+=n; w->editor_len+=n; w->editor_dirty=1;
 }
 static void editor_load(struct window*w){
     struct object*o=obj_find(w->editor_name);
@@ -2076,6 +2508,12 @@ static void editor_load(struct window*w){
     dirty=1;
 }
 static void editor_save(struct window*w){
+    if(ime_compose_len&&ime_compose_owner==w->id*4+1){
+        char dev[160];
+        int n=ime_convert(ime_compose,dev,sizeof dev);
+        ime_compose_len=0; ime_compose[0]=0;
+        if(n>0) editor_insert(w,dev,n);
+    }
     if(!w->editor_name[0]){ gui_notify("Name the object first"); return; }
     int rc=obj_replace(PR_USER,w->editor_name,"editor note",w->editor);
     if(rc==0) obj_sync();
@@ -2083,7 +2521,7 @@ static void editor_save(struct window*w){
     gui_notify(rc==0?"Saved and synced":"Save failed");
     dirty=1;
 }
-static void editor_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD editor_click(struct window*w,int lx,int ly,int cw,int ch){
     (void)ch;
     if(point_in(lx,ly,0,0,cw-356,32)){ w->field_focus=1; dirty=1; return; }
     if(point_in(lx,ly,cw-344,0,80,32)){
@@ -2100,38 +2538,70 @@ static void editor_click(struct window*w,int lx,int ly,int cw,int ch){
         w->field_focus=0; dirty=1;
     }
 }
-static void editor_key(struct window*w,int ch,int code,int mods){
+static void GUI_COLD editor_key(struct window*w,int ch,int code,int mods){
     if(w->field_focus==1){
         int len=strlen(w->editor_name);
-        text_input_key(w->editor_name,&len,sizeof w->editor_name,ch,code);
+        if(ch=='\n')
+            ime_flush_field(w->editor_name,&len,
+                            sizeof w->editor_name,w->id*4+2);
+        else
+            text_input_key(w->editor_name,&len,sizeof w->editor_name,
+                           ch,code,w->id*4+2);
         if(ch=='\n') editor_load(w);
         return;
     }
     if((mods&2)&&ch=='s'){ editor_save(w); return; }
+    if(ime_on&&ime_compose_char(ch)){
+        char dummy[2]={0,0}; int dl=0;
+        ime_field_key(dummy,&dl,sizeof dummy,ch,code,w->id*4+1);
+        return;
+    }
+    if(ime_on&&ime_compose_len&&ime_compose_owner==w->id*4+1){
+        if(ch=='\b'||ch==0x7F){
+            ime_compose[--ime_compose_len]=0; dirty=1; return;
+        }
+        char dev[160];
+        int n=ime_convert(ime_compose,dev,sizeof dev);
+        ime_compose_len=0; ime_compose[0]=0;
+        if(n>0) editor_insert(w,dev,n);
+        /* delimiter key itself falls through and inserts */
+    }
     if(ch=='\b'||ch==0x7F){
         if(w->editor_cursor>0){
-            memmove(w->editor+w->editor_cursor-1,w->editor+w->editor_cursor,
+            int start=last_cluster_start(w->editor,w->editor_cursor);
+            memmove(w->editor+start,w->editor+w->editor_cursor,
                     w->editor_len-w->editor_cursor+1);
-            w->editor_cursor--; w->editor_len--;
+            w->editor_len-=w->editor_cursor-start;
+            w->editor_cursor=start;
             w->editor_dirty=1;
         }
-    } else if(code==0x109){             /* delete */
+    } else if(code==0x109){             /* delete next cluster */
         if(w->editor_cursor<w->editor_len){
-            memmove(w->editor+w->editor_cursor,w->editor+w->editor_cursor+1,
-                    w->editor_len-w->editor_cursor);
-            w->editor_len--;
+            int bytes;
+            mono_cluster(w->editor+w->editor_cursor,0,0,0,0,&bytes);
+            if(w->editor[w->editor_cursor]=='\n') bytes=1;
+            memmove(w->editor+w->editor_cursor,
+                    w->editor+w->editor_cursor+bytes,
+                    w->editor_len-w->editor_cursor-bytes+1);
+            w->editor_len-=bytes;
+            w->editor_dirty=1;
         }
-    } else if(code==0x103){ if(w->editor_cursor>0) w->editor_cursor--; }
-    else if(code==0x104){ if(w->editor_cursor<w->editor_len) w->editor_cursor++; }
+    } else if(code==0x103){
+        if(w->editor_cursor>0)
+            w->editor_cursor=last_cluster_start(w->editor,
+                                                w->editor_cursor);
+    } else if(code==0x104){
+        if(w->editor_cursor<w->editor_len){
+            int bytes;
+            mono_cluster(w->editor+w->editor_cursor,0,0,0,0,&bytes);
+            w->editor_cursor+=bytes;
+        }
+    }
     else if(code==0x105) w->editor_cursor=0;
     else if(code==0x106) w->editor_cursor=w->editor_len;
-    else if((ch=='\n'||ch=='\t'||(ch>=32&&ch<127))&&
-            w->editor_len<(int)sizeof w->editor-2){
-        memmove(w->editor+w->editor_cursor+1,w->editor+w->editor_cursor,
-                w->editor_len-w->editor_cursor+1);
-        w->editor[w->editor_cursor++]=(char)(ch=='\t'?' ':ch);
-        w->editor_len++;
-        w->editor_dirty=1;
+    else if(ch=='\n'||ch=='\t'||(ch>=32&&ch<127)){
+        char c=(char)(ch=='\t'?' ':ch);
+        editor_insert(w,&c,1);
     }
     dirty=1;
 }
@@ -2182,7 +2652,7 @@ static const char*calc_keys[20]={
     "C","/","*","<","7","8","9","-","4","5","6","+",
     "1","2","3","=","0","%","(",")"
 };
-static void draw_calc(struct window*w,int cx,int cy,int cw,int ch){
+static void GUI_COLD draw_calc(struct window*w,int cx,int cy,int cw,int ch){
     fill_rounded(cx,cy,cw,96,12,COL_SUNKEN);
     border_rounded(cx,cy,cw,96,12,COL_EDGE);
     if(w->calc_expr[0])
@@ -2225,7 +2695,7 @@ static void calc_press(struct window*w,const char*key){
     }
     dirty=1;
 }
-static void calc_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD calc_click(struct window*w,int lx,int ly,int cw,int ch){
     int bw=(cw-24)/4,bh=(ch-112-32)/5;
     for(int i=0;i<20;i++){
         int x=(i%4)*(bw+8),y=112+(i/4)*(bh+8);
@@ -2248,7 +2718,7 @@ static void ai_append(struct window*w,const char*text){
 static int contains_ci(const char*s,const char*needle){
     return strcasestr(s,needle)!=NULL;
 }
-static void ai_handle_prompt(struct window*w,const char*prompt){
+static void GUI_COLD ai_handle_prompt(struct window*w,const char*prompt){
     char line[192];
     snprintf(line,sizeof line,"\nYou: %s\n",prompt);
     ai_append(w,line);
@@ -2335,7 +2805,7 @@ static void ai_handle_prompt(struct window*w,const char*prompt){
     w->ai_busy=1;
     ai_append(w,"Noema: ");
 }
-static void ai_confirm(struct window*w,int yes){
+static void GUI_COLD ai_confirm(struct window*w,int yes){
     char line[160];
     if(!yes){
         ai_append(w,"Noema: cancelled, nothing changed.\n");
@@ -2348,6 +2818,16 @@ static void ai_confirm(struct window*w,int yes){
         snprintf(line,sizeof line,"Noema: granted app %s (revoke in Settings).\n",
                  w->ai_pending_arg);
         ai_append(w,line);
+    } else if(w->ai_pending_action==3){
+        /* sensitive sensor grant: 1h expiry, audited, revocable in tab */
+        cap_grant(w->ai_pending_principal,w->ai_pending_right,3600);
+        audit_log(PR_USER,"desktop confirmed sensitive grant",1);
+        snprintf(line,sizeof line,
+                 "Noema: granted %s for 1 hour. Revoke any time in "
+                 "Permissions; indicator lights while in use.\n",
+                 w->ai_pending_arg);
+        ai_append(w,line);
+        gui_notify("Sensitive permission granted (1h)");
     } else if(w->ai_pending_action==2){
         int rc=obj_delete(PR_USER,w->ai_pending_arg);
         snprintf(line,sizeof line,"Noema: %s '%s'.\n",
@@ -2395,7 +2875,261 @@ static int ai_segments(struct window*w,struct ai_segment*segs,int max){
 static const char*ai_chips[3]={"Open Calculator","System info",
                                "Search security"};
 static int ai_chip_w(int i){ return ui_text_width(F_CAP,ai_chips[i])+28; }
-static void draw_ai(struct window*w,int cx,int cy,int cw,int ch){
+
+/* AI window tabs: Assistant | Permissions | Models | Audit.
+ * Step 1 of the ai-services panel port: strip + dispatch; the
+ * Assistant tab is the existing chat, other tabs show live counts
+ * until their panels land (steps 2/4/5). */
+static const char*ai_tab_names[4]={"Assistant","Permissions","Models","Audit"};
+static const char*ai_tab_names_ne[4]=
+    {"सहायक","अनुमतिहरू","मोडेलहरू","लेखापरीक्षण"};
+static const char*ai_tab_label(int i){
+    return lang_ne?ai_tab_names_ne[i]:ai_tab_names[i];
+}
+static int ai_tab_w(int i){ return ui_text_width(F_CAP,ai_tab_label(i))+32; }
+static void GUI_COLD draw_ai_tabs(struct window*w,int cx,int cy){
+    int x=cx;
+    for(int i=0;i<4;i++){
+        int tw=ai_tab_w(i);
+        int on=w->ai_tab==i;
+        int hover=point_in(mouse_x,mouse_y,x,cy,tw,28);
+        fill_rounded(x,cy,tw,28,14,on?surf_selected():
+                     hover?surf_hover():COL_PANEL2);
+        border_rounded(x,cy,tw,28,14,on?accent_color:COL_EDGE);
+        draw_ui_text(x+16,cy+7,F_CAP,ai_tab_label(i),
+                     on?COL_TEXT:COL_DIM);
+        x+=tw+8;
+    }
+}
+
+/* Permissions matrix (step 2): sensor rights for PR_AI services and
+ * app rights for PR_APP, driven by the real capability table.
+ * Sensitive OFF->ON raises the confirm card (action 3, 1h expiry);
+ * ON->OFF revokes instantly. Nothing here is UI-only state. */
+struct ai_perm { const char*name; const char*desc; u32 right;
+                 int principal; int sensitive; };
+static const struct ai_perm ai_perms[9]={
+    {"Microphone","Listening - indicator lit while live",RIGHT_MIC,PR_AI,1},
+    {"Camera","Vision - count/location only, never identity",RIGHT_CAMERA,PR_AI,1},
+    {"Screen capture","Screen - sensitive text redacted in reports",RIGHT_SCREEN,PR_AI,1},
+    {"Screen control","Clicks/keys - approval before every action",RIGHT_SCREEN_CTRL,PR_AI,1},
+    {"Voice clone","Named consent required, recorded on confirm",RIGHT_VOICE_CLONE,PR_AI,1},
+    {"Graphical windows","Apps may open capability-gated windows",RIGHT_GUI,PR_APP,0},
+    {"AI requests","Apps may ask the local model",RIGHT_AI,PR_APP,0},
+    {"Input events","Apps may receive keyboard and mouse input",RIGHT_INPUT,PR_APP,0},
+    {"Inter-process messages","Apps may exchange IPC messages",RIGHT_IPC,PR_APP,0},
+};
+#define AI_PERM_ROW_H 44
+static int ai_perm_row_y(int i){ return i<5?24+i*AI_PERM_ROW_H
+                                            :268+(i-5)*AI_PERM_ROW_H; }
+static void GUI_COLD draw_ai_permissions(struct window*w,int cx,int cy,int cw,int ch){
+    draw_ui_text(cx,cy,F_CAP,
+        "SENSORS - SENSITIVE, CONFIRMATION REQUIRED, 1H EXPIRY",COL_DIM);
+    draw_ui_text(cx,cy+244,F_CAP,"APPS",COL_DIM);
+    for(int i=0;i<9;i++){
+        const struct ai_perm*p=&ai_perms[i];
+        int y=cy+ai_perm_row_y(i);
+        int on=(cap_rights_of(p->principal)&p->right)!=0;
+        draw_ui_text(cx,y,F_BODY,p->name,COL_TEXT);
+        if(p->sensitive)
+            draw_ui_text(cx+ui_text_width(F_BODY,p->name)+10,y+2,
+                         F_CAP,"sensitive",COL_AMBER);
+        draw_ui_text_clip(cx,y+20,F_CAP,p->desc,COL_DIM,cw-64);
+        draw_switch(cx+cw-44,y+4,on);
+        if(i!=4&&i!=8) fill_rect(cx,y+AI_PERM_ROW_H-6,cw,1,COL_EDGE);
+    }
+    if(w->ai_pending_action==3){
+        int card_y=cy+ch-120;
+        char buf[160];
+        fill_rounded(cx,card_y,cw,104,12,COL_PANEL2);
+        border_rounded(cx,card_y,cw,104,12,COL_AMBER);
+        draw_icon(ICON_SHIELD,cx+16,card_y+14,20,COL_AMBER);
+        draw_ui_text(cx+46,card_y+14,F_BOLD,
+                     "Confirm sensitive permission",COL_TEXT);
+        snprintf(buf,sizeof buf,
+                 "Grant %s to AI services for 1 hour? Use is "
+                 "audit-logged, the top-bar indicator lights while "
+                 "live, and revoking here stops it instantly.",
+                 w->ai_pending_arg);
+        draw_ui_wrap(cx+46,card_y+36,cw-62,F_CAP,buf,COL_DIM,2);
+        draw_button(cx+cw-300,card_y+62,140,32,"Cancel",0);
+        draw_button(cx+cw-148,card_y+62,132,32,"Confirm",1);
+    }
+}
+static void GUI_COLD ai_perm_click(struct window*w,int lx,int ly,int cw,int ch){
+    /* ly/ch already shifted below the tab strip */
+    if(w->ai_pending_action==3){
+        if(point_in(lx,ly,cw-148,ch-58,132,32)) ai_confirm(w,1);
+        else if(point_in(lx,ly,cw-300,ch-58,140,32)) ai_confirm(w,0);
+        dirty=1; return;
+    }
+    for(int i=0;i<9;i++){
+        const struct ai_perm*p=&ai_perms[i];
+        int y=ai_perm_row_y(i);
+        if(!point_in(lx,ly,cw-52,y,52,36)) continue;
+        int on=(cap_rights_of(p->principal)&p->right)!=0;
+        if(on){
+            cap_revoke(p->principal,p->right);
+            audit_log(PR_USER,"desktop permission revoked",1);
+            gui_notify("Permission revoked");
+        }else if(p->sensitive){
+            w->ai_pending_action=3;
+            w->ai_pending_right=p->right;
+            w->ai_pending_principal=p->principal;
+            strncpy(w->ai_pending_arg,p->name,
+                    sizeof w->ai_pending_arg-1);
+            w->ai_pending_arg[sizeof w->ai_pending_arg-1]=0;
+        }else{
+            cap_grant(p->principal,p->right,0);
+            audit_log(PR_USER,"desktop permission granted",1);
+            gui_notify("Permission granted");
+        }
+        dirty=1; return;
+    }
+}
+
+/* Models tab (step 4): read-only rows over the v1.6 model store -
+ * one catalogue, consumed not duplicated. Verify runs the real
+ * SHA-256 pack check; installs stay on the approval-gated
+ * `ai pull ... confirm` path (network + confirm card). */
+#define AI_MODEL_ROW_H 44
+static int ai_model_row_count(void){
+    int n=0;
+    for(int i=0;pack_at(i)&&n<8;i++)
+        if(pack_at(i)->state==1) n++;
+    return n;
+}
+static const struct pack_entry*ai_model_row(int row){
+    int n=0;
+    for(int i=0;pack_at(i);i++){
+        if(pack_at(i)->state!=1) continue;
+        if(n==row) return pack_at(i);
+        n++;
+    }
+    return NULL;
+}
+static void GUI_COLD draw_ai_models(struct window*w,int cx,int cy,int cw,int ch){
+    (void)w;
+    char buf[160];
+    draw_ui_text(cx,cy,F_CAP,
+        "INSTALLED PACKS - ONE CATALOGUE (V1.7 MODEL STORE)",COL_DIM);
+    int rows=ai_model_row_count();
+    if(rows==0){
+        draw_ui_wrap(cx,cy+32,cw,F_BODY,
+            "No packs installed (core image). Build the AI image or "
+            "use the approval-gated pull: ai pull <name> <url> confirm. "
+            "Catalogue is Apache-2.0/MIT only; hash mismatch "
+            "quarantines a pack.",COL_DIM,4);
+        return;
+    }
+    for(int i=0;i<rows;i++){
+        const struct pack_entry*e=ai_model_row(i);
+        int y=cy+24+i*AI_MODEL_ROW_H;
+        draw_ui_text(cx,y,F_BODY,e->name,COL_TEXT);
+        snprintf(buf,sizeof buf,"%s %s - %u MiB disk, ~%u MiB RAM, rev %s",
+                 e->task,e->quant,e->bytes/1048576,e->ram_mib,e->revision);
+        draw_ui_text_clip(cx,y+20,F_CAP,buf,COL_DIM,cw-190);
+        draw_ui_text(cx+cw-176,y+6,F_CAP,e->licence,COL_GREEN);
+        draw_button(cx+cw-84,y,84,30,"Verify",0);
+        if(i<rows-1) fill_rect(cx,y+AI_MODEL_ROW_H-6,cw,1,COL_EDGE);
+    }
+    snprintf(buf,sizeof buf,
+             "%d installed, %u MiB free in pack store. Verify = full "
+             "SHA-256 check. Installs need confirmation (ai pull).",
+             pack_count(),pack_store_free_mib());
+    draw_ui_wrap(cx,cy+ch-36,cw,F_CAP,buf,COL_DIM,2);
+}
+static void GUI_COLD ai_model_click(struct window*w,int lx,int ly,int cw,int ch){
+    (void)w; (void)ch;
+    int rows=ai_model_row_count();
+    for(int i=0;i<rows;i++){
+        int y=24+i*AI_MODEL_ROW_H;
+        if(!point_in(lx,ly,cw-84,y,84,30)) continue;
+        const struct pack_entry*e=ai_model_row(i);
+        char name[32],msg[80];
+        strncpy(name,e->name,sizeof name-1); name[sizeof name-1]=0;
+        int rc=pack_verify_command(name);
+        snprintf(msg,sizeof msg,"Verify %s: %s",name,
+                 rc==0?"SHA-256 ok":"FAILED - quarantined");
+        gui_notify(msg);
+        audit_log(PR_USER,"desktop model verify",rc==0);
+        dirty=1;
+        return;
+    }
+}
+
+/* Audit tab (step 5): read-only view of the kernel audit ring
+ * (128 entries, newest first). No clear button by design. The
+ * hash-chained audit lives in ai-services; this journal is the
+ * kernel's own record and is labelled as such. */
+static void GUI_COLD draw_ai_audit(struct window*w,int cx,int cy,int cw,int ch){
+    (void)w;
+    char buf[160],action[48];
+    draw_ui_text(cx,cy,F_CAP,
+        "AUDIT JOURNAL - NEWEST FIRST, READ-ONLY",COL_DIM);
+    int rows=0;
+    for(int i=0;i<9;i++){
+        u32 tick; int principal,allowed;
+        if(audit_at(i,&tick,&principal,&allowed,
+                    action,sizeof action)!=0) break;
+        int y=cy+24+i*40;
+        draw_circle(cx+6,y+8,5,allowed?COL_GREEN:COL_RED,1);
+        draw_ui_text_clip(cx+22,y,F_BODY,action,COL_TEXT,cw-140);
+        snprintf(buf,sizeof buf,"%s - T+%u.%02us",
+                 principal_name(principal),tick/100,tick%100);
+        draw_ui_text(cx+22,y+20,F_CAP,buf,COL_DIM);
+        draw_ui_text(cx+cw-64,y+4,F_CAP,
+                     allowed?"allowed":"DENIED",
+                     allowed?COL_GREEN:COL_RED);
+        if(i<8) fill_rect(cx,y+34,cw,1,COL_EDGE);
+        rows++;
+    }
+    if(rows==0)
+        draw_ui_text(cx,cy+32,F_BODY,"Audit journal is empty.",COL_DIM);
+    snprintf(buf,sizeof buf,
+             "%u entries total, 128-entry kernel ring. Grants, "
+             "denials, sensor sessions and expiries are recorded; "
+             "nothing here can be cleared from the desktop.",
+             audit_count());
+    draw_ui_wrap(cx,cy+ch-36,cw,F_CAP,buf,COL_DIM,2);
+}
+static void GUI_COLD draw_ai_placeholder(struct window*w,int cx,int cy,int cw){
+    char buf[160];
+    const char*what="";
+    if(w->ai_tab==1){
+        snprintf(buf,sizeof buf,
+                 "App capability rights mask: 0x%x. The service x "
+                 "permission matrix lands here next; sensitive "
+                 "grants will raise the confirm card, revocation "
+                 "stops live sensor sessions instantly.",
+                 cap_rights_of(PR_APP));
+        what=buf;
+    }else if(w->ai_tab==2){
+        snprintf(buf,sizeof buf,
+                 "%d model packs in the v1.6 catalogue. Rows with "
+                 "license class, RAM fit and Verify land here; "
+                 "installs raise the confirm card.",pack_count());
+        what=buf;
+    }else{
+        snprintf(buf,sizeof buf,
+                 "%u audit entries, hash-chained. The read-only "
+                 "log view lands here; there is no clear button "
+                 "by design.",audit_count());
+        what=buf;
+    }
+    fill_rounded(cx,cy,cw,120,12,COL_PANEL2);
+    border_rounded(cx,cy,cw,120,12,COL_EDGE);
+    draw_icon(ICON_SHIELD,cx+16,cy+16,20,accent_color);
+    draw_ui_text(cx+46,cy+16,F_BOLD,ai_tab_label(w->ai_tab),COL_TEXT);
+    draw_ui_wrap(cx+46,cy+44,cw-62,F_BODY,what,COL_DIM,4);
+}
+static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
+    draw_ai_tabs(w,cx,cy);
+    cy+=44; ch-=44;
+    if(w->ai_tab==1){ draw_ai_permissions(w,cx,cy,cw,ch); return; }
+    if(w->ai_tab==2){ draw_ai_models(w,cx,cy,cw,ch); return; }
+    if(w->ai_tab==3){ draw_ai_audit(w,cx,cy,cw,ch); return; }
+    if(w->ai_tab!=0){ draw_ai_placeholder(w,cx,cy,cw); return; }
     int area_h=ch-112;
     struct ai_segment segs[24];
     int n=ai_segments(w,segs,24);
@@ -2450,6 +3184,25 @@ static void draw_ai(struct window*w,int cx,int cy,int cw,int ch){
         draw_ui_text(chip_x+14,chip_y+7,F_CAP,ai_chips[i],COL_TEXT);
         chip_x+=chw+8;
     }
+    /* v1.7 voice controls: Mic (confirm card if no grant, sensor
+     * indicator in top bar while live), Speak input/greeting, Stop */
+    if(!w->ai_pending_action){
+        static const char*vlabels[3]={"Mic","Speak","Stop"};
+        static const int vwidths[3]={64,76,64};
+        int vx=cx+cw-64-76-64-16;
+        int live=(sensor_active_mask()&RIGHT_MIC)!=0;
+        for(int i=0;i<3;i++){
+            int hover=point_in(mouse_x,mouse_y,vx,chip_y,vwidths[i],28);
+            fill_rounded(vx,chip_y,vwidths[i],28,14,
+                         i==0&&live?COL_RED:
+                         hover?surf_hover():COL_PANEL2);
+            border_rounded(vx,chip_y,vwidths[i],28,14,COL_EDGE);
+            draw_ui_text(vx+(vwidths[i]-ui_text_width(F_CAP,vlabels[i]))/2,
+                         chip_y+7,F_CAP,vlabels[i],
+                         i==0&&live?COL_WHITE:COL_TEXT);
+            vx+=vwidths[i]+8;
+        }
+    }
     int input_y=cy+ch-56;
     if(w->ai_pending_action){
         int card_y=cy+ch-120;
@@ -2471,16 +3224,26 @@ static void draw_ai(struct window*w,int cx,int cy,int cw,int ch){
         fill_rounded(cx,input_y,iw,40,20,COL_SUNKEN);
         border_rounded(cx,input_y,iw,40,20,
                        w->field_focus==0?accent_color:COL_EDGE);
+        char prev[160];
+        int pn=ime_preview(w->id*4,prev,sizeof prev);
         if(w->input[0])
             draw_ui_text_clip(cx+18,input_y+12,F_BODY,w->input,
                               COL_TEXT,iw-34);
-        else
+        else if(pn==0)
             draw_ui_text_clip(cx+18,input_y+12,F_BODY,
-                              "State an intention...",COL_DIM,iw-34);
-        if(w->field_focus==0&&(ticks/50)%2==0){
-            int cur=cx+18+ui_text_width(F_BODY,w->input);
-            if(cur<cx+iw-14) fill_rect(cur,input_y+12,1,16,accent_color);
+                              lang_ne?"नमस्ते, तपाईंलाई स्वागत छ...":
+                                      "State an intention...",
+                              COL_DIM,iw-34);
+        int cur=cx+18+ui_text_width(F_BODY,w->input);
+        if(pn>0&&cur<cx+iw-20){
+            draw_ui_text_clip(cur,input_y+12,F_BODY,prev,
+                              accent_color,cx+iw-14-cur);
+            int pw=ui_text_width(F_BODY,prev);
+            fill_rect(cur,input_y+29,pw,1,accent_color);
+            cur+=pw;
         }
+        if(w->field_focus==0&&(ticks/50)%2==0&&cur<cx+iw-14)
+            fill_rect(cur,input_y+12,1,16,accent_color);
         int ax=cx+cw-80;
         int hover=point_in(mouse_x,mouse_y,ax,input_y,80,40);
         fill_rounded(ax,input_y,80,40,20,
@@ -2491,6 +3254,7 @@ static void draw_ai(struct window*w,int cx,int cy,int cw,int ch){
     }
 }
 static void ai_submit(struct window*w){
+    ime_flush_field(w->input,&w->input_len,sizeof w->input,w->id*4);
     if(w->ai_busy||w->input_len==0) return;
     char prompt[128];
     strncpy(prompt,w->input,sizeof prompt-1);
@@ -2498,7 +3262,20 @@ static void ai_submit(struct window*w){
     w->input[0]=0; w->input_len=0;
     ai_handle_prompt(w,prompt);
 }
-static void ai_click(struct window*w,int lx,int ly,int cw,int ch){
+static void GUI_COLD ai_click(struct window*w,int lx,int ly,int cw,int ch){
+    if(ly<36){                 /* tab strip */
+        int x=0;
+        for(int i=0;i<4;i++){
+            int tw=ai_tab_w(i);
+            if(point_in(lx,ly,x,0,tw,28)){ w->ai_tab=i; dirty=1; return; }
+            x+=tw+8;
+        }
+        return;
+    }
+    if(w->ai_tab==1){ ai_perm_click(w,lx,ly-44,cw,ch-44); return; }
+    if(w->ai_tab==2){ ai_model_click(w,lx,ly-44,cw,ch-44); return; }
+    if(w->ai_tab!=0) return;    /* placeholder panels: no actions yet */
+    ly-=44; ch-=44;
     int chip_y=ch-100,chip_x=0;
     static const char*chip_cmds[3]={"open calculator","system info",
                                     "search security"};
@@ -2509,6 +3286,33 @@ static void ai_click(struct window*w,int lx,int ly,int cw,int ch){
             dirty=1; return;
         }
         chip_x+=chw+8;
+    }
+    if(!w->ai_pending_action&&ly>=chip_y&&ly<chip_y+28){
+        int vx=cw-64-76-64-16;
+        if(point_in(lx,ly,vx,chip_y,64,28)){
+            if(cap_rights_of(PR_AI)&RIGHT_MIC){
+                ai_append(w,"Noema: listening (file audio, English)...\n");
+                voice_gui_listen();
+            }else{
+                w->ai_pending_action=3;
+                w->ai_pending_right=RIGHT_MIC;
+                w->ai_pending_principal=PR_AI;
+                strncpy(w->ai_pending_arg,"Microphone",
+                        sizeof w->ai_pending_arg-1);
+                ai_append(w,"Noema: microphone is off by default. "
+                            "Confirm to grant for 1 hour; the top-bar "
+                            "indicator lights while it is live.\n");
+            }
+            dirty=1; return;
+        }
+        if(point_in(lx,ly,vx+72,chip_y,76,28)){
+            voice_gui_speak(w->input[0]?w->input:"Noema is ready.");
+            dirty=1; return;
+        }
+        if(point_in(lx,ly,vx+156,chip_y,64,28)){
+            voice_stop_request();
+            dirty=1; return;
+        }
     }
     if(w->ai_pending_action&&point_in(lx,ly,cw-148,ch-58,132,32))
         ai_confirm(w,1);
@@ -2569,7 +3373,7 @@ static void draw_app_content(struct window*w,int cx,int cy,int cw,int ch){
         default: break;
     }
 }
-static void app_click(struct window*w,int lx,int ly,int cw,int ch,int button){
+static void GUI_COLD app_click(struct window*w,int lx,int ly,int cw,int ch,int button){
     (void)button;
     switch(w->type){
         case APP_FILES: files_click(w,lx,ly,cw,ch); break;
@@ -2585,10 +3389,26 @@ static void app_click(struct window*w,int lx,int ly,int cw,int ch,int button){
         default: break;
     }
 }
-static void app_key(struct window*w,int ch,int code,int mods){
+static void GUI_COLD app_key(struct window*w,int ch,int code,int mods){
     switch(w->type){
         case APP_TERMINAL:
-            if(ch) input_push((char)ch);
+            if(ime_on&&ime_compose_char(ch)){
+                char dummy[2]={0,0}; int dl=0;
+                ime_field_key(dummy,&dl,sizeof dummy,ch,code,w->id*4+3);
+            } else if(ime_on&&ime_compose_len&&
+                      ime_compose_owner==w->id*4+3&&
+                      (ch=='\b'||ch==0x7F)){
+                ime_compose[--ime_compose_len]=0; dirty=1;
+            } else {
+                if(ime_on&&ime_compose_len&&
+                   ime_compose_owner==w->id*4+3){
+                    char dev[160];
+                    int n=ime_convert(ime_compose,dev,sizeof dev);
+                    ime_compose_len=0; ime_compose[0]=0;
+                    for(int i=0;i<n;i++) input_push(dev[i]);
+                }
+                if(ch) input_push((char)ch);
+            }
             break;
         case APP_FILES:
             if(ch=='\n'){
@@ -2597,7 +3417,7 @@ static void app_key(struct window*w,int ch,int code,int mods){
                 if(n>0) w->selected=idx[0];
                 dirty=1;
             } else text_input_key(w->input,&w->input_len,
-                                  sizeof w->input,ch,code);
+                                  sizeof w->input,ch,code,-1);
             break;
         case APP_EDITOR: editor_key(w,ch,code,mods); break;
         case APP_CALC:
@@ -2609,9 +3429,12 @@ static void app_key(struct window*w,int ch,int code,int mods){
             }
             break;
         case APP_AI:
-            if(ch=='\n') ai_submit(w);
-            else text_input_key(w->input,&w->input_len,
-                                sizeof w->input,ch,code);
+            if(ch=='\n'){
+                ime_flush_field(w->input,&w->input_len,
+                                sizeof w->input,w->id*4);
+                ai_submit(w);
+            } else text_input_key(w->input,&w->input_len,
+                                sizeof w->input,ch,code,w->id*4);
             break;
         case APP_BROWSER:
             browser_key(w,ch,code);
@@ -2722,7 +3545,7 @@ static void launcher_geometry(int*x,int*y,int*pw,int*ph){
 #define LAUNCH_GRID_Y 116
 #define LAUNCH_CELL_H 104
 static int launcher_cell_w(int pw){ return (pw-48)/5; }
-static void draw_launcher(void){
+static void GUI_COLD draw_launcher(void){
     int x,y,pw,ph;
     launcher_geometry(&x,&y,&pw,&ph);
     fill_rect_alpha(0,0,scr_w,scr_h,0x000000,TH->light?64:104);
@@ -2853,7 +3676,7 @@ static void draw_desktop_gui(void){
         border_rounded(px,py,pw2,ph2,24,hover?accent_color:COL_EDGE);
         draw_icon(ICON_AI,px+18,py+14,20,accent_color);
         draw_ui_text(px+52,py+16,F_BODY,
-                     "Ask Noema - state an intention",
+                     lang_ne?"Noema लाई सोध्नुहोस्":"Ask Noema - state an intention",
                      blend_color(COL_TEXT,COL_DIM,45));
         draw_ui_text(px+pw2-40,py+16,F_BODY,">",
                      hover?accent_color:COL_DIM);
@@ -2870,7 +3693,7 @@ static void draw_desktop_gui(void){
                 border_rounded(x,y-4,76,88,12,COL_EDGE);
             }
             draw_app_icon(type,x+14,y,48);
-            const char*label=app_titles[type];
+            const char*label=lang_ne?app_titles_ne[type]:app_titles[type];
             int tw=ui_text_width(F_CAP,label);
             int pill_w=tw+16;
             fill_rounded_alpha(x+(76-pill_w)/2,y+56,pill_w,20,10,
@@ -2922,10 +3745,33 @@ static void draw_desktop_gui(void){
     int net_ok=net_status_cached(&nst)==0&&nst.dhcp_state>=2;
     int ai_ok=ai_service_pid()>=0;
     int dot2_x=clock_x-34,dot1_x=clock_x-62;
+    topbar_clock_x=clock_x;
     draw_icon(ICON_AI,dot1_x-8,TOP_H/2-8,16,
               ai_ok?COL_DIM:COL_RED);
     draw_icon(ICON_WIFI,dot2_x-8,TOP_H/2-8,16,
               net_ok?COL_DIM:COL_AMBER);
+    /* sensor indicators: lit ONLY while a session is live (grant
+     * alone never lights them); click a live dot to stop it */
+    {
+        static const char*snames[3]={"Microphone","Camera","Screen"};
+        static const u32 srights[3]={RIGHT_MIC,RIGHT_CAMERA,RIGHT_SCREEN};
+        u32 live=sensor_active_mask();
+        for(int i=0;i<3;i++){
+            int sx=dot1_x-34-i*28;
+            int on=(live&srights[i])!=0;
+            if(on){
+                draw_circle(sx,TOP_H/2,6,COL_RED,1);
+                draw_circle(sx,TOP_H/2,2,0xFFFFFF,1);
+            }else
+                draw_circle(sx,TOP_H/2,5,COL_EDGE,0);
+            if(point_in(mouse_x,mouse_y,sx-12,0,24,TOP_H)){
+                char tip[64];
+                snprintf(tip,sizeof tip,"%s %s",snames[i],
+                         on?"live - click to stop":"off");
+                draw_tooltip(sx,TOP_H+44,tip);
+            }
+        }
+    }
     if(point_in(mouse_x,mouse_y,dot1_x-12,0,24,TOP_H))
         draw_tooltip(dot1_x,TOP_H+44,
                      ai_ok?"AI service ready":"AI service unavailable");
@@ -3010,7 +3856,7 @@ static void draw_desktop_gui(void){
 }
 
 /* ---------------- mouse / keyboard handling ---------------- */
-static void launcher_click(int x,int y){
+static void GUI_COLD launcher_click(int x,int y){
     int lx,ly,pw,ph;
     launcher_geometry(&lx,&ly,&pw,&ph);
     if(!point_in(x,y,lx,ly,pw,ph)){ launcher_open=0; dirty=1; return; }
@@ -3104,7 +3950,24 @@ static void mouse_press(int x,int y,int button){
             return;
         }
     }
-    if(y<TOP_H) return;
+    if(y<TOP_H){
+        static const u32 srights[3]={RIGHT_MIC,RIGHT_CAMERA,RIGHT_SCREEN};
+        u32 live=sensor_active_mask();
+        for(int i=0;i<3;i++){
+            int sx=topbar_clock_x-62-34-i*28;
+            if(!point_in(x,y,sx-12,0,24,TOP_H)) continue;
+            if(live&srights[i]){
+                sensor_stop(srights[i]);
+                gui_notify("Sensor session stopped");
+            }else{
+                struct window*ai=launch_app(APP_AI);
+                if(ai) ai->ai_tab=1;
+            }
+            dirty=1;
+            return;
+        }
+        return;
+    }
     struct window*w=top_window_at(x,y);
     if(!w){
         if(window_count()==0){
@@ -3316,7 +4179,7 @@ static void process_key(struct in_event*e){
             return;
         }
         text_input_key(launcher_query,&launcher_query_len,
-                       sizeof launcher_query,ch,code);
+                       sizeof launcher_query,ch,code,-1);
         launcher_sel=0;
         return;
     }
@@ -3489,7 +4352,7 @@ int gui_sys_close(int owner_pid,int win_id){
 }
 
 /* ---------------- shell command + diagnostics ---------------- */
-static void gui_status(void){
+static void GUI_COLD gui_status(void){
     kprintf("desktop: %ux%u framebuffer, double-buffered, %d fps, "
             "mouse %d,%d buttons %d (%s), focus %d, launcher %s, "
             "windows %d\n",
@@ -3524,7 +4387,7 @@ static int gui_diag_check(const char*name,int pass){
     kprintf("%s\n",name);
     return pass?0:1;
 }
-static void gui_diag(void){
+static void GUI_COLD gui_diag(void){
     console_set_color(COL_VIOLET);
     kprintf("desktop diagnostics\n");
     console_set_color(COL_FG);
@@ -3731,7 +4594,7 @@ static char*gui_next_tok(char**p){
     *p=s;
     return start;
 }
-void gui_command(char*rest){
+GUI_COLD void gui_command(char*rest){
     char*p=rest;
     char*sub=gui_next_tok(&p);
     while(*p==' ') p++;
@@ -3817,6 +4680,59 @@ void gui_command(char*rest){
         kprintf("desktop: browser %s\n",browser_status());
         return;
     }
+    if(!strcmp(sub,"ai-tab")){
+        char*name=gui_next_tok(&p);
+        struct window*ai=launch_app(APP_AI);
+        int tab=-1;
+        for(int i=0;i<4;i++)
+            if(name&&!strcasecmp(name,ai_tab_names[i])) tab=i;
+        if(ai&&tab>=0){ ai->ai_tab=tab; dirty=1; }
+        kprintf("desktop: AI tab %s\n",tab>=0?ai_tab_names[tab]:"?");
+        return;
+    }
+    if(!strcmp(sub,"ai-perm")||!strcmp(sub,"ai-confirm")){
+        /* deterministic test hooks: same code paths as switch/card clicks */
+        struct window*ai=launch_app(APP_AI);
+        if(!ai){ kprintf("desktop: no AI window\n"); return; }
+        ai->ai_tab=1;
+        if(!strcmp(sub,"ai-confirm")){
+            char*yn=gui_next_tok(&p);
+            ai_confirm(ai,yn&&!strcmp(yn,"yes"));
+            kprintf("desktop: AI confirm %s, PR_AI rights 0x%x\n",
+                    yn?yn:"?",cap_rights_of(PR_AI));
+        }else{
+            char*name=gui_next_tok(&p);
+            int done=0;
+            for(int i=0;i<9&&name;i++)
+                if(!strcasecmp(name,ai_perms[i].name)||
+                   (i==0&&!strcasecmp(name,"mic"))){
+                    ai_click(ai,654,44+ai_perm_row_y(i)+10,680,484);
+                    done=1;
+                }
+            kprintf("desktop: AI perm %s %s, PR_AI rights 0x%x pending %d\n",
+                    name?name:"?",done?"toggled":"unknown",
+                    cap_rights_of(PR_AI),ai->ai_pending_action);
+        }
+        dirty=1;
+        return;
+    }
+    if(!strcmp(sub,"sensor")){
+        char*name=gui_next_tok(&p);
+        char*act=gui_next_tok(&p);
+        u32 right=!name?0:!strcmp(name,"mic")?RIGHT_MIC:
+                  !strcmp(name,"camera")?RIGHT_CAMERA:
+                  !strcmp(name,"screen")?RIGHT_SCREEN:0;
+        int rc=-2;
+        if(right&&act&&!strcmp(act,"start"))
+            rc=sensor_start(right,"sensor session request");
+        else if(right&&act&&!strcmp(act,"stop")){
+            sensor_stop(right); rc=0;
+        }
+        dirty=1;
+        kprintf("desktop: sensor %s %s rc=%d live mask 0x%x\n",
+                name?name:"?",act?act:"?",rc,sensor_active_mask());
+        return;
+    }
     if(!strcmp(sub,"ask")){
         struct window*ai=launch_app(APP_AI);
         if(ai&&*p) ai_handle_prompt(ai,p);
@@ -3826,6 +4742,75 @@ void gui_command(char*rest){
     if(!strcmp(sub,"notify")){
         gui_notify(p);
         kprintf("desktop: notification shown\n");
+        return;
+    }
+    if(!strcmp(sub,"ime")||!strcmp(sub,"lang")){
+        char*arg=gui_next_tok(&p);
+        if(!strcmp(sub,"ime")){
+            ime_on=arg&&(!strcmp(arg,"roman")||!strcmp(arg,"on"));
+            if(!ime_on){ ime_compose_len=0; ime_compose[0]=0; }
+            settings_save(); dirty=1;
+            kprintf("desktop: ime %s\n",ime_on?"roman":"off");
+        } else {
+            lang_ne=arg&&!strcmp(arg,"ne");
+            settings_save(); dirty=1;
+            kprintf("desktop: lang %s\n",lang_ne?"ne":"en");
+        }
+        return;
+    }
+    if(!strcmp(sub,"nepali-demo")){
+        /* v1.7 text-stack proof: Editor (mono clusters) + AI chat
+         * (proportional) tiled, Nepali UI labels on (not saved),
+         * and a Nepali-named object for Files. */
+        static const char demo_text[]=
+            "नेपाल - काठमाडौं\n"
+            "नमस्ते! तपाईंलाई स्वागत छ।\n"
+            "शिक्षा, स्वास्थ्य, संविधान\n"
+            "क्षत्रिय ज्ञानी विद्यार्थी\n"
+            "प्रधानमन्त्री बुद्धिमत्ता\n"
+            "धन्यवाद! Mixed English text 123\n"
+            "किताब कुर्सी केरा कोठा कृपा\n";
+        lang_ne=1;
+        for(int i=0;i<MAX_WINDOWS;i++)
+            if(windows[i].used) windows[i].minimized=1;
+        struct window*ed=launch_app(APP_EDITOR);
+        struct window*ai=launch_app(APP_AI);
+        int area_h=WORK_BOT-TOP_H-48;
+        if(ed){
+            ed->minimized=0; ed->maximized=0;
+            ed->x=24; ed->y=TOP_H+24;
+            ed->w=(int)scr_w*54/100; ed->h=area_h;
+            strncpy(ed->title,"Nepali demo - नेपाल",
+                    sizeof ed->title-1);
+            strncpy(ed->editor_name,"नेपाली-नोट",
+                    sizeof ed->editor_name-1);
+            strncpy(ed->editor,demo_text,sizeof ed->editor-1);
+            ed->editor_len=strlen(ed->editor);
+            ed->editor_cursor=ed->editor_len;
+            ed->editor_dirty=0; ed->field_focus=0;
+        }
+        if(ai){
+            ai->minimized=0; ai->maximized=0; ai->ai_tab=0;
+            ai->x=ed?ed->x+ed->w+16:(int)scr_w/2;
+            ai->y=TOP_H+24;
+            ai->w=(int)scr_w-ai->x-24; ai->h=area_h;
+            strncpy(ai->ai_text,
+                "Noema: नमस्ते! तपाईंलाई स्वागत छ।\n"
+                "You: शिक्षा र स्वास्थ्य\n"
+                "Noema: काठमाडौं नेपालको राजधानी हो। "
+                "क्षत्रिय, ज्ञानी, विद्यार्थी - conjuncts are "
+                "shaped, mixed with English. धन्यवाद!\n",
+                sizeof ai->ai_text-1);
+            ai->ai_text[sizeof ai->ai_text-1]=0;
+        }
+        obj_replace(PR_USER,"नेपाली-नोट","note nepali",demo_text);
+        if(ai) focus_window(ai->id);
+        dirty=1;
+        char dev[96];
+        int ime_ok=ime_convert("namaste kathmandu",dev,sizeof dev)>0&&
+                   !strcmp(dev,"नमस्ते काठमाडौं");
+        kprintf("nepali-demo utf8 ok %d\n",(int)strlen(demo_text));
+        kprintf("nepali-demo ime %s\n",ime_ok?"ok":"FAIL");
         return;
     }
     if(!strcmp(sub,"launcher")){
@@ -3862,5 +4847,6 @@ void gui_command(char*rest){
     }
     kprintf("usage: desktop status|theme [name|next|list]|open <app>|close|"
             "focus|minimize|maximize|move|resize <id> ...|demo|ask <text>|"
-            "browse <url>|launcher|notify <text>|diag\n");
+            "browse <url>|launcher|notify <text>|diag|nepali-demo|"
+            "ime roman|off|lang en|ne\n");
 }

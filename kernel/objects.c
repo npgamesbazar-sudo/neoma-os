@@ -18,7 +18,7 @@ static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox",
 const char *principal_name(int p){
     return (p>=0&&p<PR_COUNT)?pr_names[p]:"?";
 }
-#define RIGHT_BITS 10
+#define RIGHT_BITS 15
 static u32 cap_rights[PR_COUNT];
 static u32 cap_expiry[PR_COUNT][RIGHT_BITS];
 
@@ -29,8 +29,8 @@ static int bit_index(u32 right){
 void caps_init(void){
     memset(cap_rights,0,sizeof cap_rights);
     memset(cap_expiry,0,sizeof cap_expiry);
-    cap_rights[PR_KERNEL]=0x3FF;
-    cap_rights[PR_USER]=0x3FF;
+    cap_rights[PR_KERNEL]=0x7FFF;
+    cap_rights[PR_USER]=0x7FFF;
     cap_rights[PR_AI]=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
     cap_rights[PR_APP]=RIGHT_READ;
     cap_rights[PR_NET]=RIGHT_NET|RIGHT_IPC;
@@ -50,7 +50,9 @@ bool cap_check(int principal,u32 right,const char*action){
     if(principal==PR_KERNEL||principal==PR_USER) return true;
     purge_expired(principal);
     if(cap_rights[principal]&right){
-        if(right&(RIGHT_WRITE|RIGHT_NET|RIGHT_SYS|RIGHT_CLOUD|RIGHT_INPUT))
+        if(right&(RIGHT_WRITE|RIGHT_NET|RIGHT_SYS|RIGHT_CLOUD|RIGHT_INPUT|
+                  RIGHT_MIC|RIGHT_CAMERA|RIGHT_SCREEN|RIGHT_SCREEN_CTRL|
+                  RIGHT_VOICE_CLONE))
             audit_log(principal,action,1);
         return true;
     }
@@ -64,11 +66,30 @@ void cap_grant(int principal,u32 rights,u32 seconds){
             cap_expiry[principal][i]=seconds?ticks+seconds*100:0;
     audit_log(PR_USER,"grant capability",1);
 }
+static u32 sensor_live;   /* RIGHT_MIC|RIGHT_CAMERA|RIGHT_SCREEN bits */
 void cap_revoke(int principal,u32 rights){
     cap_rights[principal]&=~rights;
+    if(principal==PR_AI) sensor_live&=~rights;  /* revoke kills session */
     audit_log(PR_USER,"revoke capability",1);
 }
 u32 cap_rights_of(int principal){ purge_expired(principal); return cap_rights[principal]; }
+int sensor_start(u32 right,const char*what){
+    if(!cap_check(PR_AI,right,what)) return -1;  /* denial audited */
+    sensor_live|=right;
+    audit_log(PR_AI,"sensor session started",1);
+    return 0;
+}
+void sensor_stop(u32 right){
+    if(sensor_live&right){
+        sensor_live&=~right;
+        audit_log(PR_USER,"sensor session stopped",1);
+    }
+}
+u32 sensor_active_mask(void){
+    purge_expired(PR_AI);
+    sensor_live&=cap_rights[PR_AI];  /* expired grant ends session */
+    return sensor_live;
+}
 u32 cap_expiry_of(int principal,u32 right){
     int i=bit_index(right);
     return i<0?0:cap_expiry[principal][i];
@@ -89,6 +110,21 @@ void audit_log(int principal,const char*action,int allowed){
     irq_restore(f);
 }
 u32 audit_count(void){ return audit_total; }
+int audit_at(int newest_index,u32*tick,int*principal,int*allowed,
+             char*action,int cap){
+    if(newest_index<0||(u32)newest_index>=audit_total) return -1;
+    if((u32)newest_index>=AUDIT_SIZE) return -1;
+    struct audit_entry*e=
+        &audit_ring[(audit_total-1-(u32)newest_index)%AUDIT_SIZE];
+    if(tick) *tick=e->tick;
+    if(principal) *principal=e->principal;
+    if(allowed) *allowed=e->allowed;
+    if(action&&cap>0){
+        strncpy(action,e->action,cap-1);
+        action[cap-1]=0;
+    }
+    return 0;
+}
 void audit_print(int last_n){
     u32 n=audit_total<(u32)last_n?audit_total:(u32)last_n;
     if(!n){ kprintf("audit journal is empty\n"); return; }

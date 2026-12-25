@@ -128,13 +128,36 @@ Router (`ai route <task> [budget_mib]`): deterministic — task +
 RAM budget (total − 96 MiB reserve) + installed set → highest
 quality rank that fits; Apache-2.0/MIT/core licence filter;
 planned models never route; core fallback (noema-mind / keyword
-retrieval) when nothing fits; transcribe/speak/describe report
-unavailable until their cells exist. Catalogue: `ai models`,
+retrieval) when nothing fits. Catalogue: `ai models`,
 `ai info <name>`, `models/router_catalogue.json`,
-`models/planned_models.json`. Still gated: Whisper-tiny,
-Kokoro-82M (v1.7 Voice & Language), SmolVLM-256M (vision) —
-no cells yet, blockers stated per entry; SmolLM2-360M Q8 pack
-not built.
+`models/planned_models.json`.
+
+## Voice packs (v1.7 "Voice & Language")
+
+Bundled in the full AI image alongside the seven model packs:
+- `whisper-tiny-en` (task asr, MIT, 31,826,416 B pack
+  SHA-256 2653f5f4…, rev 87c7102): native ring-3 Whisper runtime
+  (user/whisper.h, docs/VOICE_ASR.md). Host: JFK WER 0.0%,
+  RTF 0.39–0.52; in-OS QEMU TCG is batch (minutes for seconds of
+  audio), KVM/hardware near host. English only. Mic gate:
+  RIGHT_MIC default-deny + sensor session/indicator/audit;
+  transcript confirmed before it can become an intention.
+- `g2p-dict` (task tts, BSD-2-Clause CMUdict-derived, 144,269 B):
+  own G2P + Klatt-style formant synthesizer (user/tts.h,
+  docs/VOICE_TTS.md), host round-trip WER 21.1% (Whisper-tiny
+  judge). Robotic but intelligible; English only.
+- Still gated: KittenTTS-micro (Apache-2.0, 40 MB ONNX — no
+  native ONNX runtime yet; catalogue entry
+  models/kitten-tts-micro.pack.json), Kokoro, SmolVLM-256M
+  (vision), SmolLM2-360M Q8 pack not built.
+- Nepali speech deferred honestly: ngo-nepali-asr-v2 (MIT,
+  WER 14.3% on Piper Nepali demo host-side) is a catalogue entry
+  only — q4_k 452 MiB, ~900 MiB resident, slow; labelled
+  experimental/not-bundled, router never picks it (rank 0,
+  runtime not ready, over profile). v1.8 path: own Whisper
+  fine-tune on IndicVoices-ne (CC-BY) for a profile-fitting
+  Nepali pack. Nepali TTS likewise deferred (no permissive
+  fit). Voice cloning: not shipped, consent-gated future only.
 
 ## Commands
 
@@ -220,7 +243,7 @@ unchecked tensor shapes; post-fix fuzz campaign: 2,501,282 execs,
 - GGUF conversion covers llama/qwen2/qwen3 + gpt2/qwen2
   tokenizers; Q8_0/Q4_0 passthrough, F32/F16/BF16/Q4_1/Q6_K
   requantize (Q6_K cols multiple of 256); Q4_K/Q5_K/IQ rejected.
-  Whisper/kokoro/vision archs not runnable yet (no cells).
+  Kokoro/vision archs not runnable yet (no cells); Whisper runs in the v1.7 voice cell.
 - Bigger packs are slower under TCG and Qwen's 151,936 vocab
   makes the logits matvec + merge hash (151k merges, 8 MiB) the
   RAM/latency cost; Qwen3 needs the 768 MiB profile (router

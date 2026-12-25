@@ -125,7 +125,7 @@ static __attribute__((unused)) float f_erf(float x){
     float sign=x<0?-1.0f:1.0f;
     float ax=f_fabs(x);
     float t=1.0f/(1.0f+0.3275911f*ax);
-    float y=1.0f-((((1.061405429f*t-1.453152027f)*t)+1.421413741f)*t
+    float y=((((1.061405429f*t-1.453152027f)*t)+1.421413741f)*t
             -0.284496736f)*t+0.254829592f;
     y*=t;
     return sign*(1.0f-y*f_exp(-ax*ax));

@@ -115,3 +115,39 @@ authority). It runs only inside the ring-3 renderer cell
 (`user/renderer.c` + `user/shim/`), hash-verified from disk before
 spawn. Full licence text: `third_party/quickjs/LICENSE`.
 Provenance notes: `third_party/quickjs/README.noema.md`.
+
+## Noto Sans Devanagari (SIL Open Font License 1.1)
+
+The Devanagari glyph atlases in `kernel/devanagari.h` (v1.7 text
+stack) were rasterized from Noto Sans Devanagari Regular at 13px
+(body) and 16px (title) by `tools/gen_devanagari.py`, with libraqm
+shaping for conjunct cluster glyphs. Noto Sans Devanagari is
+licensed under the SIL Open Font License, Version 1.1; only
+rasterised glyph coverage (2-bit alpha, LZ77-compressed, ~6.4 KiB
+embedded) is included, no font file is redistributed. Copyright
+(c) The Noto Project Authors. Caption/bold UI contexts reuse the
+body atlas and display contexts the title atlas (no scaling);
+matras and signs overlay compositionally in `kernel/gui.c`.
+
+## OpenAI Whisper tiny.en weights (MIT)
+
+The `whisper-tiny-en` voice pack (v1.7) is converted from
+openai/whisper-tiny.en rev 87c7102498dcde7456f24cfd30239ca606ed9063
+(safetensors SHA-256 pinned in models/whisper-tiny-en.pack.json)
+by tools/voice/convert_whisper.py. Whisper code and weights are
+MIT-licensed by OpenAI (HF repo metadata tags apache-2.0; noted
+in the manifest). Weights are never committed; the pack is built
+locally and hash-verified into the AI image.
+
+## CMUdict (BSD-style licence)
+
+The `g2p-dict` TTS dictionary pack (v1.7) is pruned from CMUdict
+(Carnegie Mellon University, BSD-style licence) plus own rules
+and custom entries by tools/voice/gen_g2p.py. The formant
+synthesizer (user/tts.h) is original Noema code.
+
+## KittenTTS (Apache-2.0, gated catalogue entry only)
+
+KittenTTS micro is catalogued (models/kitten-tts-micro.pack.json)
+but NOT bundled or run in v1.7: it is a 40 MB ONNX graph and
+Noema has no native ONNX runtime yet. Host measurements only.

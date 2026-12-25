@@ -252,6 +252,12 @@ u32  pack_store_free_mib(void);
 /* spawn llm/embed cell for an installed pack; frames cached RO shared.
  * Returns pid or -1. ctx_cap 0 = choose by RAM. */
 int  pack_spawn_service(const char*name,int*is_embed_out);
+int  pack_spawn_voice(const char*name,const u8*blob,u32 blob_len,
+                      u32 demand_cap); /* v1.7 voice cell */
+void voice_command(char*rest);         /* kernel/voice_cmd.c */
+void voice_gui_listen(void);
+void voice_gui_speak(const char*text);
+void voice_stop_request(void);
 void pack_cache_release(const char*name);   /* drop cached weight frames */
 int  pack_cache_frames(const char*name);    /* cached frame count or 0 */
 void pack_print_models(void);               /* installed + catalogue */
@@ -355,6 +361,11 @@ enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_CO
 #define RIGHT_IPC   0x80
 #define RIGHT_AI    0x100
 #define RIGHT_GUI   0x200
+#define RIGHT_MIC   0x400   /* sensitive: microphone (ai-services) */
+#define RIGHT_CAMERA 0x800  /* sensitive: camera, never identity */
+#define RIGHT_SCREEN 0x1000 /* sensitive: screen capture, redacted */
+#define RIGHT_SCREEN_CTRL 0x2000 /* sensitive: clicks/keys, per-action approval */
+#define RIGHT_VOICE_CLONE 0x4000 /* sensitive: named consent required */
 const char *principal_name(int p);
 void caps_init(void);
 bool cap_check(int principal,u32 right,const char*action); /* audits denials */
@@ -362,9 +373,17 @@ void cap_grant(int principal,u32 rights,u32 seconds);       /* 0 seconds = until
 void cap_revoke(int principal,u32 rights);
 u32  cap_rights_of(int principal);
 u32  cap_expiry_of(int principal,u32 right);                /* tick or 0 */
+/* Sensor sessions (mic/camera/screen): live only while the PR_AI
+ * grant lives; revocation/expiry kills the session and indicator. */
+int  sensor_start(u32 right,const char*what); /* 0 ok, -1 denied+audited */
+void sensor_stop(u32 right);
+u32  sensor_active_mask(void);
 void audit_log(int principal,const char*action,int allowed);
 void audit_print(int last_n);
 u32  audit_count(void);
+/* newest_index 0 = latest entry; returns 0 ok, -1 out of range */
+int  audit_at(int newest_index,u32*tick,int*principal,int*allowed,
+              char*action,int cap);
 
 #define MAX_OBJECTS 48
 #define OBJ_NAME_MAX 48
