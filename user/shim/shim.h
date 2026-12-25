@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Demand-region layout (cell build). The kernel spawns the renderer
- * with a 32 MiB demand quota at USER_DEMAND_VA (0x60000000):
+ * with a 32 MiB demand quota at USER_DEMAND_VA (0x70000000):
  *   +0x00000  shim state (errno, allocator bookkeeping, stdio buffer)
  *   +0x01000  renderer state (user/renderer.c)
  *   +0x10000  malloc arena (free-list) .. +32 MiB

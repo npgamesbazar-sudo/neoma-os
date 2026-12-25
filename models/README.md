@@ -5,11 +5,14 @@ transformer inference engine. Nothing here is simulated: weights below
 were trained on this machine and generation happens token by token
 inside the OS.
 
-Open-source packs (SmolLM2-135M-Instruct Q8/Q4, all-MiniLM-L6-v2)
-live in the pack store on the AI image and run in `llm_service` /
-`embed_service` cells; manifests/catalogue in this directory,
+Open-source packs (v1.6 "Many Minds": SmolLM2-135M Q8/Q4,
+SmolLM2-360M-Q4, Qwen2.5-Coder-0.5B-Q4, Qwen3-0.6B-Q4 chat/code;
+bge-small-en-v1.5 CLS + all-MiniLM-L6-v2 mean embeddings) live in
+the pack store on the full AI image (all seven bundled; router
+RAM budgets govern loading per profile) and run in `llm_service`
+/ `embed_service` cells; manifests/catalogue in this directory,
 provenance and measured behaviour in `docs/MODELS.md`. Pack
-weights are never committed to git.
+weights are never committed to git or tarballs.
 
 ## Models
 

@@ -1,4 +1,9 @@
-/* Noema LLM service cell: Llama-style decoder (SmolLM2-class packs)
+/* Noema LLM service cell: decoder packs (llama SmolLM2, qwen2
+ * Coder with attention biases, qwen3 with per-head QK-norm; pack
+ * format v1+v2, v1.6 "Many Minds"). Qwen3 thinking is disabled by
+ * the broker with an empty think-block assistant prefix (the soft
+ * /no_think switch was measured ignored host-side). KV cache is
+ * fp16 (halves resident KV vs float; catalogue RAM assumes it).
  * in ring 3. Weights are read-only shared pages mapped by the kernel
  * at USER_SHARED_VA from the model store; KV cache, tokenizer merge
  * table and scratch live in the demand-paged region under a quota.
@@ -26,8 +31,11 @@ typedef struct {
     const Pack*p;
     const Tensor*embed,*norm,*head;
     const Tensor*attn_norm[128],*wq[128],*wk[128],*wv[128],*wo[128];
+    const Tensor*bq[128],*bk[128],*bv[128];      /* qwen2 biases */
+    const Tensor*qnorm[128],*knorm[128];         /* qwen3 QK-norm */
     const Tensor*ffn_norm[128],*gate[128],*up[128],*down[128];
-    float*kcache,*vcache;
+    u16*kcache,*vcache;                          /* fp16 KV */
+    int think_id,endthink_id;                    /* qwen3, -1 else */
     int ctx_cap;
     float*rope_cos,*rope_sin,*scores,*kbuf,*vbuf;
     float*x,*xb,*q,*att,*hb,*hb2,*logits;
@@ -59,12 +67,12 @@ struct llm_state {
 static struct llm_state*S(void){
     return (struct llm_state*)(USER_ARENA+0x100);
 }
-static void*bump(u32 bytes){
+static void*bump(u64 bytes){
     struct llm_state*s=S();
-    u32 off=(s->alloc_off+15)&~15u;
-    if(off+bytes>s->demand_cap) return NULL;
-    s->alloc_off=off+bytes;
-    return (void*)(USER_DEMAND_VA+off);
+    u64 off=((u64)s->alloc_off+15)&~15ull;
+    if(bytes>s->demand_cap||off+bytes>s->demand_cap) return NULL;
+    s->alloc_off=(u32)(off+bytes);
+    return (void*)(USER_DEMAND_VA+(u32)off);
 }
 
 /* ---------- tokenizer (byte BPE, GPT-2 pre-tokenization) ---------- */
@@ -73,7 +81,7 @@ static void merge_hash_build(void){
     const Pack*p=&s->pack;
     s->merge_hash_size=1;
     while(s->merge_hash_size<p->n_merges*3) s->merge_hash_size<<=1;
-    s->merge_hash=bump(s->merge_hash_size*sizeof(MergeEnt));
+    s->merge_hash=bump((u64)s->merge_hash_size*sizeof(MergeEnt));
     if(!s->merge_hash) return;
     memset(s->merge_hash,0,s->merge_hash_size*sizeof(MergeEnt));
     for(u32 r=0;r<p->n_merges;r++){
@@ -89,6 +97,7 @@ static void merge_hash_build(void){
 }
 static const MergeEnt*merge_lookup(u32 a,u32 b){
     struct llm_state*s=S();
+    if(!s->merge_hash||!s->merge_hash_size) return NULL;
     u64 key=((u64)a<<32)|b;
     u32 h=(u32)(key*0x9E3779B97F4A7C15ull>>32)&(s->merge_hash_size-1);
     while(s->merge_hash[h].used){
@@ -119,14 +128,20 @@ static void bpe_chunk(const u8*bytes,size_t n,IdVec*out){
     struct llm_state*s=S();
     const Pack*p=&s->pack;
     if(n>1000) n=1000;
+    /* exp_buf/sym are fixed: a chunk of bytes with no single-byte
+     * token expands 3x to U+FFFD, so cap the expansion at the
+     * symbol capacity (host mallocs; cell truncates the chunk)
+     * and skip any still-missing byte id (fuzz class 5) */
     size_t en=0;
-    for(size_t i=0;i<n;i++){
+    for(size_t i=0;i<n&&en+3<=1100;i++){
         if(p->byte_token_id[bytes[i]]==0xFFFFFFFFu){
             s->exp_buf[en++]=0xEF; s->exp_buf[en++]=0xBF; s->exp_buf[en++]=0xBD;
         }else s->exp_buf[en++]=bytes[i];
     }
     int ns=0;
-    for(size_t i=0;i<en;i++) s->sym[ns++]=p->byte_token_id[s->exp_buf[i]];
+    for(size_t i=0;i<en&&ns<1100;i++)
+        if(p->byte_token_id[s->exp_buf[i]]!=0xFFFFFFFFu)
+            s->sym[ns++]=p->byte_token_id[s->exp_buf[i]];
     while(ns>1){
         const MergeEnt*best=NULL;
         for(int i=0;i+1<ns;i++){
@@ -232,6 +247,11 @@ static int model_init(int ctx_cap){
     m->norm=find_tensor(p,"norm");
     m->head=p->tied?m->embed:find_tensor(p,"head");
     if(!m->embed||!m->norm||!m->head) return -1;
+    /* exact shapes/dtypes vs config before any matvec reads
+     * them (fuzz class 3: dims/length were never checked) */
+    if(!expect2(m->embed,p->vocab,p->hidden,1)||
+       !expect2(m->head,p->vocab,p->hidden,1)||
+       !expect1(m->norm,p->hidden)) return -4;
     char name[32];
     for(int i=0;i<p->n_layers;i++){
         const struct { const char*suffix; const Tensor**dst; } spec[9]={
@@ -250,22 +270,70 @@ static int model_init(int ctx_cap){
             spec[j].dst[i]=find_tensor(p,name);
             if(!spec[j].dst[i]) return -2;
         }
+        /* v2 optional tensors, required iff their flag is set */
+        const struct { const char*suffix; const Tensor**dst;
+                       int flag; } opt[5]={
+            {"q_b",m->bq,1},{"k_b",m->bk,1},{"v_b",m->bv,1},
+            {"q_norm",m->qnorm,2},{"k_norm",m->knorm,2}};
+        for(int j=0;j<5;j++){
+            int pos=0;
+            name[pos++]='L';
+            name[pos++]=(char)('0'+(i/10)%10);
+            name[pos++]=(char)('0'+i%10);
+            name[pos++]='.';
+            const char*suf=opt[j].suffix;
+            while(*suf) name[pos++]=*suf++;
+            name[pos]=0;
+            opt[j].dst[i]=find_tensor(p,name);
+            if((p->flags&opt[j].flag)&&!opt[j].dst[i]) return -2;
+        }
+        {
+            int q_dim=p->n_heads*p->head_dim;
+            int kv_dim=p->kv_heads*p->head_dim;
+            if(!expect1(m->attn_norm[i],p->hidden)||
+               !expect1(m->ffn_norm[i],p->hidden)||
+               !expect2(m->wq[i],q_dim,p->hidden,1)||
+               !expect2(m->wk[i],kv_dim,p->hidden,1)||
+               !expect2(m->wv[i],kv_dim,p->hidden,1)||
+               !expect2(m->wo[i],p->hidden,q_dim,1)||
+               !expect2(m->gate[i],p->ffn,p->hidden,1)||
+               !expect2(m->up[i],p->ffn,p->hidden,1)||
+               !expect2(m->down[i],p->hidden,p->ffn,1))
+                return -4;
+            /* optional tensors shape-checked whenever present,
+             * not only when their flag requires them */
+            if(m->bq[i]&&!expect1(m->bq[i],q_dim)) return -4;
+            if(m->bk[i]&&!expect1(m->bk[i],kv_dim)) return -4;
+            if(m->bv[i]&&!expect1(m->bv[i],kv_dim)) return -4;
+            if(m->qnorm[i]&&!expect1(m->qnorm[i],p->head_dim))
+                return -4;
+            if(m->knorm[i]&&!expect1(m->knorm[i],p->head_dim))
+                return -4;
+        }
+    }
+    m->think_id=m->endthink_id=-1;
+    if(p->arch==4){
+        m->think_id=pack_find_token(p,"<think>");
+        m->endthink_id=pack_find_token(p,"</think>");
+        if(m->think_id<0||m->endthink_id<0) return -2;
     }
     int kv_dim=p->kv_heads*p->head_dim;
     m->ctx_cap=ctx_cap;
-    m->kcache=bump((u32)p->n_layers*ctx_cap*kv_dim*4);
-    m->vcache=bump((u32)p->n_layers*ctx_cap*kv_dim*4);
-    m->x=bump(p->hidden*4); m->xb=bump(p->hidden*4);
-    m->q=bump(p->n_heads*p->head_dim*4);
-    m->att=bump(p->n_heads*p->head_dim*4);
-    m->hb=bump(p->ffn*4); m->hb2=bump(p->ffn*4);
-    m->logits=bump(p->vocab*4);
-    m->scores=bump(ctx_cap*4);
-    m->kbuf=bump(kv_dim*4); m->vbuf=bump(kv_dim*4);
+    m->kcache=bump((u64)p->n_layers*ctx_cap*kv_dim*2);
+    m->vcache=bump((u64)p->n_layers*ctx_cap*kv_dim*2);
+    m->x=bump((u64)p->hidden*4); m->xb=bump((u64)p->hidden*4);
+    m->q=bump((u64)p->n_heads*p->head_dim*4);
+    m->att=bump((u64)p->n_heads*p->head_dim*4);
+    m->hb=bump((u64)p->ffn*4); m->hb2=bump((u64)p->ffn*4);
+    m->logits=bump((u64)p->vocab*4);
+    m->scores=bump((u64)ctx_cap*4);
+    m->kbuf=bump((u64)kv_dim*4); m->vbuf=bump((u64)kv_dim*4);
     int half=p->head_dim/2;
-    m->rope_cos=bump((u32)ctx_cap*half*4);
-    m->rope_sin=bump((u32)ctx_cap*half*4);
-    if(!m->kcache||!m->vcache||!m->logits||!m->rope_cos||!m->rope_sin)
+    m->rope_cos=bump((u64)ctx_cap*half*4);
+    m->rope_sin=bump((u64)ctx_cap*half*4);
+    if(!m->kcache||!m->vcache||!m->x||!m->xb||!m->q||!m->att||
+       !m->hb||!m->hb2||!m->logits||!m->scores||!m->kbuf||!m->vbuf||
+       !m->rope_cos||!m->rope_sin)
         return -3;                  /* demand quota too small */
     /* RoPE freq_i = theta^(-2i/head_dim), built iteratively */
     float ratio=f_exp(-f_log(p->rope_theta)*2.0f/p->head_dim);
@@ -283,6 +351,7 @@ static int model_init(int ctx_cap){
 static void forward(int token,int pos){
     Model*m=&S()->m;
     const Pack*p=m->p;
+    if(token<0||token>=p->vocab||pos<0||pos>=m->ctx_cap) return;
     int H=p->hidden,hd=p->head_dim;
     int q_dim=p->n_heads*hd,kv_dim=p->kv_heads*hd;
     int group=p->n_heads/p->kv_heads;
@@ -295,6 +364,21 @@ static void forward(int token,int pos){
         matvec(m->q,m->wq[l],m->xb,q_dim,H);
         matvec(kbuf,m->wk[l],m->xb,kv_dim,H);
         matvec(vbuf,m->wv[l],m->xb,kv_dim,H);
+        if(m->bq[l]){               /* qwen2 attention biases */
+            const float*bq=(const float*)m->bq[l]->data;
+            const float*bk=(const float*)m->bk[l]->data;
+            const float*bv=(const float*)m->bv[l]->data;
+            for(int i=0;i<q_dim;i++) m->q[i]+=bq[i];
+            for(int i=0;i<kv_dim;i++){ kbuf[i]+=bk[i]; vbuf[i]+=bv[i]; }
+        }
+        if(m->qnorm[l]){            /* qwen3 per-head QK-norm, pre-RoPE */
+            for(int h=0;h<p->n_heads;h++)
+                rmsnorm(m->q+h*hd,m->q+h*hd,
+                        (const float*)m->qnorm[l]->data,hd,p->norm_eps);
+            for(int h=0;h<p->kv_heads;h++)
+                rmsnorm(kbuf+h*hd,kbuf+h*hd,
+                        (const float*)m->knorm[l]->data,hd,p->norm_eps);
+        }
         for(int h=0;h<p->n_heads;h++){
             float*qh=m->q+h*hd;
             for(int i=0;i<hd/2;i++){
@@ -313,10 +397,12 @@ static void forward(int token,int pos){
                 kh[i+hd/2]=a*sn+b*c;
             }
         }
-        float*kc=m->kcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
-        float*vc=m->vcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
-        memcpy(kc,kbuf,kv_dim*4);
-        memcpy(vc,vbuf,kv_dim*4);
+        u16*kc=m->kcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
+        u16*vc=m->vcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
+        for(int i=0;i<kv_dim;i++){
+            kc[i]=f32_to_f16(kbuf[i]);
+            vc[i]=f32_to_f16(vbuf[i]);
+        }
         float scale=1.0f/f_sqrt((float)hd);
         for(int h=0;h<p->n_heads;h++){
             int kvh=h/group;
@@ -325,21 +411,21 @@ static void forward(int token,int pos){
             for(int i=0;i<hd;i++) outh[i]=0;
             float maxv=-1e30f;
             for(int t=0;t<=pos;t++){
-                const float*kt=m->kcache+
+                const u16*kt=m->kcache+
                     ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
                 float dot=0;
-                for(int i=0;i<hd;i++) dot+=qh[i]*kt[i];
+                for(int i=0;i<hd;i++) dot+=qh[i]*f16_to_f32(kt[i]);
                 dot*=scale;
                 m->scores[t]=dot;
                 if(dot>maxv) maxv=dot;
             }
             float denom=0;
             for(int t=0;t<=pos;t++){
-                const float*vt=m->vcache+
+                const u16*vt=m->vcache+
                     ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
                 float w=f_exp(m->scores[t]-maxv);
                 denom+=w;
-                for(int i=0;i<hd;i++) outh[i]+=w*vt[i];
+                for(int i=0;i<hd;i++) outh[i]+=w*f16_to_f32(vt[i]);
             }
             for(int i=0;i<hd;i++) outh[i]/=denom;
         }
@@ -421,6 +507,38 @@ static int poll_cancel(int req){
     }
     return 0;
 }
+
+/* ChatML prompt build. System prompt is deliberately short: at
+ * in-OS TCG prefill speeds every system token costs seconds on the
+ * larger packs. Qwen3 (arch 4) gets the empty think-block assistant
+ * prefix (template enable_thinking=false); the soft /no_think user
+ * switch was measured ignored by greedy Qwen3-0.6B host-side, and
+ * thinking tokens at ~0.1 tok/s would be a latency liability. The
+ * plan validator stays authoritative regardless of model output. */
+static void build_chat_ids(IdVec*ids,const char*cur,int with_system){
+    struct llm_state*s=S();
+    const Pack*p=&s->pack;
+    if(with_system){
+        idvec_push(ids,(u32)p->im_start_id);
+        encode_text("system\nYou are Noema, a helpful local "
+                    "assistant.",ids);
+        idvec_push(ids,(u32)p->im_end_id);
+        encode_text("\n",ids);
+    }
+    idvec_push(ids,(u32)p->im_start_id);
+    encode_text("user\n",ids);
+    encode_text(cur,ids);
+    idvec_push(ids,(u32)p->im_end_id);
+    encode_text("\n",ids);
+    idvec_push(ids,(u32)p->im_start_id);
+    encode_text("assistant\n",ids);
+    if(p->arch==4&&s->m.think_id>=0){
+        idvec_push(ids,(u32)s->m.think_id);
+        encode_text("\n\n",ids);
+        idvec_push(ids,(u32)s->m.endthink_id);
+        encode_text("\n\n",ids);
+    }
+}
 static void handle_ask(int sender,char*msg){
     struct llm_state*s=S();
     const Pack*p=&s->pack;
@@ -439,22 +557,8 @@ static void handle_ask(int sender,char*msg){
         encode_text(cur,&ids);
         s->ctx_pos=0; s->ctx_started=0;
     }else{
-        if(!keep_ctx){
-            idvec_push(&ids,(u32)p->im_start_id);
-            encode_text("system\nYou are Noema, a helpful AI assistant "
-                        "running locally inside the Noema operating "
-                        "system. Answer clearly and honestly.",&ids);
-            idvec_push(&ids,(u32)p->im_end_id);
-            encode_text("\n",&ids);
-            s->ctx_pos=0;
-        }
-        idvec_push(&ids,(u32)p->im_start_id);
-        encode_text("user\n",&ids);
-        encode_text(cur,&ids);
-        idvec_push(&ids,(u32)p->im_end_id);
-        encode_text("\n",&ids);
-        idvec_push(&ids,(u32)p->im_start_id);
-        encode_text("assistant\n",&ids);
+        if(!keep_ctx) s->ctx_pos=0;
+        build_chat_ids(&ids,cur,!keep_ctx);
     }
     int ctx_cap=s->m.ctx_cap;
     if(s->ctx_pos+ids.n+max_tokens>ctx_cap){
@@ -462,19 +566,7 @@ static void handle_ask(int sender,char*msg){
         if(keep_ctx){
             s->ctx_pos=0; s->ctx_started=0;
             ids.n=0;
-            idvec_push(&ids,(u32)p->im_start_id);
-            encode_text("system\nYou are Noema, a helpful AI assistant "
-                        "running locally inside the Noema operating "
-                        "system. Answer clearly and honestly.",&ids);
-            idvec_push(&ids,(u32)p->im_end_id);
-            encode_text("\n",&ids);
-            idvec_push(&ids,(u32)p->im_start_id);
-            encode_text("user\n",&ids);
-            encode_text(cur,&ids);
-            idvec_push(&ids,(u32)p->im_end_id);
-            encode_text("\n",&ids);
-            idvec_push(&ids,(u32)p->im_start_id);
-            encode_text("assistant\n",&ids);
+            build_chat_ids(&ids,cur,1);
         }
         if(ids.n+max_tokens>ctx_cap){
             /* truncate prompt from the left, keep the tail */
@@ -605,7 +697,7 @@ __attribute__((used)) static void cell_main(void){
     s_copy(s->name,cfg->name,sizeof s->name);
     s->demand_cap=cfg->demand_cap;
     char err_name[32]={0};
-    int rc=pack_parse(&s->pack,(const u8*)USER_SHARED_VA,cfg->pack_len,1,
+    int rc=pack_parse(&s->pack,(const u8*)USER_SHARED_VA,cfg->pack_len,(1<<1)|(1<<3)|(1<<4),
                       s->tensors,MAX_TENSORS,s->crc_table,err_name);
     if(rc!=0){
         print("[llm] pack '"); print(s->name);
@@ -636,6 +728,9 @@ __attribute__((used)) static void cell_main(void){
     print(" params, ctx "); print_int(ctx_cap);
     print(", vocab "); print_int(s->pack.vocab);
     print(", layers "); print_int(s->pack.n_layers);
+    print(", arch "); print_int(s->pack.arch);
+    print(" packv"); print_int(s->pack.version);
+    print(" flags "); print_int(s->pack.flags);
     print(", cell "); print_int(getpid());
     print(" (ring 3, RO shared weights, demand KV)\n");
     for(;;){

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Build noema-ai.img: core image + pack store v2 with open-model packs.
 
-Packs are NOT in git (weights are large; licences Apache-2.0 with
-NOTICE in docs/MODELS.md). This builder takes .noempack files from
-$NOEMA_PACKS_DIR (default ../noema-openmind-prep/packs, then ./packs),
+Packs are NOT in git (weights are large; licences Apache-2.0/MIT
+with NOTICE in docs/MODELS.md). v1.6 "Many Minds": the default is
+ONE full sparse AI image bundling every pack (135M Q8/Q4, MiniLM,
+360M, Qwen2.5-Coder, Qwen3-0.6B, bge-small; ~1.25 GiB of packs) —
+Sush's decision 2026-12-25. Bundling is not loading: the in-OS
+router RAM budgets govern what actually loads per profile, and
+`ai pull` remains for future optional models. This builder takes
+.noempack files from $NOEMA_PACKS_DIR (default
+../noema-openmind-prep/packs, ../noema-manyminds-prep/packs, then
+./packs),
 verifies each against the SHA-256 + size pinned in models/*.pack.json,
 and writes the pack directory (LBA 16384) + extents into a sparse
 copy of noema.img. A hash mismatch aborts the build.
@@ -11,7 +18,8 @@ copy of noema.img. A hash mismatch aborts the build.
 Regenerate packs from pinned sources with tools/convert_pack.py /
 tools/gguf_to_pack.py (see docs/MODELS.md for exact provenance).
 Usage: make_ai_image.py [core.img] [out.img] [pack ...]
-Default packs: smollm2-135m-q8 smollm2-135m-q4 all-minilm-l6-v2
+Default packs: all seven (full image). Pass pack names to build a
+subset image instead.
 """
 import hashlib
 import json
@@ -33,10 +41,22 @@ PACKS = {
                         "chat", "q8_0", 134515008, 8192, 175),
     "smollm2-135m-q4": ("models/smollm2-135m-q4.pack.json",
                         "smollm2-135m-instruct-gguf-q4_0.noempack",
-                        "chat", "q4_0-imatrix", 134515008, 8192, 119),
+                        "chat", "q4-imatrix", 134515008, 8192, 119),
     "all-minilm-l6-v2": ("models/all-minilm-l6-v2.pack.json",
                          "all-minilm-l6-v2.noempack",
                          "embed", "q8_0", 22713728, 512, 28),
+    "smollm2-360m-q4": ("models/smollm2-360m-q4.pack.json",
+                        "smollm2-360m-instruct-gguf-q4_0.noempack",
+                        "chat", "q4-imatrix", 361821120, 2048, 303),
+    "qwen2.5-coder-0.5b-q4": ("models/qwen2.5-coder-0.5b-q4.pack.json",
+                              "qwen2.5-coder-0.5b-instruct-gguf-q4_0.noempack",
+                              "code", "q4-imatrix", 494032768, 2048, 364),
+    "qwen3-0.6b-q4": ("models/qwen3-0.6b-q4.pack.json",
+                      "qwen3-0.6b-gguf-q4_0.noempack",
+                      "chat", "q4-imatrix", 751632384, 2048, 631),
+    "bge-small-en-v1.5": ("models/bge-small-en-v1.5.pack.json",
+                          "bge-small-en-v1.5-q8_0.noempack",
+                          "embed", "q8_0", 33212160, 512, 38),
 }
 
 
@@ -54,6 +74,7 @@ def find_pack(filename):
     if env:
         candidates.append(env)
     candidates += [os.path.join(ROOT, "..", "noema-openmind-prep", "packs"),
+                   os.path.join(ROOT, "..", "noema-manyminds-prep", "packs"),
                    os.path.join(ROOT, "packs")]
     for d in candidates:
         path = os.path.join(d, filename)

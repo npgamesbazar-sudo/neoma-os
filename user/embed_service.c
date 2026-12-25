@@ -1,6 +1,7 @@
-/* Noema embedding service cell: BERT encoder (all-MiniLM-L6-v2-class
- * packs) in ring 3. WordPiece tokenization, encoder forward,
- * mean-pool + L2 normalize (sentence-transformers pipeline), exactly
+/* Noema embedding service cell: BERT encoder packs (all-MiniLM-L6-v2
+ * mean-pooling, bge-small-en-v1.5 CLS-pooling pack v2 flag 4;
+ * v1.6 "Many Minds") in ring 3. WordPiece tokenization, encoder forward,
+ * pool (mean or CLS by pack flag) + L2 normalize, exactly
  * as the verified host prototype (embed_host.c, numpy oracle
  * embed_ref.py). Weights are RO shared pages; activations live in
  * the demand region under quota. ai-agent principal only.
@@ -9,7 +10,7 @@
  * int16[dim] (unit vector scaled by 30000); STATS. */
 #include "packrt.h"
 
-#define MAX_TENSORS 192
+#define MAX_TENSORS 320  /* bge 197 tensors (MiniLM 101) */
 #define MAX_SEQ 256
 typedef struct { u32 hash; int id; int used; } VocabEnt;
 typedef struct {
@@ -40,12 +41,12 @@ struct embed_state {
 static struct embed_state*S(void){
     return (struct embed_state*)(USER_ARENA+0x100);
 }
-static void*bump(u32 bytes){
+static void*bump(u64 bytes){
     struct embed_state*s=S();
-    u32 off=(s->alloc_off+15)&~15u;
-    if(off+bytes>s->demand_cap) return NULL;
-    s->alloc_off=off+bytes;
-    return (void*)(USER_DEMAND_VA+off);
+    u64 off=((u64)s->alloc_off+15)&~15ull;
+    if(bytes>s->demand_cap||off+bytes>s->demand_cap) return NULL;
+    s->alloc_off=(u32)(off+bytes);
+    return (void*)(USER_DEMAND_VA+(u32)off);
 }
 
 /* ---------- WordPiece tokenizer ---------- */
@@ -59,7 +60,7 @@ static void vocab_hash_build(void){
     const Pack*p=&s->pack;
     s->vocab_hash_size=1;
     while(s->vocab_hash_size<(u32)p->vocab*3) s->vocab_hash_size<<=1;
-    s->vocab_hash=bump(s->vocab_hash_size*sizeof(VocabEnt));
+    s->vocab_hash=bump((u64)s->vocab_hash_size*sizeof(VocabEnt));
     if(!s->vocab_hash) return;
     memset(s->vocab_hash,0,s->vocab_hash_size*sizeof(VocabEnt));
     for(int id=0;id<p->vocab;id++){
@@ -76,6 +77,7 @@ static void vocab_hash_build(void){
 static int vocab_lookup(const u8*str,size_t n){
     struct embed_state*s=S();
     const Pack*p=&s->pack;
+    if(!s->vocab_hash||!s->vocab_hash_size) return -1;
     u32 h=fnv1a(str,n);
     u32 slot=h&(s->vocab_hash_size-1);
     while(s->vocab_hash[slot].used){
@@ -250,6 +252,17 @@ static int bert_init(int seq_cap){
     m->emb_norm_b=find_tensor(p,"embed.norm_b");
     if(!m->emb_word||!m->emb_pos||!m->emb_type||
        !m->emb_norm_w||!m->emb_norm_b) return -1;
+    /* exact shapes/dtypes vs config before any matvec reads
+     * them (fuzz class 3); pos/type rows are minimums */
+    if(!expect2(m->emb_word,p->vocab,p->hidden,1)||
+       m->emb_pos->ndims!=2||(int)m->emb_pos->dims[0]<p->max_ctx||
+       (int)m->emb_pos->dims[1]!=p->hidden||
+       (m->emb_pos->dtype!=0&&m->emb_pos->dtype!=2)||
+       m->emb_type->ndims!=2||(int)m->emb_type->dims[0]<2||
+       (int)m->emb_type->dims[1]!=p->hidden||
+       (m->emb_type->dtype!=0&&m->emb_type->dtype!=2)||
+       !expect1(m->emb_norm_w,p->hidden)||
+       !expect1(m->emb_norm_b,p->hidden)) return -4;
     char name[32];
     static const char*suffixes[14]={"q","q_b","k","k_b","v","v_b",
         "attn_out","attn_out_b","attn_norm_w","attn_norm_b",
@@ -277,31 +290,51 @@ static int bert_init(int seq_cap){
             dsts[j][i]=find_tensor(p,name);
             if(!dsts[j][i]) return -2;
         }
+        if(!expect2(m->q[i],p->hidden,p->hidden,1)||
+           !expect2(m->k[i],p->hidden,p->hidden,1)||
+           !expect2(m->v[i],p->hidden,p->hidden,1)||
+           !expect2(m->attn_out[i],p->hidden,p->hidden,1)||
+           !expect2(m->ffn_in[i],p->ffn,p->hidden,1)||
+           !expect2(m->ffn_out[i],p->hidden,p->ffn,1)||
+           !expect1(m->q_b[i],p->hidden)||
+           !expect1(m->k_b[i],p->hidden)||
+           !expect1(m->v_b[i],p->hidden)||
+           !expect1(m->attn_out_b[i],p->hidden)||
+           !expect1(m->attn_norm_w[i],p->hidden)||
+           !expect1(m->attn_norm_b[i],p->hidden)||
+           !expect1(m->ffn_in_b[i],p->ffn)||
+           !expect1(m->ffn_out_b[i],p->hidden)||
+           !expect1(m->ffn_norm_w[i],p->hidden)||
+           !expect1(m->ffn_norm_b[i],p->hidden)) return -4;
     }
     int H=p->hidden;
     m->seq_cap=seq_cap;
-    m->x=bump((u32)seq_cap*H*4);
-    m->qbuf=bump((u32)seq_cap*H*4);
-    m->kbuf=bump((u32)seq_cap*H*4);
-    m->vbuf=bump((u32)seq_cap*H*4);
-    m->ctx=bump((u32)seq_cap*H*4);
-    m->tmp=bump((u32)seq_cap*H*4);
-    m->hb=bump((u32)seq_cap*p->ffn*4);
-    m->scores=bump(seq_cap*4);
-    m->out=bump(H*4);
-    if(!m->x||!m->hb||!m->out) return -3;
+    m->x=bump((u64)seq_cap*H*4);
+    m->qbuf=bump((u64)seq_cap*H*4);
+    m->kbuf=bump((u64)seq_cap*H*4);
+    m->vbuf=bump((u64)seq_cap*H*4);
+    m->ctx=bump((u64)seq_cap*H*4);
+    m->tmp=bump((u64)seq_cap*H*4);
+    m->hb=bump((u64)seq_cap*p->ffn*4);
+    m->scores=bump((u64)seq_cap*4);
+    m->out=bump((u64)H*4);
+    if(!m->x||!m->qbuf||!m->kbuf||!m->vbuf||!m->ctx||!m->tmp||
+       !m->hb||!m->scores||!m->out) return -3;
     return 0;
 }
 static void bert_embed(const u32*ids,int n,float*out){
     Bert*m=&S()->m;
     const Pack*p=m->p;
+    if(n<1) n=1;
+    if(n>m->seq_cap) n=m->seq_cap;
     int H=p->hidden,hd=p->head_dim,nh=p->n_heads;
     float*x=m->x,*q=m->qbuf,*k=m->kbuf,*v=m->vbuf;
     float*ctx=m->ctx,*tmp=m->tmp,*hb=m->hb,*scores=m->scores;
     for(int t=0;t<n;t++){
         float*row=x+(size_t)t*H;
         for(int i=0;i<H;i++) row[i]=0;
-        dequant_row(row,m->emb_word,(int)ids[t],H,1);
+        dequant_row(row,m->emb_word,
+                    ids[t]<(u32)p->vocab?(int)ids[t]:0,H,1);
         dequant_row(row,m->emb_pos,t,H,1);
         dequant_row(row,m->emb_type,0,H,1);
         layernorm(row,m->emb_norm_w,m->emb_norm_b,H,p->norm_eps);
@@ -355,10 +388,16 @@ static void bert_embed(const u32*ids,int n,float*out){
         }
     }
     for(int i=0;i<H;i++) out[i]=0;
-    for(int t=0;t<n;t++)
-        for(int i=0;i<H;i++) out[i]+=x[(size_t)t*H+i];
+    if(p->flags&4){
+        /* bge CLS pooling: sentence vector is token 0 ([CLS]) */
+        for(int i=0;i<H;i++) out[i]=x[i];
+    }else{
+        for(int t=0;t<n;t++)
+            for(int i=0;i<H;i++) out[i]+=x[(size_t)t*H+i];
+        for(int i=0;i<H;i++) out[i]/=n;
+    }
     double norm=0;
-    for(int i=0;i<H;i++){ out[i]/=n; norm+=(double)out[i]*out[i]; }
+    for(int i=0;i<H;i++) norm+=(double)out[i]*out[i];
     norm=norm>0?f_sqrt((float)norm):1.0f;
     for(int i=0;i<H;i++) out[i]=(float)(out[i]/norm);
 }
@@ -435,7 +474,7 @@ __attribute__((used)) static void cell_main(void){
     s_copy(s->name,cfg->name,sizeof s->name);
     s->demand_cap=cfg->demand_cap;
     char err_name[32]={0};
-    int rc=pack_parse(&s->pack,(const u8*)USER_SHARED_VA,cfg->pack_len,2,
+    int rc=pack_parse(&s->pack,(const u8*)USER_SHARED_VA,cfg->pack_len,(1<<2),
                       s->tensors,MAX_TENSORS,s->crc_table,err_name);
     if(rc!=0){
         print("[embed] pack '"); print(s->name);
@@ -464,6 +503,7 @@ __attribute__((used)) static void cell_main(void){
     print("' "); print_int((int)s->params);
     print(" params, dim "); print_int(s->pack.hidden);
     print(", seq "); print_int(seq_cap);
+    print((s->pack.flags&4)?", cls-pool":", mean-pool");
     print(", cell "); print_int(getpid());
     print(" (ring 3, RO shared weights)\n");
     for(;;){

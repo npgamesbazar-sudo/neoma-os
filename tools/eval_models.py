@@ -76,12 +76,12 @@ def run_checks(output, checks):
     return results
 
 
-def eval_pack(llm_host, pack, prompts):
+def eval_pack(llm_host, pack, prompts, prompt_suffix="", llm_args=()):
     rows = []
     for p in prompts:
         t0 = time.time()
         r = subprocess.run(
-            [llm_host, pack, p["prompt"], str(p["max_tokens"])],
+            [llm_host, pack, p["prompt"] + prompt_suffix, str(p["max_tokens"])] + list(llm_args),
             capture_output=True, text=True, timeout=300)
         wall = time.time() - t0
         out = r.stdout.strip()
@@ -91,7 +91,7 @@ def eval_pack(llm_host, pack, prompts):
                       r.stderr)
         rows.append({
             "id": p["id"], "category": p["category"],
-            "prompt": p["prompt"], "output": out,
+            "prompt": p["prompt"] + prompt_suffix, "output": out,
             "passed": passed,
             "checks": {k: {"passed": v[0], "detail": v[1]}
                        for k, v in checks.items()},
@@ -111,6 +111,13 @@ def main(argv):
     ap.add_argument("--prompts", default="eval/prompts.json")
     ap.add_argument("--out")
     ap.add_argument("--llm-host", default="runtime/llm_host")
+    ap.add_argument("--no-think", action="store_true",
+                    help="forward --no-think to llm_host (Qwen3 empty "
+                         "think-block prefix; /no_think soft switch "
+                         "measured ignored by greedy Qwen3-0.6B)")
+    ap.add_argument("--prompt-suffix", default="",
+                    help="appended to every prompt, e.g. ' /no_think' "
+                         "for Qwen3 thinking-mode models")
     a = ap.parse_args(argv[1:])
     try:
         os.nice(10)
@@ -122,7 +129,8 @@ def main(argv):
     for pack in a.packs:
         label = os.path.basename(pack)
         print(f"=== {label} ===", flush=True)
-        rows = eval_pack(a.llm_host, pack, prompts)
+        rows = eval_pack(a.llm_host, pack, prompts, a.prompt_suffix,
+                         ("--no-think",) if a.no_think else ())
         all_results[label] = rows
     print("\n| Prompt | " + " | ".join(all_results) + " |")
     print("|---|" + "---|" * len(all_results))

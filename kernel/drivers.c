@@ -143,9 +143,49 @@ const char *ata_model(void){
 u32 ata_sectors(void){
     return ata_sector_count?ata_sector_count:storage_sectors(0);
 }
+
+/* PIO sector transfer via rep insw/outsw: pack loads move
+ * 100k-800k sectors; a C word loop is 256 port ops with loop
+ * overhead each (under TCG that dominated load time). */
+static void ata_pio_read(u16*dst){
+    u32 count=256;
+    __asm__ volatile("cld; rep insw"
+                     : "+D"(dst), "+c"(count)
+                     : "d"((u16)ATA_IO) : "memory");
+}
+static void ata_pio_write(const u16*src){
+    u32 count=256;
+    __asm__ volatile("cld; rep outsw"
+                     : "+S"(src), "+c"(count)
+                     : "d"((u16)ATA_IO) : "memory");
+}
 static int ata_xfer_drive(int drive,u32 lba,u8 count,void*buf,int write){
     if(drive==0&&!ata_sector_count) return -1;
     u16 *p=(u16*)buf;
+    /* Multi-sector READ (v1.6): one command per chunk instead of
+     * per sector — pack loads are 100k-800k sectors and per-sector
+     * commands dominated load time under TCG. Reads are idempotent,
+     * so any failure falls through to the per-sector path below
+     * (which re-reads the whole chunk). Writes stay per-sector:
+     * sync/installer correctness over speed. Caller holds ata_lock. */
+    if(!write&&count>1&&((lba+count)>>28)==(lba>>28)&&
+       ata_wait_bsy()==0){
+        outb(ATA_IO+6,(u8)((drive?0xF0:0xE0)|((lba>>24)&0x0F)));
+        for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+        outb(ATA_IO+2,count);
+        outb(ATA_IO+3,(u8)lba);
+        outb(ATA_IO+4,(u8)(lba>>8));
+        outb(ATA_IO+5,(u8)(lba>>16));
+        outb(ATA_IO+7,0x20);               /* READ SECTORS */
+        for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+        int ok=1;
+        for(int s2=0;s2<count;s2++){
+            if(ata_wait_drq()!=0){ ok=0; break; }
+            ata_pio_read(p+s2*256);
+        }
+        if(ok) return 0;
+        /* fall through: per-sector retry of the whole chunk */
+    }
     for(int s=0;s<count;s++){
         u32 cur=lba+(u32)s;
         int ok=0;
@@ -165,10 +205,8 @@ static int ata_xfer_drive(int drive,u32 lba,u8 count,void*buf,int write){
                                                          assert before
                                                          polling status */
             if(ata_wait_drq()!=0) continue;
-            for(int i=0;i<256;i++){
-                if(write) outw(ATA_IO,p[s*256+i]);
-                else p[s*256+i]=inw(ATA_IO);
-            }
+            if(write) ata_pio_write(p+s*256);
+            else ata_pio_read(p+s*256);
             for(int i=0;i<4;i++) (void)inb(ATA_CTL);
             ok=1;
         }

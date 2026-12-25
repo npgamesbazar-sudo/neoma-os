@@ -241,8 +241,11 @@ run-uefi: noema.img esp.img
 		-device virtio-net-pci,netdev=net1 \
 		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
 
-# AI image: core + pack store v2 (SmolLM2 Q8/Q4 + MiniLM packs,
+# AI image: core + pack store v2, v1.6 full image bundling all
+# seven packs (135M Q8/Q4, MiniLM, 360M, Coder, Qwen3, bge;
 # hash-verified by tools/make_ai_image.py; packs live outside git).
+# Router RAM budgets govern loading: 256 MiB -> 135M-Q4 + bge,
+# 512 MiB -> 360M chat / Coder code + bge, 768 MiB -> Qwen3 chat.
 ai-image: noema.img
 	python3 tools/make_ai_image.py noema.img noema-ai.img
 
@@ -253,7 +256,15 @@ run-ai: ai-image
 		-device virtio-net-pci,netdev=net1 \
 		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
 
-# 256 MiB profile: router picks the imatrix Q4 pack + MiniLM.
+# 768 MiB profile: router picks Qwen3-0.6B chat + bge embed.
+run-ai-768: ai-image
+	qemu-system-x86_64 -drive file=noema-ai.img,format=raw,if=ide,index=0 \
+		-boot c -m 768 -device e1000,netdev=net0 \
+		-netdev user,id=net0 \
+		-device virtio-net-pci,netdev=net1 \
+		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
+
+# 256 MiB profile: router picks the 135M imatrix Q4 pack + bge.
 run-ai-256: ai-image
 	qemu-system-x86_64 -drive file=noema-ai.img,format=raw,if=ide,index=0 \
 		-boot c -m 256 -device e1000,netdev=net0 \
@@ -282,4 +293,4 @@ test-hw: noema.img esp.img
 clean:
 	rm -rf build noema.img esp.img noema-ai.img
 
-.PHONY: all run run-headless run-uefi run-ai run-ai-256 ai-image test test-ai test-browser test-uefi test-release test-hw clean
+.PHONY: all run run-headless run-uefi run-ai run-ai-256 run-ai-768 ai-image test test-ai test-browser test-uefi test-release test-hw clean

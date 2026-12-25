@@ -1,4 +1,7 @@
-/* Model store v2 + open-model pack services (v1.4 "Open Mind").
+/* Model store v2 + open-model pack services (v1.4 "Open Mind",
+ * v1.6 "Many Minds": 360M/Coder/Qwen3/bge catalogue entries are
+ * real measured packs; router RAM budgets govern loading, the full
+ * AI image bundles all packs).
  *
  * On-disk layout: pack directory at LBA 16384 (header sector + up to
  * 32 entries), pack extents after it to the end of the disk. The
@@ -154,28 +157,28 @@ static const struct catalogue_entry catalogue[]={
   "planned: pack not built/hosted yet (convert with tools/convert_pack.py)",
   "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
   "a10cc1512eabd3dde888204e902eca88bddb4951",NULL},
- {"smollm2-360m-q4","chat","apache-2.0","q4_0",0,194,274,65,45,0,1,
-  "planned: pack not built/hosted yet",
-  "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
-  "a10cc1512eabd3dde888204e902eca88bddb4951",NULL},
- {"qwen3-0.6b-q4","chat","apache-2.0","q4_0",0,411,635,90,75,0,0,
-  "qwen3 arch: per-head QK-norm not in runtime yet",
-  "https://huggingface.co/Qwen/Qwen3-0.6B",
-  "c1899de289a04d12100db370d81485cdf75e47ca",NULL},
- {"qwen2.5-coder-0.5b-q4","code","apache-2.0","q4_0",0,273,297,55,90,0,0,
-  "qwen2 arch: attention q/k/v biases not in runtime yet",
-  "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct",
-  "ea3f2471cf1b1f0db85067f1ef93848e38e88c25",NULL},
- {"bge-small-en-v1.5","embed","mit","q8_0",0,34,38,0,0,60,1,
-  "planned: pack not built/hosted yet (BERT runtime is layer-generic)",
+ {"smollm2-360m-q4","chat","apache-2.0","q4_0-imatrix",233394496,223,303,65,45,0,1,NULL,
+  "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF",
+  "7be6f65f1db715fe5dc5a4634c0d459b4eed42ec",
+  "20ce7667edd05c432c799b546fbd75c1a7c8f859753577738e6778cb44101b41"},
+ {"qwen3-0.6b-q4","chat","apache-2.0","q4_0-imatrix",426468224,407,631,90,75,0,1,NULL,
+  "https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF",
+  "60b85c0e3d8fe0f6474f406922a26d12aca4550d",
+  "c02432f6724a9c190aae41f9ddd5383dcd32333c6e1ba347eebe23ebde18bccc"},
+ {"qwen2.5-coder-0.5b-q4","code","apache-2.0","q4_0-imatrix",356192064,340,364,55,90,0,1,NULL,
+  "https://huggingface.co/bartowski/Qwen2.5-Coder-0.5B-Instruct-GGUF",
+  "69a2c192eed24297fb09a34d8ba948b8624cc3e2",
+  "1fee21e04f69190e2127e0e586dd10e3867ab76f43495c13180ad8da6c8e2c68"},
+ {"bge-small-en-v1.5","embed","mit","q8_0",35811200,34,38,0,0,60,1,NULL,
   "https://huggingface.co/BAAI/bge-small-en-v1.5",
-  "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",NULL},
+  "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+  "d8e60d39fbfc0ca6a333b3c459a750800660f21eafef1700390cb10cf25977ca"},
  {"whisper-tiny","transcribe","apache-2.0","-",0,72,260,50,0,0,0,
-  "no ASR cell yet; licence card vs upstream MIT to verify",
+  "no ASR cell yet (v1.7 Voice); licence card vs upstream MIT to verify",
   "https://huggingface.co/openai/whisper-tiny",
   "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",NULL},
  {"kokoro-82m","speak","apache-2.0","-",0,88,143,50,0,0,0,
-  "no TTS cell yet; needs permissive phonemizer",
+  "no TTS cell yet (v1.7 Voice); needs permissive phonemizer",
   "https://huggingface.co/hexgrad/Kokoro-82M",
   "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL},
  {"smolvlm-256m-q4","describe","apache-2.0","q4_0",0,138,286,50,0,0,0,
@@ -405,6 +408,40 @@ static struct pack_cache*cache_load(const struct pack_entry*e){
         return NULL;
     }
     u32 count=(e->bytes+4095)/4096;
+    /* RAM-aware eviction (v1.6): big packs cannot co-reside with
+     * the previous model at 512 MiB (360M 223 MiB + Coder 340 MiB).
+     * Evict non-live caches first; if still short, unload the
+     * current llm pack service and drop its frames — ai_load_pack
+     * restores the previous pack from disk if the candidate then
+     * fails validation, so a corrupt candidate never leaves the
+     * user without a service. Embed pack is never evicted here. */
+    {
+        u32 total_kb,used_kb;
+        pmm_stats(&total_kb,&used_kb);
+        u32 free_kb=total_kb>used_kb?total_kb-used_kb:0;
+        u32 need_kb=count*4+32*1024;   /* weights + OS/KV reserve */
+        for(int pass=0;pass<2&&free_kb<need_kb;pass++){
+            for(int i=0;i<PACK_CACHE_SLOTS&&free_kb<need_kb;i++){
+                if(!caches[i].frames) continue;
+                if(strcasecmp(caches[i].name,e->name)==0) continue;
+                if(embed_desired[0]&&
+                   strcasecmp(embed_desired,caches[i].name)==0)
+                    continue;
+                int live=ai_current_is_pack(caches[i].name);
+                if(pass==0&&live) continue;
+                if(live){
+                    kprintf("[ai] unloading '%s' to free RAM for "
+                            "'%s' (restored if load fails)\n",
+                            caches[i].name,e->name);
+                    ai_unload_pack_if(caches[i].name);
+                }else
+                    kprintf("[ai] evicting cached pack '%s' "
+                            "(RAM pressure)\n",caches[i].name);
+                free_kb+=caches[i].count*4;
+                pack_cache_release(caches[i].name);
+            }
+        }
+    }
     u32*frames=kmalloc(count*4);
     u8*bounce=kmalloc(64*512);
     if(!frames||!bounce){ if(frames)kfree(frames); if(bounce)kfree(bounce);
@@ -438,7 +475,7 @@ static struct pack_cache*cache_load(const struct pack_entry*e){
             u32 off=((done+s2)%8)*512;
             memcpy((u8*)frames[frame_idx]+off,bounce+s2*512,512);
         }
-        if(count>8192&&(done&65535)==65535)
+        if(count>8192&&done>0&&(done&65535)==0)
             kprintf("[ai] loading '%s': %u/%u MiB\n",e->name,
                     done/2048,count/256);
     }
@@ -476,12 +513,16 @@ int pack_spawn_service(const char*name,int*is_embed_out){
     u32 demand_cap;
     if(is_embed) demand_cap=16u*1024*1024;
     else{
-        /* KV float: 30 layers x 192 kv-dim x 2 x 4B = 46 KiB/token
-         * for SmolLM2-135M; scale by params as a proxy for bigger
-         * llama packs, capped by the 256 MiB demand window */
-        u32 kv_per_tok=46*1024;
-        if(e->params>200000000u) kv_per_tok=96*1024;
-        demand_cap=(u32)ctx*kv_per_tok+16u*1024*1024;
+        /* fp16 KV per token by pack class (layers*kv_dim*2*2B):
+         * 135M 23 KiB, 360M 40 KiB, Coder 12 KiB, Qwen3 112 KiB.
+         * Params is the proxy the kernel has; classes are generous
+         * bounds, capped by the 256 MiB demand window. Headroom
+         * covers the tokenizer merge hash (Qwen 151k merges = 8 MiB)
+         * + logits/scratch. Quota only: pages fault in as touched. */
+        u32 kv_per_tok=32*1024;
+        if(e->params>600000000u) kv_per_tok=120*1024;   /* Qwen3 */
+        else if(e->params>300000000u) kv_per_tok=48*1024; /* 360M/Coder */
+        demand_cap=(u32)ctx*kv_per_tok+24u*1024*1024;
         if(demand_cap>USER_DEMAND_SIZE) demand_cap=USER_DEMAND_SIZE;
     }
     u8 preload[512];
@@ -512,6 +553,314 @@ int pack_spawn_service(const char*name,int*is_embed_out){
     if(pid>=0)
         audit_log(PR_AI,is_embed?"embed cell spawned":"llm cell spawned",1);
     return pid;
+}
+
+
+/* ---------- install-time pack structure validation (v1.6) ----------
+ * Mirror of tools/validate_pack.py / user/packrt.h pack_parse
+ * (fuzz-hardened): `ai pull` runs this after SHA-256 verification
+ * and before the pack enters the store, so a hash-valid but
+ * structurally hostile pack (self-consistent CRCs prove nothing)
+ * is refused at install, not discovered by the ring-3 parser.
+ * Differences from the Python mirror: no manifest JSON parse
+ * (bounds/overlap only; C loaders ignore the manifest) and no
+ * tensor CRC32 (the service cell verifies every CRC at load).
+ * Streaming sector reader: the pack is never loaded whole. */
+struct pack_reader { u32 lba,total,sec_idx; int have; u8 sec[512]; };
+static int pr_read(struct pack_reader*r,u64 off,void*dst,u32 len){
+    if(off>r->total||len>r->total-(u32)off) return -1;
+    u8*d=dst;
+    while(len){
+        u32 idx=(u32)(off/512),so=(u32)(off%512);
+        if(!r->have||r->sec_idx!=idx){
+            if(ata_read(r->lba+idx,1,r->sec)!=0) return -1;
+            r->sec_idx=idx; r->have=1;
+        }
+        u32 take=512-so;
+        if(take>len) take=len;
+        memcpy(d,r->sec+so,take);
+        d+=take; off+=take; len-=take;
+    }
+    return 0;
+}
+static u32 pr_rd32(const u8*p){ u32 v; memcpy(&v,p,4); return v; }
+static u64 pr_rd64(const u8*p){ u64 v; memcpy(&v,p,8); return v; }
+static int pack_range_ok(u64 off,u64 len,u64 size){
+    return off<=size&&len<=size-off;
+}
+static int pack_overlap(u64 a,u64 al,u64 b,u64 bl){
+    return al&&bl&&a<b+bl&&b<a+al;
+}
+struct val_tensor { char name[32]; u32 dims[2]; int ndims,dtype; };
+static const struct val_tensor*val_find(const struct val_tensor*t,
+                                        int n,const char*name){
+    for(int i=0;i<n;i++) if(!strcmp(t[i].name,name)) return &t[i];
+    return NULL;
+}
+static int val_expect2(const struct val_tensor*t,int n,const char*name,
+                       u32 rows,u32 cols){
+    const struct val_tensor*x=val_find(t,n,name);
+    return x&&x->ndims==2&&x->dims[0]==rows&&x->dims[1]==cols&&
+           (x->dtype==0||x->dtype==2);
+}
+static int val_expect1(const struct val_tensor*t,int n,const char*name,
+                       u32 len){
+    const struct val_tensor*x=val_find(t,n,name);
+    return x&&x->ndims==1&&x->dims[0]==len&&x->dtype==1;
+}
+/* NULL = structurally valid; else a static reason string. */
+static const char*pack_validate_extent(u32 lba,u32 total){
+    struct pack_reader r;
+    memset(&r,0,sizeof r); r.lba=lba; r.total=total;
+    u8 hdr[128];
+    if(total<128||pr_read(&r,0,hdr,128)!=0||
+       memcmp(hdr,"NOEMPACK",8)!=0) return "bad magic / too small";
+    u32 version=pr_rd32(hdr+8);
+    if((version!=1&&version!=2)||pr_rd32(hdr+12)!=128)
+        return "unsupported pack version/header";
+    u32 arch=pr_rd32(hdr+16),layers=pr_rd32(hdr+20),
+        hidden=pr_rd32(hdr+24),ffn=pr_rd32(hdr+28),
+        heads=pr_rd32(hdr+32),kv=pr_rd32(hdr+36),
+        head_dim=pr_rd32(hdr+40),vocab=pr_rd32(hdr+44),
+        ctx=pr_rd32(hdr+48);
+    u32 rope_bits=pr_rd32(hdr+52),eps_bits=pr_rd32(hdr+56);
+    u32 tied=pr_rd32(hdr+60),bos=pr_rd32(hdr+64),eos=pr_rd32(hdr+68),
+        im_start=pr_rd32(hdr+72),im_end=pr_rd32(hdr+76);
+    u64 dir_off=pr_rd64(hdr+80);
+    u32 n_tensors=pr_rd32(hdr+88),flags=pr_rd32(hdr+92);
+    u64 tok_off=pr_rd64(hdr+96),tok_len=pr_rd64(hdr+104);
+    u64 man_off=pr_rd64(hdr+112),man_len=pr_rd64(hdr+120);
+    if(arch<1||arch>4) return "unknown arch";
+    int bert=arch==2;
+    /* cell caps mirror user/packrt.h; eps/rope checked as f32
+     * bits (kernel has no SSE float): positive finite, eps<1,
+     * rope<=1e9 (bits 0x4E6E6B28) */
+    if(layers<1||layers>(bert?64u:128u)||
+       hidden<32||hidden>8192||hidden%32||
+       ffn<32||ffn>65536||ffn%32||
+       heads<1||heads>256||head_dim<2||head_dim>256||
+       vocab<1||vocab>262144||
+       ctx<1||ctx>(bert?8192u:131072u)||
+       n_tensors<1||n_tensors>320||
+       bos>=vocab||eos>=vocab||
+       eps_bits==0||eps_bits>=0x3F800000u)
+        return "config out of range";
+    if(bert){
+        if(kv!=heads||(u64)heads*head_dim!=hidden)
+            return "bert heads/head_dim/hidden mismatch";
+    }else{
+        if(kv<1||kv>heads||heads%kv||head_dim%2||
+           (u64)heads*head_dim>32768||((u64)heads*head_dim)%32||
+           (u64)kv*head_dim>32768||tied>1||
+           im_start>=vocab||im_end>=vocab||
+           rope_bits==0||rope_bits>0x4E6E6B28u)
+            return "decoder config out of range";
+    }
+    u32 flags_allowed=arch==3?1u:arch==4?2u:arch==2?4u:0u;
+    if((version==1&&flags)||(flags&~flags_allowed))
+        return "flags invalid for arch/version";
+    u64 dir_len=(u64)n_tensors*80;
+    if(dir_off<128||tok_off<128||tok_off%4||
+       !pack_range_ok(dir_off,dir_len,total)||
+       !pack_range_ok(tok_off,tok_len,total)||
+       !pack_range_ok(man_off,man_len,total)||
+       (man_len&&man_off<128)||
+       pack_overlap(dir_off,dir_len,tok_off,tok_len)||
+       pack_overlap(dir_off,dir_len,man_off,man_len)||
+       pack_overlap(tok_off,tok_len,man_off,man_len))
+        return "section bounds/overlap";
+    u8*dir=kmalloc((size_t)dir_len);
+    struct val_tensor*ts=kmalloc(n_tensors*sizeof *ts);
+    if(!dir||!ts){
+        if(dir) kfree(dir);
+        if(ts) kfree(ts);
+        return "out of memory validating";
+    }
+    const char*bad=NULL;
+    if(pr_read(&r,dir_off,dir,(u32)dir_len)!=0) bad="dir read failed";
+    for(u32 i=0;!bad&&i<n_tensors;i++){
+        const u8*e=dir+i*80;
+        struct val_tensor*t=&ts[i];
+        memcpy(t->name,e,32); t->name[31]=0;
+        size_t nl=strlen(t->name);
+        if(!nl||nl>=32) bad="tensor bad name";
+        for(size_t k=0;!bad&&k<nl;k++)
+            if(t->name[k]<0x21||t->name[k]>0x7E) bad="tensor bad name";
+        u32 dims[4];
+        for(int d=0;d<4;d++) dims[d]=pr_rd32(e+32+4*d);
+        t->dims[0]=dims[0]; t->dims[1]=dims[1];
+        t->ndims=e[48]; t->dtype=e[49];
+        u64 off=pr_rd64(e+52),len=pr_rd64(e+60);
+        if(!bad&&(!pack_range_ok(off,len,total)||off<128||
+           (t->dtype==1&&off%4)||
+           pack_overlap(off,len,dir_off,dir_len)||
+           pack_overlap(off,len,tok_off,tok_len)||
+           pack_overlap(off,len,man_off,man_len)))
+            bad="tensor bounds/overlap";
+        u64 expect=0;
+        if(!bad){
+            if(t->ndims<1||t->ndims>2) bad="tensor dims";
+            for(int d=0;!bad&&d<t->ndims;d++)
+                if(dims[d]<1||dims[d]>262144) bad="tensor dims";
+        }
+        if(!bad){
+            if(t->dtype==1)
+                expect=(u64)dims[0]*(t->ndims==2?dims[1]:1)*4;
+            else if(t->dtype==0||t->dtype==2){
+                if(t->ndims!=2||dims[1]%32) bad="tensor quant shape";
+                else expect=(u64)dims[0]*(dims[1]/32)*
+                            (t->dtype==0?34:18);
+            }else bad="tensor dtype";
+            if(!bad&&len!=expect) bad="tensor length != dims/dtype";
+        }
+        for(u32 j=0;!bad&&j<i;j++)
+            if(!strcmp(ts[j].name,t->name)) bad="duplicate tensor";
+    }
+    /* per-arch tensor shapes vs config (mirror model_init) */
+    char nm[32];
+    if(!bad&&bert){
+        const struct val_tensor*pos=val_find(ts,n_tensors,"embed.pos");
+        const struct val_tensor*typ=val_find(ts,n_tensors,"embed.type");
+        if(!val_expect2(ts,n_tensors,"embed.word",vocab,hidden)||
+           !pos||pos->ndims!=2||pos->dims[0]<ctx||
+           pos->dims[1]!=hidden||(pos->dtype!=0&&pos->dtype!=2)||
+           !typ||typ->ndims!=2||typ->dims[0]<2||
+           typ->dims[1]!=hidden||(typ->dtype!=0&&typ->dtype!=2)||
+           !val_expect1(ts,n_tensors,"embed.norm_w",hidden)||
+           !val_expect1(ts,n_tensors,"embed.norm_b",hidden))
+            bad="embedding tensor shape/dtype";
+        for(u32 i=0;!bad&&i<layers;i++){
+            static const char*const q2[4]={"q","k","v","attn_out"};
+            for(int j=0;j<4&&!bad;j++){
+                snprintf(nm,sizeof nm,"L%02u.%s",i,q2[j]);
+                if(!val_expect2(ts,n_tensors,nm,hidden,hidden))
+                    bad="layer tensor shape/dtype";
+                snprintf(nm,sizeof nm,"L%02u.%s_b",i,q2[j]);
+                if(!bad&&!val_expect1(ts,n_tensors,nm,hidden))
+                    bad="layer tensor shape/dtype";
+            }
+            static const char*const e1[4]={"attn_norm_w","attn_norm_b",
+                                          "ffn_norm_w","ffn_norm_b"};
+            for(int j=0;j<4&&!bad;j++){
+                snprintf(nm,sizeof nm,"L%02u.%s",i,e1[j]);
+                if(!val_expect1(ts,n_tensors,nm,hidden))
+                    bad="layer tensor shape/dtype";
+            }
+            snprintf(nm,sizeof nm,"L%02u.ffn_in",i);
+            if(!bad&&!val_expect2(ts,n_tensors,nm,ffn,hidden))
+                bad="layer tensor shape/dtype";
+            snprintf(nm,sizeof nm,"L%02u.ffn_in_b",i);
+            if(!bad&&!val_expect1(ts,n_tensors,nm,ffn))
+                bad="layer tensor shape/dtype";
+            snprintf(nm,sizeof nm,"L%02u.ffn_out",i);
+            if(!bad&&!val_expect2(ts,n_tensors,nm,hidden,ffn))
+                bad="layer tensor shape/dtype";
+            snprintf(nm,sizeof nm,"L%02u.ffn_out_b",i);
+            if(!bad&&!val_expect1(ts,n_tensors,nm,hidden))
+                bad="layer tensor shape/dtype";
+        }
+    }
+    if(!bad&&!bert){
+        u32 q_dim=heads*head_dim,kv_dim=kv*head_dim;
+        if(!val_expect2(ts,n_tensors,"embed",vocab,hidden)||
+           (!tied&&!val_expect2(ts,n_tensors,"head",vocab,hidden))||
+           !val_expect1(ts,n_tensors,"norm",hidden))
+            bad="embed/head/norm shape/dtype";
+        for(u32 i=0;!bad&&i<layers;i++){
+            struct { const char*suf; u32 rows,cols; int quant; }
+            spec[9]={{"attn_norm",hidden,0,0},{"ffn_norm",hidden,0,0},
+                     {"q",q_dim,hidden,1},{"k",kv_dim,hidden,1},
+                     {"v",kv_dim,hidden,1},{"o",hidden,q_dim,1},
+                     {"gate",ffn,hidden,1},{"up",ffn,hidden,1},
+                     {"down",hidden,ffn,1}};
+            for(int j=0;j<9&&!bad;j++){
+                snprintf(nm,sizeof nm,"L%02u.%s",i,spec[j].suf);
+                int ok=spec[j].quant?
+                    val_expect2(ts,n_tensors,nm,spec[j].rows,spec[j].cols):
+                    val_expect1(ts,n_tensors,nm,spec[j].rows);
+                if(!ok) bad="layer tensor shape/dtype";
+            }
+            if(!bad&&(flags&1)){
+                snprintf(nm,sizeof nm,"L%02u.q_b",i);
+                if(!val_expect1(ts,n_tensors,nm,q_dim)) bad="bias shape";
+                snprintf(nm,sizeof nm,"L%02u.k_b",i);
+                if(!bad&&!val_expect1(ts,n_tensors,nm,kv_dim))
+                    bad="bias shape";
+                snprintf(nm,sizeof nm,"L%02u.v_b",i);
+                if(!bad&&!val_expect1(ts,n_tensors,nm,kv_dim))
+                    bad="bias shape";
+            }
+            if(!bad&&(flags&2)){
+                snprintf(nm,sizeof nm,"L%02u.q_norm",i);
+                if(!val_expect1(ts,n_tensors,nm,head_dim))
+                    bad="qk-norm shape";
+                snprintf(nm,sizeof nm,"L%02u.k_norm",i);
+                if(!bad&&!val_expect1(ts,n_tensors,nm,head_dim))
+                    bad="qk-norm shape";
+            }
+        }
+    }
+    /* tokenizer section */
+    u64 tok_min=16+1024+(u64)(vocab+1)*4+(vocab+7)/8;
+    u32 tok_hdr[2]={0,0};
+    if(!bad&&(tok_len<tok_min||
+       pr_read(&r,tok_off,tok_hdr,8)!=0||tok_hdr[0]!=vocab))
+        bad="tokenizer section invalid";
+    u32 n_merges=tok_hdr[1];
+    if(!bad&&!bert&&n_merges>1048576) bad="merges count";
+    u64 offsets_off=tok_off+16+1024;
+    u64 blob_off=offsets_off+(u64)(vocab+1)*4+(vocab+7)/8;
+    u32 prev=0,blob_len=0;
+    int have_cls=0,have_sep=0,have_unk=0;
+    for(u32 i=0;!bad&&i<=vocab;i++){
+        u32 cur;
+        if(pr_read(&r,offsets_off+(u64)i*4,&cur,4)!=0){
+            bad="tokenizer read failed"; break;
+        }
+        if(i==0&&cur!=0) bad="token offsets do not start at 0";
+        if(i>0&&(cur<prev||cur-prev>1024))
+            bad="token offsets non-monotonic/too long";
+        if(bert&&i>0&&cur-prev==5){
+            char tok5[5];
+            if(pack_range_ok(blob_off-tok_off,cur,tok_len)&&
+               pr_read(&r,blob_off+prev,tok5,5)==0){
+                if(!memcmp(tok5,"[CLS]",5)) have_cls=1;
+                else if(!memcmp(tok5,"[SEP]",5)) have_sep=1;
+                else if(!memcmp(tok5,"[UNK]",5)) have_unk=1;
+            }
+        }
+        prev=cur;
+        if(i==vocab) blob_len=cur;
+    }
+    if(!bad&&!pack_range_ok(blob_off-tok_off,blob_len,tok_len))
+        bad="token blob out of bounds";
+    if(!bad&&bert&&(!have_cls||!have_sep||!have_unk))
+        bad="tokenizer lacks [CLS]/[SEP]/[UNK]";
+    if(!bad&&!bert){
+        u32 byte_ids[256];
+        if(pr_read(&r,tok_off+16,byte_ids,sizeof byte_ids)!=0)
+            bad="tokenizer read failed";
+        for(int i=0;!bad&&i<256;i++)
+            if(byte_ids[i]!=0xFFFFFFFFu&&byte_ids[i]>=vocab)
+                bad="byte_token_id out of range";
+        if(!bad&&(byte_ids[0xEF]==0xFFFFFFFFu||
+                  byte_ids[0xBF]==0xFFFFFFFFu||
+                  byte_ids[0xBD]==0xFFFFFFFFu))
+            bad="tokenizer lacks U+FFFD byte tokens";
+        u64 merges_off=blob_off+blob_len;
+        if(!bad&&!pack_range_ok(merges_off-tok_off,
+                                (u64)n_merges*12,tok_len))
+            bad="merges out of bounds";
+        for(u32 i=0;!bad&&i<n_merges;i++){
+            u32 m[3];
+            if(pr_read(&r,merges_off+(u64)i*12,m,12)!=0)
+                bad="merges read failed";
+            else if(m[0]>=vocab||m[1]>=vocab||m[2]>=vocab)
+                bad="merge token id out of range";
+        }
+    }
+    kfree(dir); kfree(ts);
+    return bad;
 }
 
 /* ---------- pull / remove / verify ---------- */
@@ -691,6 +1040,15 @@ int pack_pull_command(char*args){
         audit_log(PR_USER,"ai pull hash mismatch refused",0);
         return -1;
     }
+    /* structure validation (fuzz-hardened mirror of packrt.h):
+     * hash-valid bytes can still be a hostile pack */
+    const char*invalid=pack_validate_extent(lba,total);
+    if(invalid){
+        kprintf("ai pull: pack structure invalid (%s) - refusing "
+                "install; nothing installed\n",invalid);
+        audit_log(PR_USER,"ai pull invalid pack structure refused",0);
+        return -1;
+    }
     struct pack_entry*e=&entries[entry_count];
     memset(e,0,sizeof *e);
     strncpy(e->name,name,sizeof e->name-1);
@@ -712,9 +1070,10 @@ int pack_pull_command(char*args){
         kprintf("ai pull: could not save pack directory\n");
         return -1;
     }
-    kprintf("ai pull: installed '%s' (%u bytes, sha256 verified). "
+    kprintf("ai pull: installed '%s' (%u bytes, sha256 + structure "
+            "verified). "
             "Load with: ai load %s\n",name,total,name);
-    audit_log(PR_USER,"ai pull installed (hash verified)",1);
+    audit_log(PR_USER,"ai pull installed (hash+structure verified)",1);
     return 0;
 }
 int pack_remove_command(const char*name,int confirmed){
@@ -806,6 +1165,14 @@ static int embed_alive(void){
 }
 int embed_service_pid(void){ return embed_alive()?embed_pid:-1; }
 int embed_ready(void){ return embed_alive()&&embed_is_ready; }
+/* Per-model cosine floor (milli) for grounded retrieval: bge
+ * cosines run higher than MiniLM (host-measured paraphrase 0.944 /
+ * unrelated ~0.35 vs MiniLM 0.893 / -0.08), so one threshold would
+ * either starve MiniLM or admit bge noise. */
+int embed_threshold_milli(void){
+    if(embed_desired[0]&&strstr(embed_desired,"bge")) return 500;
+    return 200;
+}
 const char*embed_model_name(void){
     return embed_desired[0]?embed_desired:NULL;
 }
@@ -880,7 +1247,11 @@ int embed_text(const char*text,i16*out,int max_dim){
     memcpy(msg+n,text,tl);
     msg[n+tl]=0;
     if(ipc_enqueue(embed_pid,my_pid,msg,(u32)n+tl)!=0) return -1;
-    u32 deadline=ticks+3000;    /* BERT forward in TCG can take a while */
+    /* BERT forward in TCG: a 60-token object text is ~1.2 s host
+     * but minutes of guest ticks under emulation/contention; a
+     * 30 s deadline silently dropped 4 of 5 objects from search
+     * ranking (only welcome embedded). 300 guest-seconds. */
+    u32 deadline=ticks+30000;
     static char reply[1200];
     while((i32)(ticks-deadline)<0){
         int got=ai_ipc_take(my_pid,embed_pid,reply,sizeof reply);
@@ -941,7 +1312,9 @@ static u32 obj_emb_hash[MAX_OBJECTS];
 static int obj_emb_dim;
 static int object_embedding(int idx,i16*out){
     struct object*o=&objects[idx];
-    u32 h=o->hash^fnv1a(o->name,strlen(o->name));
+    /* keyed by content + embed model: MiniLM/bge vectors differ */
+    u32 h=o->hash^fnv1a(o->name,strlen(o->name))^
+          fnv1a(embed_desired,strlen(embed_desired));
     if(obj_emb_dim>0&&obj_emb_hash[idx]==h){
         memcpy(out,obj_emb[idx],obj_emb_dim*2);
         return obj_emb_dim;
@@ -961,6 +1334,13 @@ int embed_rank_objects(const char*query,int*out_idx,int*out_score_milli,
                        int max_out){
     if(!embed_ready()) return -1;
     static i16 qvec[EMB_DIM_MAX];
+    /* Raw query for both embed models. bge's optional retrieval
+     * instruction prefix was measured WORSE on this object corpus
+     * (name+tags+excerpt texts, not passages): in-OS it ranked
+     * notes 0.638 over security-model 0.630 for "how are
+     * permissions enforced"; plain query ranks security-model
+     * first 0.660/0.648, and host A/B over 5 seed-object queries
+     * ranked 5/5 correct both ways with larger plain margins. */
     int dim=embed_text(query,qvec,EMB_DIM_MAX);
     if(dim<=0) return -1;
     int scores[MAX_OBJECTS];
@@ -990,7 +1370,7 @@ int embed_rank_objects(const char*query,int*out_idx,int*out_score_milli,
 }
 void ai_search_command(const char*query){
     if(!*query){
-        kprintf("usage: ai search <query>  (semantic, MiniLM embeddings)\n");
+        kprintf("usage: ai search <query>  (semantic embeddings)\n");
         return;
     }
     if(embed_ready()){

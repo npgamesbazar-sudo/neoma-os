@@ -129,9 +129,15 @@ struct pack_launch {
  *                                cell carries QuickJS ~0.6 MiB)
  *   0x40100000  arena           (read/write, eager; default 288 KiB)
  *   ...         guard page, then 16 KiB stack
- *   0x50000000  shared weights  (read-only pack pages, service cells)
- *   0x60000000  demand region   (reserved VA, pages on first touch,
- *                                per-cell quota; KV cache + scratch)
+ *   0x50000000  shared weights  (read-only pack pages, service cells;
+ *                                512 MiB VA: largest pack is Qwen3
+ *                                406 MiB, ai pull caps at 512 MiB)
+ *   0x70000000  demand region   (reserved VA, pages on first touch,
+ *                                per-cell quota; KV cache + scratch.
+ *                                Was 0x60000000 until v1.6: packs
+ *                                >256 MiB (Coder/Qwen3) overlapped
+ *                                demand VA and the cell faulted on
+ *                                its first KV/hash write)
  * Everything else in the cell's address space is supervisor-only kernel
  * mapping: touching it from ring 3 page-faults and the cell is killed. */
 #define USER_BASE       0x40000000u
@@ -140,7 +146,7 @@ struct pack_launch {
 #define USER_ARENA_SIZE 0x48000u
 #define USER_WINDOW_TOP 0x80000000u
 #define USER_SHARED_VA  0x50000000u
-#define USER_DEMAND_VA  0x60000000u
+#define USER_DEMAND_VA  0x70000000u
 #define USER_DEMAND_SIZE 0x10000000u    /* 256 MiB reserved VA */
 
 /* Launch config the kernel preloads at USER_ARENA for the WASM runtime cell.

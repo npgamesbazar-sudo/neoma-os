@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic task->model router prototype for Noema v1.4.
+"""Deterministic task->model router prototype for Noema v1.6.
 
 Given a task, a RAM budget, and the installed set, picks the best
 catalogue model that (a) serves the task, (b) is installed (or core),
@@ -15,8 +15,6 @@ until their cells exist).
 
 This is the host prototype of the in-OS broker routing table; the
 kernel broker remains the deterministic authority (LLM advisory only).
-Note: --ram here is the model RAM *budget*; in-OS `ai route <task>
-[total_mib]` subtracts a 96 MiB OS reserve from total RAM first.
 
 Usage:
   router.py --task chat --ram 256 [--installed a,b,c] [--allow-custom]

@@ -1,4 +1,4 @@
-# Open models in Noema — v1.4 "Open Mind"
+# Open models in Noema — v1.6 "Many Minds" (v1.4 "Open Mind" platform)
 
 Noema runs real open-source models locally, inside ring-3 service
 cells, behind the same capability gates as everything else. The
@@ -8,11 +8,33 @@ execute. No cloud account, no ambient authority.
 
 ## Shipped packs (AI image)
 
+One full AI image bundles **all seven packs** (~1.25 GiB of packs,
+1296 MiB sparse image; Sush's decision 2026-12-25). Bundling is
+not loading: the deterministic router's RAM budgets (total −
+96 MiB) govern what loads per profile — 256 MiB → 135M-Q4 + bge,
+512 MiB → 360M chat / Coder code + bge, 768 MiB → Qwen3 chat +
+bge. `ai pull` (approval + SHA-256) remains for future optional
+models. Resident = pack + 2048-ctx fp16 KV estimate.
+
 | Pack | Model | Quant | Pack size | Resident | Licence |
 |---|---|---|---|---|---|
 | `smollm2-135m-q8` | SmolLM2-135M-Instruct | Q8_0 | 144,171,520 B | ~175 MiB | Apache-2.0 |
 | `smollm2-135m-q4` | SmolLM2-135M-Instruct (GGUF imatrix) | Q4_0 | 91,087,168 B | ~119 MiB | Apache-2.0 |
-| `all-minilm-l6-v2` | all-MiniLM-L6-v2 | Q8_0 | 24,403,264 B | ~28 MiB | Apache-2.0 |
+| `all-minilm-l6-v2` | all-MiniLM-L6-v2 (mean-pool) | Q8_0 | 24,403,264 B | ~28 MiB | Apache-2.0 |
+| `smollm2-360m-q4` | SmolLM2-360M-Instruct (GGUF imatrix) | Q4_0 | 233,394,496 B | ~303 MiB | Apache-2.0 |
+| `qwen2.5-coder-0.5b-q4` | Qwen2.5-Coder-0.5B-Instruct (GGUF imatrix, attn biases) | Q4_0 | 356,192,064 B | ~364 MiB | Apache-2.0 |
+| `qwen3-0.6b-q4` | Qwen3-0.6B (GGUF imatrix, QK-norm) | Q4_0 | 426,468,224 B | ~631 MiB | Apache-2.0 |
+| `bge-small-en-v1.5` | bge-small-en-v1.5 (CLS-pool) | Q8_0 | 35,811,200 B | ~38 MiB | MIT |
+
+Pack format v2: header flags (1=attention q/k/v biases,
+2=per-head QK RMSNorm, 4=CLS pooling), arch codes qwen2=3,
+qwen3=4; v1 packs parse identically. KV cache is fp16. Qwen3
+thinking is disabled by the broker with an empty think-block
+assistant prefix — the soft `/no_think` switch was measured
+ignored by greedy Qwen3-0.6B host-side, and thinking tokens at
+in-OS TCG speeds would be a latency liability. Switching between
+big packs at 512 MiB evicts/unloads the previous model to free
+RAM (restored from disk if the candidate fails validation).
 
 Provenance (pinned revisions, verified three ways at prep time —
 HF API cardData, licence tag, model-card front-matter):
@@ -39,9 +61,45 @@ HF API cardData, licence tag, model-card front-matter):
   `53aa5117…d9db`, 22,713,728 params, BERT 6L/384, mean-pool +
   L2-normalize, 384-dim embeddings.
 
-Quantized packs are modified works under Apache-2.0: keep this
-notice and `docs/LICENSE-apache-2.0.txt` with any image or pack
-that ships these weights, and state the quantization.
+- SmolLM2-360M-Instruct GGUF imatrix Q4_0 — bartowski rev
+  `7be6f65f1db715fe5dc5a4634c0d459b4eed42ec`, GGUF SHA-256
+  `c3608933…627`, pack SHA-256 `20ce7667…b41`, 361,821,120
+  params (32L, hidden 960, GQA 15:5, head_dim 64, RoPE θ=100000).
+- Qwen2.5-Coder-0.5B-Instruct GGUF imatrix Q4_0 — bartowski rev
+  `69a2c192eed24297fb09a34d8ba948b8624cc3e2`, GGUF SHA-256
+  `bf52e650…c6c`, pack SHA-256 `1fee21e0…c68`, 494,032,768
+  params (24L, hidden 896, GQA 14:2, attention q/k/v biases,
+  vocab 151,936, RoPE θ=1e6, NEOX rotate-half — converter does
+  not unpermute qwen RoPE rows).
+- Qwen3-0.6B GGUF imatrix Q4_0 — bartowski rev
+  `60b85c0e3d8fe0f6474f406922a26d12aca4550d`, GGUF SHA-256
+  `4b78d8e3…8d5`, pack SHA-256 `c02432f6…ccc`, 751,632,384
+  params (28L, hidden 1024, GQA 16:8, head_dim 128 decoupled,
+  per-head QK RMSNorm, untied head; output.weight Q6_K
+  dequantized→Q4_0 by the converter, validated by hand-encoded
+  blocks + tied-embedding cosine oracle 0.996). Licence
+  Apache-2.0 from upstream Qwen/Qwen3-0.6B cards (bartowski card
+  declares none; declared from upstream evidence, never guessed).
+- bge-small-en-v1.5 — BAAI rev
+  `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, safetensors
+  SHA-256 `3c9f3166…ad`, pack SHA-256 `d8e60d39…ca`,
+  33,212,160 params, BERT 12L/384, **CLS pooling** (MiniLM is
+  mean), MIT. Host cosine: paraphrase 0.944261 vs unrelated
+  0.365/0.330 (numpy oracle exact); bge baseline runs higher
+  than MiniLM, so grounded-retrieval thresholds are per-model
+  (bge 0.50, MiniLM 0.20).
+
+Host eval (9 fixed prompts, greedy, prep-verified): 135M Q8
+6/9 prompts 13/16 checks, 360M-Q4 6/9 13/16, Coder 6/9 12/16
+(both code prompts exact, first pack to pass plan-json with the
+correct target; specialist — wrong planet, tea refusal), Qwen3
+8/9 15/16 (best in catalogue; plan-json target inexact
+`file.notes.txt`). The deterministic plan compiler + validator
+stays authoritative regardless of plan-json passes.
+
+Quantized packs are modified works under Apache-2.0/MIT: keep
+this notice and `docs/LICENSE-apache-2.0.txt` with any image or
+pack that ships these weights, and state the quantization.
 
 Weights/packs are **never committed to git** (`.gitignore` +
 release packaging exclude `*.noempack`/`*.gguf`/`*.safetensors`/
@@ -57,11 +115,14 @@ image and aborts on mismatch.
   `.noem` models only (noema-mind), keyword retrieval. Unchanged
   behaviour; pack store region exists but is empty.
 - **AI** `noema-ai.img` (`make ai-image`, then `make run-ai`,
-  512 MiB RAM): router autoloads SmolLM2 Q8 (ctx 1024) +
-  MiniLM embeddings in the background; shell is usable while
-  weights load.
-- **AI 256 MiB** (`make run-ai-256`): router budget excludes Q8,
-  picks imatrix Q4 (ctx 256) + MiniLM.
+  512 MiB RAM): router autoloads SmolLM2-360M-Q4 chat (ctx 1024)
+  + bge embeddings in the background; `ai load
+  qwen2.5-coder-0.5b-q4` switches to the code model (previous
+  model unloaded to free RAM, restored if the load fails).
+- **AI 768 MiB** (`make run-ai-768`): router picks Qwen3-0.6B
+  chat (empty think-block prefix, no thinking tokens) + bge.
+- **AI 256 MiB** (`make run-ai-256`): router budget excludes the
+  big packs, picks 135M imatrix Q4 (ctx 256) + bge.
 
 Router (`ai route <task> [budget_mib]`): deterministic — task +
 RAM budget (total − 96 MiB reserve) + installed set → highest
@@ -70,10 +131,10 @@ planned models never route; core fallback (noema-mind / keyword
 retrieval) when nothing fits; transcribe/speak/describe report
 unavailable until their cells exist. Catalogue: `ai models`,
 `ai info <name>`, `models/router_catalogue.json`,
-`models/planned_models.json` (7 planned: SmolLM2-360M,
-Qwen3-0.6B, Qwen2.5-Coder-0.5B, bge-small, Whisper-tiny,
-Kokoro-82M, SmolVLM-256M — runtime blockers stated per entry;
-Qwen needs QK-norm/attention biases in the runtime first).
+`models/planned_models.json`. Still gated: Whisper-tiny,
+Kokoro-82M (v1.7 Voice & Language), SmolVLM-256M (vision) —
+no cells yet, blockers stated per entry; SmolLM2-360M Q8 pack
+not built.
 
 ## Commands
 
@@ -82,7 +143,7 @@ ai models                     core + installed packs + catalogue
 ai info <model>               provenance, licence, hash, residency
 ai load <model|auto>          load pack/core model (router for auto)
 ai ask <question>             grounded answer, cited [object:name]
-ai search <query>             semantic search (MiniLM cosine)
+ai search <query>             semantic search (bge/MiniLM cosine)
 ai chat                       multi-turn, KV kept in the llm cell
 ai plan <intention>           model proposal -> validator; sensitive
                               steps held for ai plan approve
@@ -102,9 +163,19 @@ never installs bytes whose SHA-256 does not match the catalogue
 Downloads stream over HTTP or TLS 1.3 (same cert validation /
 explicit pinning as the Browser) straight to disk sectors;
 nothing is buffered whole in RAM. Packs are not hosted by Noema —
-supply a mirror URL. After install, the service cell still
-verifies every tensor CRC32 at load and refuses a corrupt pack,
-keeping the previous service running.
+supply a mirror URL. A hash proves provenance, not sanity: after
+SHA-256 verification and before install, the kernel runs the
+fuzz-hardened structural validator (`tools/validate_pack.py`
+mirror: overflow-safe section/tensor bounds + overlap rejection,
+u32 config limits, exact tensor dims/dtype/length vs config,
+tokenizer offsets and byte/merge/special id spaces) and refuses
+a structurally invalid pack. The ring-3 parser
+(`user/packrt.h`) enforces the same checks plus every tensor
+CRC32 at load and refuses a corrupt pack, keeping the previous
+service running. (Pre-hardening loaders crashed on mutated packs
+— u64 offset+length wraparound, unchecked tokenizer offsets,
+unchecked tensor shapes; post-fix fuzz campaign: 2,501,282 execs,
+0 findings, regression corpus 49/49.)
 
 ## How it runs (memory model)
 
@@ -116,7 +187,7 @@ keeping the previous service running.
   `0x50000000`. Restarts remap the same pages; the cell cannot
   write its weights.
 - KV cache / activations / tokenizer tables: **demand-paged**
-  region at `0x60000000` (256 MiB reserved VA), pages materialize
+  region at `0x70000000` (256 MiB reserved VA), pages materialize
   on first touch under a per-cell quota; context is bounded
   (256/512/1024 by RAM) and resets rather than overflowing.
 - Disk layout v1.4: kernel LBA 17–1168 (576 KiB), signed-update
@@ -133,20 +204,29 @@ keeping the previous service running.
   remains authoritative (measured at prep: plan-JSON value wrong
   on all three packs). Eval is a 9-prompt smoke gate
   (`eval/prompts.json`, `tools/eval_models.py`), not a benchmark.
-- Speed, measured in-OS under QEMU TCG (no KVM on the dev host):
-  SmolLM2 Q8 `ai bench` prefill 0.40 tok/s, generation 0.37-0.38
-  tok/s, coherent greedy output ("An operating system (OS) is a
-  software program that manages the hardware resources of…").
-  Pack load from disk ~8 MiB/s (ATA PIO): Q8 resident in ~17-21 s,
-  MiniLM ~3 s, in the background while the shell stays usable.
-  First semantic search embeds every object (~65 s for 5 objects
-  under TCG), then caches per boot. Usable interactive speeds
-  need KVM/real hardware; host numbers (Q8 ~10 tok/s
-  single-thread) are not in-OS numbers.
-- GGUF conversion is llama-arch + gpt2 tokenizer only; K/IQ/Q5/Q6
-  quants and qwen/whisper/kokoro/vision archs are not runnable
-  yet. Planned catalogue RAM/disk figures are estimates until
-  packs are built and measured.
+- Speed, measured in-OS under QEMU TCG (no KVM on the dev host),
+  final v1.6 gate `ai bench 2` generation (guest ticks; wall time
+  varies with host contention): 135M-Q4 0.27 tok/s, 360M-Q4
+  0.10 tok/s, Qwen2.5-Coder 0.07 tok/s, Qwen3 0.06 tok/s, all
+  coherent greedy output ("An operating…", no Qwen3 think
+  tokens); 135M-Q8 measured 0.37-0.38 tok/s in v1.4. Prefill
+  dominates latency (~33-token bench prompt). Pack load from
+  disk (ATA PIO) runs in the background while the shell stays
+  usable. First semantic search embeds every object, then
+  caches per boot (bge: "how are permissions enforced" ranks
+  security-model first, cosine 0.660). Usable interactive
+  speeds need KVM/real hardware; host numbers are not in-OS
+  numbers.
+- GGUF conversion covers llama/qwen2/qwen3 + gpt2/qwen2
+  tokenizers; Q8_0/Q4_0 passthrough, F32/F16/BF16/Q4_1/Q6_K
+  requantize (Q6_K cols multiple of 256); Q4_K/Q5_K/IQ rejected.
+  Whisper/kokoro/vision archs not runnable yet (no cells).
+- Bigger packs are slower under TCG and Qwen's 151,936 vocab
+  makes the logits matvec + merge hash (151k merges, 8 MiB) the
+  RAM/latency cost; Qwen3 needs the 768 MiB profile (router
+  refuses it at 512 by budget; manual load there fails cleanly
+  out-of-RAM with the previous service restored). Interactive
+  speeds need KVM/real hardware.
 - Tokenizer ids were not cross-validated against the HF
   reference implementation (library unavailable at prep);
   roundtrip + coherent generation + embedding-oracle cosine are

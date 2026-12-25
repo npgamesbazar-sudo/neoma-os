@@ -54,7 +54,11 @@ ALIGN = 64
 DTYPE_Q8_0, DTYPE_F32, DTYPE_Q4_0 = 0, 1, 2
 QUANTS = {"q8_0": (DTYPE_Q8_0, 34, q8_0.quantize),
           "q4_0": (DTYPE_Q4_0, 18, q4_0.quantize)}
-ARCH_LLAMA, ARCH_BERT = 1, 2
+ARCH_LLAMA, ARCH_BERT, ARCH_QWEN2, ARCH_QWEN3 = 1, 2, 3, 4
+# v2 header flags (u32 at offset 92, reserved=0 in v1). Packs needing no
+# flag and arch<=2 stay format_version=1 (byte-identical to v1.4 packs);
+# qwen2/qwen3 arch or any flag -> version=2. Readers accept 1 and 2.
+FLAG_ATTN_BIAS, FLAG_QK_NORM, FLAG_POOL_CLS = 1, 2, 4
 MAX_CHUNK_ELEMS = 1 << 18
 
 
@@ -112,8 +116,10 @@ class SafeTensors:
 
 
 # ---------- canonical tensor mapping ----------
-def llama_tensors(cfg):
-    """[(canonical_name, source_name)] in deterministic order."""
+def llama_tensors(cfg, model_type="llama"):
+    """[(canonical_name, source_name)] in deterministic order.
+    qwen2 adds q/k/v projection biases; qwen3 adds per-head q/k RMSNorm
+    weights (shape [head_dim], applied per head before RoPE)."""
     out = [("embed", "model.embed_tokens.weight")]
     for i in range(cfg["num_hidden_layers"]):
         p = f"model.layers.{i}."
@@ -122,6 +128,19 @@ def llama_tensors(cfg):
             (f"L{i:02d}.q", p + "self_attn.q_proj.weight"),
             (f"L{i:02d}.k", p + "self_attn.k_proj.weight"),
             (f"L{i:02d}.v", p + "self_attn.v_proj.weight"),
+        ]
+        if model_type == "qwen2":
+            out += [
+                (f"L{i:02d}.q_b", p + "self_attn.q_proj.bias"),
+                (f"L{i:02d}.k_b", p + "self_attn.k_proj.bias"),
+                (f"L{i:02d}.v_b", p + "self_attn.v_proj.bias"),
+            ]
+        if model_type == "qwen3":
+            out += [
+                (f"L{i:02d}.q_norm", p + "self_attn.q_norm.weight"),
+                (f"L{i:02d}.k_norm", p + "self_attn.k_norm.weight"),
+            ]
+        out += [
             (f"L{i:02d}.o", p + "self_attn.o_proj.weight"),
             (f"L{i:02d}.ffn_norm", p + "post_attention_layernorm.weight"),
             (f"L{i:02d}.gate", p + "mlp.gate_proj.weight"),
@@ -262,20 +281,42 @@ def convert(model_dir, out_path, catalogue_manifest=None, quant="q8_0"):
     model_type = cfg.get("model_type")
     st = SafeTensors(os.path.join(model_dir, "model.safetensors"))
 
-    if model_type == "llama":
-        arch = ARCH_LLAMA
-        mapping = llama_tensors(cfg)
+    flags = 0
+    pooling = None
+    if model_type in ("llama", "qwen2", "qwen3"):
+        arch = {"llama": ARCH_LLAMA, "qwen2": ARCH_QWEN2,
+                "qwen3": ARCH_QWEN3}[model_type]
+        if model_type == "qwen2":
+            flags |= FLAG_ATTN_BIAS
+        if model_type == "qwen3":
+            flags |= FLAG_QK_NORM
+        mapping = llama_tensors(cfg, model_type)
         hidden, ffn = cfg["hidden_size"], cfg["intermediate_size"]
         heads, kv_heads = cfg["num_attention_heads"], cfg["num_key_value_heads"]
         head_dim = cfg.get("head_dim", hidden // heads)
         vocab, max_ctx = cfg["vocab_size"], cfg["max_position_embeddings"]
-        rope_theta, eps = float(cfg["rope_theta"]), float(cfg["rms_norm_eps"])
+        rope_theta = float(cfg.get("rope_theta", 10000.0))
+        eps = float(cfg["rms_norm_eps"])
         tied = 1 if cfg.get("tie_word_embeddings") else 0
         bos, eos = cfg.get("bos_token_id", 0), cfg.get("eos_token_id", 0)
-        # ChatML special ids from vocab
-        with open(os.path.join(model_dir, "vocab.json"), encoding="utf-8") as f:
-            vj = json.load(f)
-        im_start, im_end = vj.get("<|im_start|>", 0), vj.get("<|im_end|>", 0)
+        if isinstance(eos, list):
+            eos = eos[0]
+        # ChatML special ids: tokenizer.json added_tokens, else vocab.json
+        im_start = im_end = 0
+        tj_path = os.path.join(model_dir, "tokenizer.json")
+        if os.path.exists(tj_path):
+            with open(tj_path, encoding="utf-8") as f:
+                for t in json.load(f).get("added_tokens", []):
+                    if t.get("content") == "<|im_start|>":
+                        im_start = t["id"]
+                    if t.get("content") == "<|im_end|>":
+                        im_end = t["id"]
+        vj_path = os.path.join(model_dir, "vocab.json")
+        if (not im_start or not im_end) and os.path.exists(vj_path):
+            with open(vj_path, encoding="utf-8") as f:
+                vj = json.load(f)
+            im_start = im_start or vj.get("<|im_start|>", 0)
+            im_end = im_end or vj.get("<|im_end|>", 0)
         tok = build_bpe_tokenizer(model_dir, vocab)
     elif model_type == "bert":
         arch = ARCH_BERT
@@ -286,6 +327,17 @@ def convert(model_dir, out_path, catalogue_manifest=None, quant="q8_0"):
         vocab, max_ctx = cfg["vocab_size"], cfg["max_position_embeddings"]
         rope_theta, eps = 0.0, float(cfg.get("layer_norm_eps", 1e-12))
         tied, bos, eos, im_start, im_end = 0, 101, 102, 0, 0  # [CLS]/[SEP]
+        # sentence-transformers pooling mode: MiniLM mean, bge CLS
+        pooling = "mean"
+        pool_cfg = os.path.join(model_dir, "1_Pooling", "config.json")
+        if os.path.exists(pool_cfg):
+            with open(pool_cfg, encoding="utf-8") as f:
+                pc = json.load(f)
+            if pc.get("pooling_mode_cls_token"):
+                pooling = "cls"
+                flags |= FLAG_POOL_CLS
+            elif pc.get("pooling_mode_mean_tokens"):
+                pooling = "mean"
         tok = build_wordpiece_tokenizer(model_dir, vocab)
     else:
         raise ValueError(f"unsupported model_type {model_type!r}")
@@ -317,8 +369,10 @@ def convert(model_dir, out_path, catalogue_manifest=None, quant="q8_0"):
     source_sha = sha256_file(os.path.join(model_dir, "model.safetensors"))
     if cat.get("sha256", {}).get("model.safetensors") not in (None, source_sha):
         raise ValueError("source safetensors SHA-256 does not match catalogue")
+    format_version = 2 if (flags or arch > 2) else 1
     manifest = {
-        "format": "noempack", "format_version": 1,
+        "format": "noempack", "format_version": format_version,
+        "flags": flags, "pooling": pooling,
         "name": cat.get("name", os.path.basename(os.path.abspath(model_dir))),
         "task": cat.get("task"), "arch": model_type,
         "licence": cat.get("licence"), "source": cat.get("source"),
@@ -332,7 +386,7 @@ def convert(model_dir, out_path, catalogue_manifest=None, quant="q8_0"):
         "config": {k: cfg[k] for k in sorted(cfg)
                    if isinstance(cfg[k], (int, float, str, bool))},
         "n_tensors": len(plan), "vocab_size": vocab,
-        "tokenizer": "byte-bpe" if arch == ARCH_LLAMA else "wordpiece",
+        "tokenizer": "wordpiece" if arch == ARCH_BERT else "byte-bpe",
         "n_merges": len(tok[3]),
     }
     manifest_bytes = json.dumps(manifest, sort_keys=True,
@@ -384,13 +438,13 @@ def convert(model_dir, out_path, catalogue_manifest=None, quant="q8_0"):
         # header
         header = struct.pack(
             "<8s2I I 8I 2f 5I Q2I 4Q",
-            b"NOEMPACK", 1, HEADER_SIZE,
+            b"NOEMPACK", format_version, HEADER_SIZE,
             arch,
             cfg["num_hidden_layers"], hidden, ffn, heads, kv_heads,
             head_dim, vocab, max_ctx,
             rope_theta, eps,
             tied, bos, eos, im_start, im_end,
-            dir_offset, len(plan), 0,
+            dir_offset, len(plan), flags,
             tok_offset, len(tok_bytes), manifest_offset, len(manifest_bytes))
         assert len(header) <= HEADER_SIZE, len(header)
         out.seek(0)

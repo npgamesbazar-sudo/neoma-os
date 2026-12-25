@@ -7,7 +7,7 @@ inside boundaries you can see, grant, expire, and revoke.
 ![Noema desktop](screenshot.png)
 
 Noema is a from-scratch OS: its own two-stage BIOS bootloader, its own
-32-bit kernel (~581 KB; models + JS renderer live in disk stores), native graphical desktop
+32-bit kernel (~550 KB; models + JS renderer live in disk stores), native graphical desktop
 (window manager, floating dock, launcher, nine native apps incl. a Browser) on a VESA
 framebuffer with a **professional design system (v1.3 "Aurora")**: proportional
 anti-aliased UI font (Liberation Sans atlases, OFL), five neutral semantic themes
@@ -30,14 +30,16 @@ docs/BROWSER.md for the honest capability matrix,
 a **WebAssembly app runtime + SDK** (interpreter inside ring-3
 cells, call_indirect + type checking, 256 KiB memory, input + IPC + GUI + sockets,
 capability-gated host ABI), and **real open-source AI models running
-locally (v1.4 "Open Mind")**: SmolLM2-135M-Instruct (Q8_0 / imatrix Q4_0
-packs) + all-MiniLM-L6-v2 embeddings, each in its own ring-3 cell with
+locally (v1.6 "Many Minds")**: seven bundled packs — SmolLM2-135M
+(Q8_0/imatrix Q4_0), SmolLM2-360M, Qwen2.5-Coder-0.5B, Qwen3-0.6B
+chat/code plus bge-small + all-MiniLM embeddings (Apache-2.0/MIT) —
+each in its own ring-3 cell with
 read-only shared weight pages and a demand-paged bounded KV cache, picked
 by a deterministic router (`ai route`), installable only through
 approval-gated SHA-256-verified `ai pull`, with semantic cited search
 (`ai search`), per-cell token quotas, and the core noema-mind model as
 offline fallback — see `docs/MODELS.md`. It boots from a 16 MiB core disk
-image in QEMU (or the 288 MiB AI image, `make ai-image && make run-ai`),
+image in QEMU (or the 1296 MiB full AI image, `make ai-image && make run-ai`; router picks per RAM profile: 256 MiB 135M-Q4, 512 MiB 360M/Coder, 768 MiB Qwen3, always + bge),
 via BIOS or UEFI
 (`esp.img` FAT16 ESP with `BOOTX64.EFI`, kernel embedded), installs
 to a second disk from inside the OS (`install`), and applies
@@ -92,12 +94,14 @@ make run        # boot in QEMU with a window; serial mirror on stdio
 make test       # automated end-to-end test: boots twice, drives the
                 # console, verifies capability denials, network ping,
                 # persistence across reboot, captures screenshot.png
-make ai-image   # noema-ai.img: core + SmolLM2 Q8/Q4 + MiniLM packs
-                # (hash-verified; packs live outside git, docs/MODELS.md)
-make run-ai     # AI image at 512 MiB RAM (Q8 + embeddings autoload)
-make run-ai-256 # AI image at 256 MiB (router picks imatrix Q4)
-make test-ai    # AI-image suite: router, generation, semantic search,
-                # corrupt-pack rejection, pull hash gate, quota
+make ai-image   # noema-ai.img: core + ALL seven packs bundled (1296 MiB
+                # sparse, hash-verified; packs outside git, docs/MODELS.md)
+make run-ai     # AI image at 512 MiB RAM (360M chat + bge autoload)
+make run-ai-768 # AI image at 768 MiB (Qwen3 chat + bge autoload)
+make run-ai-256 # AI image at 256 MiB (135M imatrix Q4 + bge autoload)
+make test-ai    # AI suite at 512/768/256 MiB: router profiles, measured
+                # generation per model, bge search, corrupt-v2 rejection
+                # + restore, pull hash gate, quota, grounded ask
 make test-browser # v1.5 Real Web suite: local test site (CSS flex,
                 # images, forms, cookies, gzip, QuickJS DOM/fetch/
                 # timer/sandbox, tabs/private, AI citations, agent
@@ -181,7 +185,7 @@ help                     # everything else
 
 ## What's real, what's next
 
-| Area | Status in v1.5 |
+| Area | Status in v1.6 |
 |---|---|
 | Bootloader (BIOS, e820, VESA, protected mode) | ✅ real, from scratch |
 | Kernel: IDT/PIC/PIT, keyboard, serial, paging, frame allocator, heap | ✅ real |
@@ -196,7 +200,7 @@ help                     # everything else
 | Networking | ✅ virtio-net legacy PCI driver (virtqueues, IRQ), protocol stack in isolated ring-3 service cell: Ethernet, ARP, IPv4 routing, ICMP, UDP, TCP client+server with retransmission, DHCP client, DNS resolver, HTTP/HTTPS clients; e1000 fallback device |
 | TLS + web | ✅ **v1.5 Real Web**: TLS 1.3 (ChaCha20-Poly1305/X25519) + TLS 1.2 (ECDHE P-256/X25519, AES-128/256-GCM, SHA-384 PRF) from scratch, SNI/ALPN, X.509 validation vs small root store, explicit pinning (never silent bypass); browser engine CSS flex/block/inline, PNG/JPEG/GIF, forms, partitioned cookies, tabs, approved hashed downloads, gzip/cache/keep-alive, QuickJS in ring-3 renderer cells, local-AI sidebar (cited), semantic history, validator-gated agent. Limits in docs/BROWSER.md (no YouTube/Gmail-class apps) |
 | Socket API | ✅ capability-gated (NET) create/bind/listen/accept/connect/send/recv/sendto/recvfrom/close + DNS for ring-3/WASM apps, per-owner limits, dead-owner reaping, audit |
-| Local AI service | ✅ **v1.4 Open Mind**: SmolLM2-135M-Instruct Q8_0/imatrix-Q4_0 + all-MiniLM-L6-v2 embedding packs (Apache-2.0, pinned + SHA-256 manifests) in ring-3 llm/embed cells, RO shared weight pages, demand-paged bounded KV (ctx 256/512/1024 by RAM), deterministic router with core fallback, approval-gated hash-verified `ai pull`, corrupt-pack CRC rejection, semantic cited search, per-cell token quotas, `ai bench`; core noema-mind BPE model (629K) remains the offline fallback. 1 GiB cell VA window, demand paging, up to 1 GiB RAM |
+| Local AI service | ✅ **v1.6 Many Minds**: seven bundled packs (SmolLM2-135M Q8/Q4, SmolLM2-360M-Q4, Qwen2.5-Coder-0.5B-Q4 attn-bias, Qwen3-0.6B-Q4 QK-norm + empty think-block prefix, bge-small CLS + MiniLM mean embeddings; Apache-2.0/MIT, pinned + SHA-256 manifests, pack format v2) in ring-3 llm/embed cells, RO shared weight pages, demand-paged fp16 KV (ctx 256/512/1024 by RAM), deterministic router by task+RAM budget (256→135M-Q4, 512→360M/Coder, 768→Qwen3) with core fallback, RAM-pressure eviction + previous-service restore, approval-gated hash+structure-verified `ai pull` (fuzz-hardened pack parser: overflow-safe bounds, exact tensor shapes, tokenizer id-space validation; 2.5M-exec post-fix campaign clean), corrupt-pack CRC rejection, per-model-threshold semantic cited search, per-cell token quotas, `ai bench`; plan validator authoritative; core noema-mind remains offline fallback. Full AI image 1296 MiB sparse; bundling ≠ loading |
 | AI plans + memory | ✅ model proposes structured plan steps; deterministic validator executes read-only steps, holds sensitive steps for approval, rejects malformed plans; explicit remember/forget long-term memory objects |
 | WASM app runtime + SDK | ✅ interpreter in ring-3 cells, operand-stack type checking, call_indirect/tables, 256 KiB multi-page memory, fuel caps, input + IPC + AI + GUI + socket + HTTPS imports, 23 apps |
 | UEFI boot | ✅ BOOTX64.EFI loader (GOP framebuffer, memory-map handoff, long-mode→32-bit transition), FAT16 ESP image; unsigned loader, no Secure Boot claim |

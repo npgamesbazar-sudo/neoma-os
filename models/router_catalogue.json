@@ -1,5 +1,5 @@
 {
- "catalogue_version": 1,
+ "catalogue_version": 2,
  "models": [
   {
    "disk_mib": 2,
@@ -88,7 +88,7 @@
    "disk_mib": 367,
    "estimate": "computed: 361.8M params Q8_0 + 2048-ctx KV (32L/5KV/64hd)",
    "licence": "apache-2.0",
-   "name": "smollm2-360m-instruct-q8_0",
+   "name": "smollm2-360m-q8",
    "quality_rank": {
     "chat": 70,
     "code": 50
@@ -104,59 +104,60 @@
    ]
   },
   {
-   "disk_mib": 194,
-   "estimate": "computed: 361.8M params Q4_0 + 2048-ctx KV",
+   "disk_mib": 223,
+   "estimate": "measured pack 233,394,496 B (imatrix GGUF Q4_0, embed Q8_0); host RSS 237 MiB short-ctx; RAM = pack + 2048-ctx fp16 KV (80 MiB)",
    "licence": "apache-2.0",
-   "name": "smollm2-360m-instruct-q4_0",
+   "name": "smollm2-360m-q4",
+   "pack_sha256": "20ce7667edd05c432c799b546fbd75c1a7c8f859753577738e6778cb44101b41",
    "quality_rank": {
     "chat": 65,
     "code": 45
    },
-   "ram_mib": 274,
-   "revision": "a10cc1512eabd3dde888204e902eca88bddb4951",
+   "ram_mib": 303,
+   "revision": "7be6f65f1db715fe5dc5a4634c0d459b4eed42ec",
    "runtime_ready": true,
-   "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
-   "status": "planned",
+   "source": "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF",
+   "status": "installed",
    "tasks": [
     "chat",
     "code"
    ]
   },
   {
-   "disk_mib": 411,
-   "estimate": "computed: 751.6M params Q4_0 + tokenizer + 2048-ctx KV (28L/8KV/128hd)",
+   "disk_mib": 407,
+   "estimate": "measured pack 426,468,224 B (imatrix GGUF Q4_0, embed Q4_0, output Q6_K->Q4_0 requant, pack v2 QK-norm); host RSS 423 MiB short-ctx; RAM = pack 407 MiB + 2048-ctx fp16 KV 224 MiB (28L/8KV/128hd). Needs --no-think empty-think prefix (soft /no_think measured ignored). Does NOT fit 512 MiB profile at 2048 ctx; chat@512 stays 360M, Qwen3 wins chat at >=768 MiB budget.",
    "licence": "apache-2.0",
-   "name": "qwen3-0.6b-q4_0",
+   "name": "qwen3-0.6b-q4",
+   "pack_sha256": "c02432f6724a9c190aae41f9ddd5383dcd32333c6e1ba347eebe23ebde18bccc",
    "quality_rank": {
     "chat": 90,
     "code": 75
    },
-   "ram_mib": 635,
-   "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
-   "runtime_blocker": "qwen3 arch: per-head QK-norm not in runtime yet",
-   "runtime_ready": false,
-   "source": "https://huggingface.co/Qwen/Qwen3-0.6B",
-   "status": "planned",
+   "ram_mib": 631,
+   "revision": "60b85c0e3d8fe0f6474f406922a26d12aca4550d",
+   "runtime_ready": true,
+   "source": "https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF",
+   "status": "installed",
    "tasks": [
     "chat",
     "code"
    ]
   },
   {
-   "disk_mib": 273,
-   "estimate": "computed: 494M params Q4_0 + tokenizer + 2048-ctx KV (24L/2KV/64hd)",
+   "disk_mib": 340,
+   "estimate": "measured pack 356,192,064 B (imatrix GGUF Q4_0, embed Q8_0, pack v2 attn-bias); host RSS 355 MiB short-ctx; RAM = pack + 2048-ctx fp16 KV (24 MiB)",
    "licence": "apache-2.0",
-   "name": "qwen2.5-coder-0.5b-instruct-q4_0",
+   "name": "qwen2.5-coder-0.5b-q4",
+   "pack_sha256": "1fee21e04f69190e2127e0e586dd10e3867ab76f43495c13180ad8da6c8e2c68",
    "quality_rank": {
-    "code": 90,
-    "chat": 55
+    "chat": 55,
+    "code": 90
    },
-   "ram_mib": 297,
-   "revision": "ea3f2471cf1b1f0db85067f1ef93848e38e88c25",
-   "runtime_blocker": "qwen2 arch: attention q/k/v biases not in runtime yet",
-   "runtime_ready": false,
-   "source": "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct",
-   "status": "planned",
+   "ram_mib": 364,
+   "revision": "69a2c192eed24297fb09a34d8ba948b8624cc3e2",
+   "runtime_ready": true,
+   "source": "https://huggingface.co/bartowski/Qwen2.5-Coder-0.5B-Instruct-GGUF",
+   "status": "installed",
    "tasks": [
     "code",
     "chat"
@@ -164,15 +165,16 @@
   },
   {
    "disk_mib": 34,
-   "estimate": "computed: 33.4M params Q8_0, BERT 12L (runtime is layer-count generic)",
+   "estimate": "measured pack 35,811,200 B (BERT 12L, CLS pooling pack v2 flag); host RSS 38 MiB; cosine paraphrase 0.944261 vs unrelated 0.364573",
    "licence": "mit",
-   "name": "bge-small-en-v1.5-q8_0",
+   "name": "bge-small-en-v1.5",
+   "pack_sha256": "d8e60d39fbfc0ca6a333b3c459a750800660f21eafef1700390cb10cf25977ca",
    "quality_rank": 60,
-   "ram_mib": 34,
+   "ram_mib": 38,
    "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
    "runtime_ready": true,
    "source": "https://huggingface.co/BAAI/bge-small-en-v1.5",
-   "status": "planned",
+   "status": "installed",
    "tasks": [
     "embed"
    ]
@@ -213,7 +215,7 @@
    "disk_mib": 138,
    "estimate": "rough: 256M params Q4_0 pack; RAM incl. vision activations unmeasured",
    "licence": "apache-2.0",
-   "name": "smolvlm-256m-instruct-q4_0",
+   "name": "smolvlm-256m-q4",
    "quality_rank": 50,
    "ram_mib": 286,
    "revision": "d039ab0d4b9311b617e8ffec1d06c8464364aeb3",
@@ -226,5 +228,5 @@
    ]
   }
  ],
- "note": "Router catalogue: installed packs measured locally; planned packs estimated from HF metadata in planned_models.json (ram = resident estimate at 2048 ctx for chat/code incl. fp16 KV; disk = pack estimate). Estimates are marked and must be replaced by measurements when packs are built."
+ "note": "Router catalogue v2 (v1.6 Many Minds): names match the in-OS catalogue (kernel/model_store.c) and pack-store entries. Installed = bundled in the full AI image (tools/make_ai_image.py, SHA-256 pinned in models/*.pack.json); RAM = pack + 2048-ctx fp16 KV estimate, router budget is total RAM - 96 MiB in-OS. Whisper/Kokoro/SmolVLM gated (no cells yet)."
 }

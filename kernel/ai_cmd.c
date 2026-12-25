@@ -182,10 +182,21 @@ static int ai_load_model(int idx,int quiet){
 static int ai_load_pack(const char*name,int quiet){
     int my_pid=current_task?current_task->id:0;
     int is_embed=0;
+    /* RAM-pressure eviction may unload the current pack to make
+     * room for a big candidate (v1.6); remember it so a failed
+     * candidate restores the previous service from disk. */
+    char prev_pack[32]={0};
+    if(service_kind==2&&desired_pack[0]&&
+       strcasecmp(desired_pack,name)!=0)
+        strncpy(prev_pack,desired_pack,sizeof prev_pack-1);
     int candidate=pack_spawn_service(name,&is_embed);
     if(candidate<0){
         if(!quiet) kprintf("ai: could not spawn llm cell for '%s' "
                            "(pack missing or out of RAM)\n",name);
+        if(prev_pack[0]&&!service_alive()){
+            kprintf("ai: restoring previous pack '%s'\n",prev_pack);
+            ai_load_pack(prev_pack,quiet);
+        }
         return -1;
     }
     if(is_embed){
@@ -208,6 +219,13 @@ static int ai_load_pack(const char*name,int quiet){
                     "previous service %s\n",name,code,
                     service_alive()?"kept running":"not running");
         audit_log(PR_USER,"ai pack load failed (corrupt?)",0);
+        if(prev_pack[0]&&!service_alive()){
+            kprintf("ai: restoring previous pack '%s' from disk\n",
+                    prev_pack);
+            if(ai_load_pack(prev_pack,quiet)==0&&!quiet)
+                kprintf("ai: previous service restored ('%s')\n",
+                        prev_pack);
+        }
         return -1;
     }
     if(service_alive()&&service_pid!=candidate)
@@ -1304,6 +1322,20 @@ void ai_command(char*rest){
             kprintf("usage: ai ask <question> | ai explain <object>\n");
             return;
         }
+        /* quota gate before retrieval: an over-quota ask must fail
+         * fast, not after an embedding pass (v1.6 bge retrieval
+         * is seconds-to-minutes under TCG) */
+        {
+            int my_pid=current_task?current_task->id:0;
+            u32 want=service_kind==2?48:128;
+            if(ai_quota[my_pid]>0&&
+               ai_quota_used[my_pid]+(int)want>ai_quota[my_pid]){
+                kprintf("ai: token quota exceeded for this cell "
+                        "(ai quota)\n");
+                audit_log(PR_AI,"ai quota exceeded",0);
+                return;
+            }
+        }
         char question[104];
         strncpy(question,p,sizeof question-1);
         question[sizeof question-1]=0;
@@ -1329,11 +1361,13 @@ void ai_command(char*rest){
                      "Explain the object %s.",o->name);
         } else if(embed_ready()&&
                   (found=embed_rank_objects(question,idx,emb_score,2))>0&&
-                  emb_score[0]>=200){
-            /* semantic retrieval (MiniLM): keep top-2 above cosine
-             * 0.20; below that, honest "no source" beats a weak hit */
+                  emb_score[0]>=embed_threshold_milli()){
+            /* semantic retrieval: keep top-2 above the per-model
+             * cosine floor (bge 0.50, MiniLM 0.20 — baselines
+             * differ); below that, honest "no source" beats noise */
             used_embeddings=1;
-            while(found>0&&emb_score[found-1]<200) found--;
+            while(found>0&&
+                  emb_score[found-1]<embed_threshold_milli()) found--;
         } else {
             /* scored retrieval with stopwords: a single incidental
              * content word is not a source (threshold 6 = tag match
@@ -1404,7 +1438,7 @@ void ai_command(char*rest){
             for(int i=0;i<found&&i<2;i++){
                 struct object*o=&objects[idx[i]];
                 char excerpt[181];
-                int elen=service_kind==2?120:180;
+                int elen=service_kind==2?90:180;
                 strncpy(excerpt,o->content,elen);
                 excerpt[elen]=0;
                 off+=snprintf(prompt+off,sizeof prompt-off,
@@ -1428,7 +1462,7 @@ void ai_command(char*rest){
             snprintf(prompt+off,sizeof prompt-off,
                      "User: %s\nNoema:",question);
         }
-        ask_and_stream(prompt,service_kind==2?64:128,found>0?40:70,0);
+        ask_and_stream(prompt,service_kind==2?48:128,found>0?40:70,0);
         return;
     }
     if(!strcmp(sub,"chat")){

@@ -266,6 +266,7 @@ void embed_autoload(void);
 void embed_service_tick(void);
 int  embed_service_pid(void);
 int  embed_ready(void);
+int  embed_threshold_milli(void); /* per-model cosine floor x1000 */
 const char*embed_model_name(void);
 void embed_stop(void);
 int  embed_text(const char*text,i16*out,int max_dim); /* dim or -1 */

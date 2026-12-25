@@ -13,7 +13,9 @@ Tensor handling:
                               (bartowski Q4_0 files keep 3 ffn_down
                               tensors in Q4_1; pack format has no Q4_1)
   1D norms/biases          -> F32 (converted if F16/BF16)
-Other ggml types (K-quants, IQ, Q5/Q6...) are rejected with a list —
+Q6_K 2D (bartowski Q4_0 files keep output.weight in Q6_K) is
+  dequantized and requantized to --quant. Other ggml types
+  (Q4_K/Q5_K, IQ...) are rejected with a list —
 convert those upstream to Q8_0/Q4_0/F16 first. Arch must be "llama"
 (qwen2/qwen3 GGUFs have biases / QK-norms the runtime does not run yet).
 
@@ -41,7 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert_pack as cp
 import q8_0, q4_0
 
-GGML_F32, GGML_F16, GGML_Q4_0, GGML_Q4_1, GGML_Q8_0, GGML_BF16 = 0, 1, 2, 3, 8, 30
+GGML_F32, GGML_F16, GGML_Q4_0, GGML_Q4_1, GGML_Q8_0, GGML_Q6_K, GGML_BF16 = 0, 1, 2, 3, 8, 14, 30
 GGML_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0",
               7: "Q5_1", 8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K",
               12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
@@ -49,7 +51,8 @@ GGML_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0",
               20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
               24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
               29: "IQ1_M", 30: "BF16"}
-BLOCK = {GGML_Q4_0: (32, 18), GGML_Q4_1: (32, 20), GGML_Q8_0: (32, 34)}
+BLOCK = {GGML_Q4_0: (32, 18), GGML_Q4_1: (32, 20), GGML_Q8_0: (32, 34),
+         GGML_Q6_K: (256, 210)}
 ELEM = {GGML_F32: 4, GGML_F16: 2, GGML_BF16: 2}
 MAX_CHUNK_ELEMS = 1 << 18
 
@@ -143,6 +146,31 @@ class GGUF:
         return self.mm[start + byte0:start + byte1]
 
 
+def dequant_q6_k(raw, count):
+    """ggml Q6_K: 256 elems / 210 B = ql[128] qh[64] scales[16]i8 d f16.
+    Layout per ggml dequantize_row_q6_K (two 128-elem halves)."""
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
+    nb = arr.shape[0]
+    assert nb * 256 == count, (nb, count)
+    ql = arr[:, :128].reshape(nb, 2, 64).astype(np.int32)
+    qh = arr[:, 128:192].reshape(nb, 2, 32).astype(np.int32)
+    sc = arr[:, 192:208].copy().view(np.int8).reshape(nb, 2, 8).astype(np.float32)
+    d = arr[:, 208:210].copy().view(np.float16).reshape(nb, 1).astype(np.float32)
+    out = np.empty((nb, 2, 128), dtype=np.float32)
+    l = np.arange(32)
+    is_ = l // 16  # scale index within half: is, is+2, is+4, is+6
+    for half in range(2):
+        q = [((ql[:, half, l] & 0xF) | ((qh[:, half, l] & 3) << 4)) - 32,
+             ((ql[:, half, l + 32] & 0xF) | (((qh[:, half, l] >> 2) & 3) << 4)) - 32,
+             ((ql[:, half, l] >> 4) | (((qh[:, half, l] >> 4) & 3) << 4)) - 32,
+             ((ql[:, half, l + 32] >> 4) | (((qh[:, half, l] >> 6) & 3) << 4)) - 32]
+        for j in range(4):
+            out[:, half, j * 32:(j + 1) * 32] = \
+                d * sc[:, half, is_ + 2 * j] * q[j].astype(np.float32)
+    return out.reshape(-1)
+
+
+
 def dequant_chunk(gg, name, row0, row1, cols):
     """Rows [row0,row1) of a 2D tensor as float32 (any supported type)."""
     _, typ, off = gg.tensors[name]
@@ -155,6 +183,8 @@ def dequant_chunk(gg, name, row0, row1, cols):
             return q8_0.dequantize(raw, count)
         if typ == GGML_Q4_0:
             return q4_0.dequantize(raw, count)
+        if typ == GGML_Q6_K:
+            return dequant_q6_k(raw, count)
         # Q4_1: block = f16 d, f16 m, 16 nibble bytes; x=(nib)*d+m
         arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 20)
         d = arr[:, :2].copy().view(np.float16).reshape(-1).astype(np.float32)
@@ -178,7 +208,7 @@ def dequant_chunk(gg, name, row0, row1, cols):
     raise ValueError(f"{name}: unsupported ggml type {typ}")
 
 
-def llama_mapping(n_layers, has_head):
+def llama_mapping(n_layers, has_head, arch="llama"):
     out = [("embed", "token_embd.weight")]
     for i in range(n_layers):
         p = f"blk.{i}."
@@ -187,6 +217,19 @@ def llama_mapping(n_layers, has_head):
             (f"L{i:02d}.q", p + "attn_q.weight"),
             (f"L{i:02d}.k", p + "attn_k.weight"),
             (f"L{i:02d}.v", p + "attn_v.weight"),
+        ]
+        if arch == "qwen2":
+            out += [
+                (f"L{i:02d}.q_b", p + "attn_q.bias"),
+                (f"L{i:02d}.k_b", p + "attn_k.bias"),
+                (f"L{i:02d}.v_b", p + "attn_v.bias"),
+            ]
+        if arch == "qwen3":
+            out += [
+                (f"L{i:02d}.q_norm", p + "attn_q_norm.weight"),
+                (f"L{i:02d}.k_norm", p + "attn_k_norm.weight"),
+            ]
+        out += [
             (f"L{i:02d}.o", p + "attn_output.weight"),
             (f"L{i:02d}.ffn_norm", p + "ffn_norm.weight"),
             (f"L{i:02d}.gate", p + "ffn_gate.weight"),
@@ -271,12 +314,17 @@ def inspect(gg):
 
 
 def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
-            unpermute_rope=True):
+            unpermute_rope=None):
     meta = gg.meta
     arch = meta.get("general.architecture")
-    if arch != "llama":
-        raise ValueError(f"general.architecture={arch!r}: only llama "
-                         "supported by the runtime today")
+    if arch not in ("llama", "qwen2", "qwen3"):
+        raise ValueError(f"general.architecture={arch!r}: only "
+                         "llama/qwen2/qwen3 supported by the runtime")
+    if unpermute_rope is None:
+        # llama.cpp permutes q/k rows only for NORM (interleaved) RoPE
+        # archs like llama; qwen2/qwen3 use NEOX rotate-half in
+        # llama.cpp, so their GGUF rows are already HF layout.
+        unpermute_rope = arch == "llama"
     licence = licence or meta.get("general.license")
     if not licence:
         raise ValueError("no general.license in GGUF and no --licence "
@@ -284,26 +332,34 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
     if licence.lower() not in ("apache-2.0", "mit"):
         print(f"  WARNING: licence {licence!r} is not Apache-2.0/MIT — "
               "do not bundle this pack in Noema images (plan rule)")
-    n_layers = int(meta["llama.block_count"])
-    hidden = int(meta["llama.embedding_length"])
-    ffn = int(meta["llama.feed_forward_length"])
-    heads = int(meta["llama.attention.head_count"])
-    kv_heads = int(meta.get("llama.attention.head_count_kv", heads))
-    head_dim = int(meta.get("llama.rope.dimension_count", hidden // heads))
-    max_ctx = int(meta.get("llama.context_length", 2048))
-    rope_theta = float(meta.get("llama.rope.freq_base", 10000.0))
-    eps = float(meta.get("llama.attention.layer_norm_rms_epsilon", 1e-5))
+    n_layers = int(meta[f"{arch}.block_count"])
+    hidden = int(meta[f"{arch}.embedding_length"])
+    ffn = int(meta[f"{arch}.feed_forward_length"])
+    heads = int(meta[f"{arch}.attention.head_count"])
+    kv_heads = int(meta.get(f"{arch}.attention.head_count_kv", heads))
+    head_dim = int(meta.get(f"{arch}.attention.key_length",
+                            meta.get(f"{arch}.rope.dimension_count",
+                                     hidden // heads)))
+    max_ctx = int(meta.get(f"{arch}.context_length", 2048))
+    rope_theta = float(meta.get(f"{arch}.rope.freq_base", 10000.0))
+    eps = float(meta.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5))
     tok = build_tokenizer(gg)
     vocab = len(tok[0])
-    if "llama.vocab_size" in meta and int(meta["llama.vocab_size"]) != vocab:
-        raise ValueError("llama.vocab_size != tokenizer token count")
+    if f"{arch}.vocab_size" in meta and \
+            int(meta[f"{arch}.vocab_size"]) != vocab:
+        raise ValueError(f"{arch}.vocab_size != tokenizer token count")
     tok_id = tok[4]
     bos = int(meta.get("tokenizer.ggml.bos_token_id", 0))
     eos = int(meta.get("tokenizer.ggml.eos_token_id", 0))
     im_start = tok_id.get("<|im_start|>", 0)
     im_end = tok_id.get("<|im_end|>", 0)
     has_head = "output.weight" in gg.tensors
-    mapping = llama_mapping(n_layers, has_head)
+    mapping = llama_mapping(n_layers, has_head, arch)
+    arch_code = {"llama": cp.ARCH_LLAMA, "qwen2": cp.ARCH_QWEN2,
+                 "qwen3": cp.ARCH_QWEN3}[arch]
+    flags = (cp.FLAG_ATTN_BIAS if arch == "qwen2" else
+             cp.FLAG_QK_NORM if arch == "qwen3" else 0)
+    format_version = 2 if (flags or arch_code > 2) else 1
     for canon, src in mapping:
         if src not in gg.tensors:
             raise ValueError(f"missing GGUF tensor {src} (for {canon})")
@@ -330,7 +386,10 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
             elif typ == GGML_Q4_0:
                 plan.append((canon, src, shape, cp.DTYPE_Q4_0,
                              elems // 32 * 18, "passthrough", permute))
-            elif typ in (GGML_F32, GGML_F16, GGML_BF16, GGML_Q4_1):
+            elif typ in (GGML_F32, GGML_F16, GGML_BF16, GGML_Q4_1, GGML_Q6_K):
+                if typ == GGML_Q6_K and shape[1] % 256:
+                    raise ValueError(f"{src}: Q6_K cols {shape[1]} not "
+                                     "multiple of 256 (block row layout)")
                 plan.append((canon, src, shape, qdtype,
                              elems // 32 * qblock_bytes,
                              f"requant-{GGML_NAMES[typ]}->{quant}", permute))
@@ -351,10 +410,11 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
     tok_bytes = cp.tokenizer_section(tok[0], tok[1], tok[2], tok[3])
     source_sha = cp.sha256_file(gg.path)
     manifest = {
-        "format": "noempack", "format_version": 1,
+        "format": "noempack", "format_version": format_version,
+        "flags": flags, "rope_unpermuted": bool(unpermute_rope),
         "name": meta.get("general.name",
                          os.path.basename(gg.path).removesuffix(".gguf")),
-        "task": "chat", "arch": "llama",
+        "task": "chat", "arch": arch,
         "licence": licence, "source": source_url or os.path.basename(gg.path),
         "source_gguf_sha256": source_sha,
         "converted_from": "GGUF v%d via tools/gguf_to_pack.py" % gg.version,
@@ -467,12 +527,12 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
             out.write(entry)
         header = struct.pack(
             "<8s2I I 8I 2f 5I Q2I 4Q",
-            b"NOEMPACK", 1, cp.HEADER_SIZE,
-            cp.ARCH_LLAMA,
+            b"NOEMPACK", format_version, cp.HEADER_SIZE,
+            arch_code,
             n_layers, hidden, ffn, heads, kv_heads, head_dim, vocab, max_ctx,
             rope_theta, eps,
             0 if has_head else 1, bos, eos, im_start, im_end,
-            dir_offset, len(plan), 0,
+            dir_offset, len(plan), flags,
             tok_offset, len(tok_bytes), manifest_offset, len(manifest_bytes))
         out.seek(0)
         out.write(header + b"\x00" * (cp.HEADER_SIZE - len(header)))
@@ -501,8 +561,12 @@ def main(argv):
     ap.add_argument("--quant", choices=sorted(cp.QUANTS), default="q8_0")
     ap.add_argument("--licence")
     ap.add_argument("--source-url")
-    ap.add_argument("--no-unpermute-rope", action="store_true",
-                    help="GGUF q/k rows are not RoPE-permuted")
+    ap.add_argument("--unpermute-rope", action="store_true", default=None,
+                    help="force inverse RoPE row permutation (llama default)")
+    ap.add_argument("--no-unpermute-rope", action="store_false",
+                    dest="unpermute_rope",
+                    help="GGUF q/k rows are not RoPE-permuted "
+                         "(qwen2/qwen3 default)")
     a = ap.parse_args(argv[1:])
     gg = GGUF(a.gguf)
     if a.inspect:
@@ -511,7 +575,7 @@ def main(argv):
     if not a.out:
         ap.error("out pack path required (or --inspect)")
     convert(gg, a.out, a.quant, a.licence, a.source_url,
-            unpermute_rope=not a.no_unpermute_rope)
+            unpermute_rope=a.unpermute_rope)
     return 0
 
 

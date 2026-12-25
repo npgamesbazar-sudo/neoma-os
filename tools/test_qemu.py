@@ -396,7 +396,11 @@ def main():
            name="shell survives user-cell fault")
     vm.cmd("audit", "DENIED", name="audit journal records denials")
     vm.cmd("spawn 3", "spawned worker cell", name="spawn worker cell with quota")
-    check("worker runs in ring 3", vm.expect("worker started in ring 3", 10))
+    # race: the worker cell's banner may print before the shell's
+    # "spawned" line (already behind the read position) or after it
+    check("worker runs in ring 3",
+          b"worker started in ring 3" in vm.buf
+          or vm.expect("worker started in ring 3", 10))
     vm.cmd("ps", "ring3", name="cell table shows ring-3 worker")
     vm.cmd("net ping", "Network path works",
            name="e1000 ARP + ICMP ping to gateway", timeout=20)
@@ -494,7 +498,7 @@ def main():
     # ---- local AI service ----
     vm.cmd("ai status", "noema-mind", name="ai service status with BPE model")
     vm.cmd("ai models", "noema-mind", name="ai model discovery (disk store)")
-    # ---- v1.4 Open Mind: catalogue/router/pull gate/quota (core image) ----
+    # ---- v1.4 Open Mind + v1.6 Many Minds catalogue (core image) ----
     vm.cmd("ai models", "smollm2-135m-q8",
            name="open-model catalogue listed")
     vm.cmd("ai route chat", "core fallback",
@@ -503,6 +507,10 @@ def main():
            name="router reports missing ASR runtime honestly")
     vm.cmd("ai info all-minilm-l6-v2", "apache-2.0",
            name="catalogue info shows licence/provenance")
+    vm.cmd("ai models", "qwen3-0.6b-q4",
+           name="v1.6 Many Minds catalogue listed (Qwen3/Coder/bge)")
+    vm.cmd("ai info bge-small-en-v1.5", "licence      mit",
+           name="bge catalogue info shows MIT licence")
     vm.cmd("ai pull smollm2-135m-q8", "Nothing downloaded",
            name="ai pull requires explicit confirm (approval gate)")
     vm.cmd("ai search security permissions", "[object:security-model]",

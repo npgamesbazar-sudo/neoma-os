@@ -74,7 +74,7 @@ icons, or code from those projects are included; the names are
 nominative references. Papirus is GPL-3.0 and Numix GPL-3.0 —
 their assets were deliberately not copied.
 
-## Open AI models (Apache-2.0)
+## Open AI models (Apache-2.0 / MIT)
 
 - **SmolLM2-135M-Instruct** (Hugging Face) — Apache License 2.0,
   pinned rev `12fd25f77366fa6b3b4b768ec3050bf629380bac`. Q8_0 pack
@@ -84,6 +84,19 @@ their assets were deliberately not copied.
   in `docs/MODELS.md` + `models/*.pack.json`.
 - **all-MiniLM-L6-v2** (sentence-transformers) — Apache License 2.0,
   pinned rev `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, Q8_0 pack.
+- **SmolLM2-360M-Instruct** — Apache License 2.0; Q4_0 pack from
+  bartowski's imatrix GGUF (rev `7be6f65f1db715fe5dc5a4634c0d459b4eed42ec`).
+- **Qwen2.5-Coder-0.5B-Instruct** (Qwen) — Apache License 2.0;
+  Q4_0 pack from bartowski's imatrix GGUF
+  (rev `69a2c192eed24297fb09a34d8ba948b8624cc3e2`).
+- **Qwen3-0.6B** (Qwen) — Apache License 2.0 (upstream
+  Qwen/Qwen3-0.6B cards; bartowski GGUF rev
+  `60b85c0e3d8fe0f6474f406922a26d12aca4550d`, Q6_K head requantized
+  to Q4_0 in conversion).
+- **bge-small-en-v1.5** (BAAI) — MIT License, pinned rev
+  `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, Q8_0 pack.
+  MIT text: see the Lucide/Feather MIT licence above (same terms);
+  copyright BAAI / the bge authors.
 
 Licence text: `docs/LICENSE-apache-2.0.txt`. Weights/packs are not
 in git; they ship only inside the AI disk image built by

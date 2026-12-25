@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""MiniLM embedding reference: reads a BERT .noempack, runs the encoder
-in numpy (tensor-by-tensor dequantize, embedding rows gathered selectively
-so the 30k x 384 matrix is never materialized as float), mean-pools and
-L2-normalizes like the sentence-transformers pipeline.
+"""BERT embedding reference: reads a BERT .noempack (v1 mean-pool
+MiniLM, v2 flag-4 CLS-pool bge), runs the encoder in numpy
+(tensor-by-tensor dequantize, embedding rows gathered selectively
+so the 30k x 384 matrix is never materialized as float), pools per
+pack flag and L2-normalizes like the sentence-transformers pipeline.
 
 This validates the BERT pack + WordPiece tokenizer section end to end.
 It is a host reference, not the in-OS embedding cell.
@@ -23,7 +24,11 @@ class Pack:
         self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
         b = self.mm
         assert b[:8] == b"NOEMPACK", "bad magic"
+        self.version, = struct.unpack_from("<I", b, 8)
+        assert self.version in (1, 2), f"pack version {self.version}"
         self.arch, = struct.unpack_from("<I", b, 16)
+        self.flags = struct.unpack_from("<I", b, 92)[0] \
+            if self.version >= 2 else 0
         (self.n_layers, self.hidden, self.ffn, self.n_heads, self.kv_heads,
          self.head_dim, self.vocab, self.max_ctx) = \
             struct.unpack_from("<8I", b, 20)
@@ -153,14 +158,16 @@ def embed(pack, text):
                       pack.vector(p + "ffn_out_b"),
                       pack.vector(p + "ffn_norm_w"),
                       pack.vector(p + "ffn_norm_b"), pack.eps)
-    emb = x.mean(axis=0)                      # mean pooling (all tokens)
+    emb = x[0] if pack.flags & 4 else x.mean(axis=0)  # CLS or mean pool
     emb = emb / np.linalg.norm(emb)           # L2 normalize
     return ids, emb.astype(np.float64)
 
 
 def main(argv):
     pack = Pack(argv[1])
-    print(f"bert pack: {pack.n_layers} layers hidden={pack.hidden} "
+    print(f"bert pack: v{pack.version} flags={pack.flags} "
+          f"pooling={'cls' if pack.flags & 4 else 'mean'} "
+          f"{pack.n_layers} layers hidden={pack.hidden} "
           f"heads={pack.n_heads} vocab={pack.vocab} "
           f"tensors={len(pack.tensors)} (all CRC ok)")
     embs = []

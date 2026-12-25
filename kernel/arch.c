@@ -691,6 +691,13 @@ int cell_as_create2(const u8*blob,u32 blob_len,
         if(va<USER_BASE||va+(u64)size>USER_WINDOW_TOP){
             cell_as_destroy(out); return -1;
         }
+        /* shared weights must never overlap demand VA (v1.6 bug:
+         * >256 MiB packs at the old 0x60000000 demand base made
+         * the first demand write fault on an RO weight page) */
+        if(out->shared_size&&va<out->shared_base+out->shared_size&&
+           out->shared_base<va+size){
+            cell_as_destroy(out); return -1;
+        }
         out->demand_base=va;
         out->demand_top=va+size;
         out->demand_cap=opts->demand_cap?opts->demand_cap:size;

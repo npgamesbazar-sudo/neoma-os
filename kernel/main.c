@@ -41,7 +41,7 @@ void kmain(struct boot_info*bi){
     console_init(bi);
 
     console_set_color(COL_ACCENT);
-    kprintf("NOEMA 1.4 \"Open Mind\" - intention-native operating system\n");
+    kprintf("NOEMA 1.6 \"Many Minds\" - intention-native operating system\n");
     console_set_color(COL_DIM);
     kprintf("capability-secured cells | semantic object store | open local AI models | native desktop\n\n");
     console_set_color(COL_FG);
