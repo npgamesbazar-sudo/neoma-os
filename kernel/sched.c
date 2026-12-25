@@ -95,12 +95,18 @@ int task_create_user_data(const char*name,const u8*blob,u32 blob_len,
 int task_create_user_arena(const char*name,const u8*blob,u32 blob_len,
                            const u8*preload,u32 preload_len,u32 arena_size,
                            int principal){
+    struct cell_spawn o; memset(&o,0,sizeof o);
+    o.preload=preload; o.preload_len=preload_len; o.arena_size=arena_size;
+    return task_create_user2(name,blob,blob_len,principal,&o);
+}
+int task_create_user2(const char*name,const u8*blob,u32 blob_len,
+                       int principal,const struct cell_spawn*opts){
     u32 f=irq_save();
     struct task*t=alloc_slot();
     if(!t){ irq_restore(f); return -1; }
     void *stack=kmalloc(TASK_STACK_SIZE);
     if(!stack){ irq_restore(f); return -1; }
-    if(cell_as_create_ex(blob,blob_len,preload,preload_len,0,arena_size,&t->as)!=0){
+    if(cell_as_create2(blob,blob_len,opts,&t->as)!=0){
         kfree(stack);
         irq_restore(f);
         return -1;
@@ -221,6 +227,17 @@ int task_count_active(void){
         if(tasks[i].state==TASK_READY||tasks[i].state==TASK_RUNNING||
            tasks[i].state==TASK_SLEEPING||tasks[i].state==TASK_WAITING) n++;
     return n;
+}
+/* Immediate cleanup of a dead cell (skips the post-mortem grace
+ * period). Used when shared resources (pack weight frames) must be
+ * released only after the cell's mappings are gone. */
+void task_reap_now(int id){
+    if(id<=0||id>=MAX_TASKS) return;
+    struct task*t=&tasks[id];
+    if(t->state!=TASK_DEAD) return;
+    if(current_task&&current_task->id==id) return;
+    cleanup_slot(t);
+    t->state=TASK_UNUSED;
 }
 void sched_reap(void){
     for(int i=1;i<MAX_TASKS;i++){

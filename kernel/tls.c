@@ -1,15 +1,25 @@
-/* Noema TLS 1.3 client and cryptographic primitives, implemented from
- * scratch: SHA-256, HMAC/HKDF, ChaCha20-Poly1305, X25519, RSA
- * PKCS#1 v1.5 + RSA-PSS verification, ECDSA P-256 verification, X.509
- * chain validation against a small built-in root store plus explicit
- * user fingerprint pinning. Cipher suite: TLS_CHACHA20_POLY1305_SHA256.
- * Group: X25519. Signature algorithms: rsa_pss_rsae_sha256,
- * ecdsa_secp256r1_sha256 (CertificateVerify); RSA/ECDSA with SHA-256
- * for certificate chain signatures.
+/* Noema TLS 1.3 + TLS 1.2 client and cryptographic primitives,
+ * implemented from scratch: SHA-256/384/512, HMAC/HKDF, ChaCha20-
+ * Poly1305, AES-128/256-GCM, X25519, ECDHE P-256, RSA PKCS#1 v1.5 +
+ * RSA-PSS verification, ECDSA P-256 verification, X.509 chain
+ * validation against a small built-in root store plus explicit user
+ * fingerprint pinning. TLS 1.3 suite: TLS_CHACHA20_POLY1305_SHA256,
+ * group X25519. TLS 1.2 suites (forward-secret AEAD only, nothing
+ * below 1.2, no CBC/RC4/3DES/RSA key exchange):
+ * ECDHE-{RSA,ECDSA}-AES128-GCM-SHA256 and
+ * ECDHE-{RSA,ECDSA}-AES256-GCM-SHA384, groups secp256r1 and
+ * x25519 (listed first for the 1.3 key share, so 1.2 servers often
+ * pick it for ECDHE), SKE signature
+ * rsa_pkcs1_sha256 / ecdsa_secp256r1_sha256. Signature algorithms:
+ * rsa_pss_rsae_sha256, ecdsa_secp256r1_sha256 (CertificateVerify);
+ * RSA/ECDSA with SHA-256 for certificate chain signatures.
  *
- * Honest limits: one connection at a time (static state), no TLS 1.2,
- * no client certificates, no session resumption, root store is small
- * (unknown roots require explicit user pinning, never silent bypass). */
+ * Honest limits: one connection at a time (static state), no client
+ * certificates (empty Certificate sent if requested in 1.2), no
+ * session resumption/tickets, no renegotiation, no HelloRetryRequest,
+ * root store is small (unknown roots require explicit user pinning,
+ * never silent bypass). P-256 scalar multiplication is variable-time
+ * (as is the existing ECDSA verify path); X25519 uses a ladder. */
 #include "tls.h"
 #ifndef TLS_HOST_TEST
 #include "kernel.h"
@@ -22,6 +32,7 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 #endif
 
+#define NOINLINE __attribute__((noinline))
 static void mem_set(void*d,int v,int n){ u8*p=d; while(n--)*p++=(u8)v; }
 static void mem_copy(void*d,const void*s,int n){
     u8*dp=d; const u8*sp=s; while(n--)*dp++=*sp++;
@@ -77,13 +88,13 @@ static void sha256_block(struct sha256*s,const u8*p){
     s->h[0]+=a;s->h[1]+=b;s->h[2]+=c;s->h[3]+=d;
     s->h[4]+=e;s->h[5]+=f;s->h[6]+=g;s->h[7]+=h;
 }
-static void sha256_init(struct sha256*s){
+static NOINLINE void sha256_init(struct sha256*s){
     static const u32 h0[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
                             0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
     for(int i=0;i<8;i++) s->h[i]=h0[i];
     s->len=0; s->buflen=0;
 }
-static void sha256_update(struct sha256*s,const u8*data,int len){
+static NOINLINE void sha256_update(struct sha256*s,const u8*data,int len){
     s->len+=(u64)len;
     while(len>0){
         int take=64-s->buflen;
@@ -93,7 +104,7 @@ static void sha256_update(struct sha256*s,const u8*data,int len){
         if(s->buflen==64){ sha256_block(s,s->buf); s->buflen=0; }
     }
 }
-static void sha256_final(struct sha256*s,u8 out[32]){
+static NOINLINE void sha256_final(struct sha256*s,u8 out[32]){
     u64 bits=s->len*8;
     u8 pad=0x80;
     sha256_update(s,&pad,1);
@@ -114,6 +125,14 @@ static void sha256_final(struct sha256*s,u8 out[32]){
 static void sha256_hash(const u8*data,int len,u8 out[32]){
     struct sha256 s; sha256_init(&s);
     sha256_update(&s,data,len); sha256_final(&s,out);
+}
+/* public streaming wrappers (same layout as struct sha256) */
+void noema_sha256_init(struct sha256_ctx*s){ sha256_init((struct sha256*)s); }
+void noema_sha256_update(struct sha256_ctx*s,const tls_u8*data,int len){
+    sha256_update((struct sha256*)s,data,len);
+}
+void noema_sha256_final(struct sha256_ctx*s,tls_u8 out[32]){
+    sha256_final((struct sha256*)s,out);
 }
 static void hmac_sha256(const u8*key,int keylen,const u8*data,int len,
                         u8 out[32]){
@@ -307,6 +326,166 @@ static int aead_decrypt(const u8 key[32],const u8 nonce[12],
     return 0;
 }
 
+/* ---------------- AES-128/256 + GHASH/GCM (TLS 1.2) ----------------
+ * Encrypt-only AES (GCM never needs the inverse cipher). Table S-box;
+ * not constant-time w.r.t. cache, same class as the rest of this file. */
+static const u8 aes_sbox[256]={
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16};
+static u8 aes_xtime(u8 x){
+    return (u8)((x<<1)^((x&0x80)?0x1b:0));
+}
+/* Expand key (16 or 32 bytes) into rk[240]; returns round count. */
+static NOINLINE int aes_expand(const u8*key,int keylen,u8*rk){
+    int nk=keylen/4,rounds=nk+6;
+    mem_copy(rk,key,keylen);
+    u8 rcon=1;
+    for(int i=nk;i<4*(rounds+1);i++){
+        u8 t[4];
+        mem_copy(t,rk+(i-1)*4,4);
+        if(i%nk==0){
+            u8 u=t[0];
+            t[0]=(u8)(aes_sbox[t[1]]^rcon);
+            t[1]=aes_sbox[t[2]]; t[2]=aes_sbox[t[3]]; t[3]=aes_sbox[u];
+            rcon=aes_xtime(rcon);
+        } else if(nk>6&&i%nk==4){
+            for(int j=0;j<4;j++) t[j]=aes_sbox[t[j]];
+        }
+        for(int j=0;j<4;j++) rk[i*4+j]=(u8)(rk[(i-nk)*4+j]^t[j]);
+    }
+    return rounds;
+}
+static void aes_encrypt_block(const u8*rk,int rounds,const u8 in[16],
+                              u8 out[16]){
+    u8 s[16];
+    for(int i=0;i<16;i++) s[i]=(u8)(in[i]^rk[i]);
+    for(int round=1;round<=rounds;round++){
+        u8 t[16];
+        for(int i=0;i<16;i++) t[i]=aes_sbox[s[i]];
+        /* ShiftRows: state index is row + 4*col, row r shifts left r */
+        for(int r=0;r<4;r++)
+            for(int c=0;c<4;c++) s[r+4*c]=t[r+4*((c+r)&3)];
+        if(round<rounds){               /* MixColumns */
+            for(int c=0;c<4;c++){
+                u8*a=s+4*c;
+                u8 a0=a[0],a1=a[1],a2=a[2],a3=a[3];
+                a[0]=(u8)(aes_xtime(a0)^(aes_xtime(a1)^a1)^a2^a3);
+                a[1]=(u8)(a0^aes_xtime(a1)^(aes_xtime(a2)^a2)^a3);
+                a[2]=(u8)(a0^a1^aes_xtime(a2)^(aes_xtime(a3)^a3));
+                a[3]=(u8)((aes_xtime(a0)^a0)^a1^a2^aes_xtime(a3));
+            }
+        }
+        for(int i=0;i<16;i++) s[i]^=rk[round*16+i];
+    }
+    mem_copy(out,s,16);
+}
+static u64 rd64be(const u8*p){
+    u64 v=0;
+    for(int i=0;i<8;i++) v=(v<<8)|p[i];
+    return v;
+}
+static void wr64be(u8*p,u64 v){
+    for(int i=0;i<8;i++) p[i]=(u8)(v>>(56-8*i));
+}
+/* GHASH multiply in GF(2^128), SP 800-38D Algorithm 1 (bit-serial;
+ * lean, and fast enough for record-sized inputs). */
+static NOINLINE void ghash_mul(u64 xh,u64 xl,u64 hh,u64 hl,u64*zh,u64*zl){
+    u64 rh=0,rl=0,vh=hh,vl=hl;
+    for(int i=0;i<128;i++){
+        u64 bit=i<64?(xh>>(63-i))&1:(xl>>(127-i))&1;
+        if(bit){ rh^=vh; rl^=vl; }
+        u64 lsb=vl&1;
+        vl=(vl>>1)|((vh&1)<<63);
+        vh>>=1;
+        if(lsb) vh^=0xe100000000000000ULL;
+    }
+    *zh=rh; *zl=rl;
+}
+struct aes_gcm { u8 rk[240]; int rounds; u8 h[16]; u8 j0[16]; };
+static void aes_gcm_setup(struct aes_gcm*g,const u8*key,int keylen,
+                          const u8 nonce[12]){
+    static const u8 zeros[16]={0};
+    g->rounds=aes_expand(key,keylen,g->rk);
+    aes_encrypt_block(g->rk,g->rounds,zeros,g->h);
+    mem_copy(g->j0,nonce,12);
+    g->j0[12]=0; g->j0[13]=0; g->j0[14]=0; g->j0[15]=1;
+}
+static NOINLINE void ghash_blocks(u64*yh,u64*yl,u64 hh,u64 hl,
+                                  const u8*p,int len){
+    while(len>0){
+        u8 block[16];
+        int take=len>16?16:len;
+        mem_set(block,0,16);
+        mem_copy(block,p,take);
+        *yh^=rd64be(block); *yl^=rd64be(block+8);
+        ghash_mul(*yh,*yl,hh,hl,yh,yl);
+        p+=take; len-=take;
+    }
+}
+static NOINLINE void aes_gcm_tag(struct aes_gcm*g,const u8*aad,int aadlen,
+                        const u8*cipher,int cipherlen,u8 tag[16]){
+    u64 hh=rd64be(g->h),hl=rd64be(g->h+8),yh=0,yl=0;
+    ghash_blocks(&yh,&yl,hh,hl,aad,aadlen);
+    ghash_blocks(&yh,&yl,hh,hl,cipher,cipherlen);
+    /* length block: BE64(aad_bits) || BE64(cipher_bits) */
+    yh^=(u64)aadlen*8;
+    yl^=(u64)cipherlen*8;
+    ghash_mul(yh,yl,hh,hl,&yh,&yl);
+    u8 s[16],ej0[16];
+    wr64be(s,yh); wr64be(s+8,yl);
+    aes_encrypt_block(g->rk,g->rounds,g->j0,ej0);
+    for(int i=0;i<16;i++) tag[i]=(u8)(s[i]^ej0[i]);
+}
+static void aes_gcm_crypt(struct aes_gcm*g,const u8*in,u8*out,int len){
+    u8 counter[16],stream[16];
+    mem_copy(counter,g->j0,16);
+    u32 ctr=1;
+    while(len>0){
+        ctr++;                          /* data starts at inc32(J0)=2 */
+        counter[12]=(u8)(ctr>>24); counter[13]=(u8)(ctr>>16);
+        counter[14]=(u8)(ctr>>8); counter[15]=(u8)ctr;
+        aes_encrypt_block(g->rk,g->rounds,counter,stream);
+        int take=len>16?16:len;
+        for(int i=0;i<take;i++) out[i]=(u8)(in[i]^stream[i]);
+        in+=take; out+=take; len-=take;
+    }
+}
+static NOINLINE void aes_gcm_encrypt(const u8*key,int keylen,const u8 nonce[12],
+                            const u8*aad,int aadlen,const u8*plain,
+                            u8*cipher,int len,u8 tag[16]){
+    struct aes_gcm g;
+    aes_gcm_setup(&g,key,keylen,nonce);
+    aes_gcm_crypt(&g,plain,cipher,len);
+    aes_gcm_tag(&g,aad,aadlen,cipher,len,tag);
+}
+static NOINLINE int aes_gcm_decrypt(const u8*key,int keylen,const u8 nonce[12],
+                           const u8*aad,int aadlen,const u8*cipher,
+                           u8*plain,int len,const u8 tag[16]){
+    struct aes_gcm g;
+    u8 expect[16];
+    aes_gcm_setup(&g,key,keylen,nonce);
+    aes_gcm_tag(&g,aad,aadlen,cipher,len,expect);
+    u8 diff=0;
+    for(int i=0;i<16;i++) diff|=(u8)(expect[i]^tag[i]);
+    if(diff) return -1;
+    aes_gcm_crypt(&g,cipher,plain,len);
+    return 0;
+}
+
 /* ---------------- generic bignum (little-endian limbs) ---------------- */
 #define BN_MAX 128
 static int bn_cmp(const u32*a,const u32*b,int n){
@@ -388,14 +567,14 @@ static void bn_modexp_bytes(const u32*base,const u8*exp,int explen,
     }
     for(int i=0;i<n;i++) out[i]=result[i];
 }
-static void bn_from_bytes(const u8*bytes,int len,u32*out,int n){
+static NOINLINE void bn_from_bytes(const u8*bytes,int len,u32*out,int n){
     for(int i=0;i<n;i++) out[i]=0;
     for(int i=0;i<len;i++){
         int pos=len-1-i;
         if(pos/4<n) out[pos/4]|=(u32)bytes[i]<<((pos%4)*8);
     }
 }
-static void bn_to_bytes(const u32*a,int n,u8*out,int len){
+static NOINLINE void bn_to_bytes(const u32*a,int n,u8*out,int len){
     for(int i=0;i<len;i++){
         int pos=len-1-i;
         out[i]=pos/4<n?(u8)(a[pos/4]>>((pos%4)*8)):0;
@@ -677,7 +856,7 @@ static void sha512_init(struct sha512*s){
     for(int i=0;i<8;i++) s->h[i]=h0[i];
     s->len=0; s->buflen=0;
 }
-static void sha512_update(struct sha512*s,const u8*data,int len){
+static NOINLINE void sha512_update(struct sha512*s,const u8*data,int len){
     s->len+=(u64)len;
     while(len>0){
         int take=128-s->buflen;
@@ -702,6 +881,61 @@ static void sha512_final(struct sha512*s,u8 out[64]){
     }
     for(int i=0;i<8;i++)
         for(int j=0;j<8;j++) out[i*8+j]=(u8)(s->h[i]>>(56-8*j));
+}
+/* SHA-384: SHA-512 core, distinct IV, output truncated to 48 bytes.
+ * Needed for the TLS 1.2 AES256-GCM-SHA384 suites (PRF + Finished). */
+static NOINLINE void sha384_init(struct sha512*s){
+    static const u64 h0[8]={0xcbbb9d5dc1059ed8ULL,0x629a292a367cd507ULL,
+        0x9159015a3070dd17ULL,0x152fecd8f70e5939ULL,0x67332667ffc00b31ULL,
+        0x8eb44a8768581511ULL,0xdb0c2e0d64f98fa7ULL,0x47b5481dbefa4fa4ULL};
+    for(int i=0;i<8;i++) s->h[i]=h0[i];
+    s->len=0; s->buflen=0;
+}
+static NOINLINE void sha384_final(struct sha512*s,u8 out[48]){
+    u8 full[64];
+    sha512_final(s,full);
+    mem_copy(out,full,48);
+}
+static NOINLINE void hmac_sha384(const u8*key,int keylen,const u8*data,int len,
+                        u8 out[48]){
+    u8 k[128],pad[128],inner[48];
+    mem_set(k,0,128);
+    if(keylen>128){
+        struct sha512 s; sha384_init(&s);
+        sha512_update(&s,key,keylen); sha384_final(&s,k);
+    } else mem_copy(k,key,keylen);
+    struct sha512 s;
+    for(int i=0;i<128;i++) pad[i]=(u8)(k[i]^0x36);
+    sha384_init(&s); sha512_update(&s,pad,128);
+    sha512_update(&s,data,len); sha384_final(&s,inner);
+    for(int i=0;i<128;i++) pad[i]=(u8)(k[i]^0x5c);
+    sha384_init(&s); sha512_update(&s,pad,128);
+    sha512_update(&s,inner,48); sha384_final(&s,out);
+}
+/* TLS 1.2 PRF (RFC 5246 5): P_hash with SHA-256 or SHA-384. */
+static NOINLINE void prf12(int use384,const u8*secret,int secretlen,
+                  const char*label,const u8*seed,int seedlen,
+                  u8*out,int outlen){
+    u8 ls[128];
+    int llen=str_len(label);
+    mem_copy(ls,label,llen);
+    mem_copy(ls+llen,seed,seedlen);
+    int lslen=llen+seedlen;
+    int hashlen=use384?48:32;
+    void (*hmac)(const u8*,int,const u8*,int,u8*)=
+        use384?hmac_sha384:hmac_sha256;
+    u8 a[48],chunk[48],msg[48+128];
+    hmac(secret,secretlen,ls,lslen,a);
+    int done=0;
+    while(done<outlen){
+        mem_copy(msg,a,hashlen);
+        mem_copy(msg+hashlen,ls,lslen);
+        hmac(secret,secretlen,msg,hashlen+lslen,chunk);
+        int take=outlen-done; if(take>hashlen) take=hashlen;
+        mem_copy(out+done,chunk,take);
+        done+=take;
+        if(done<outlen) hmac(secret,secretlen,a,hashlen,a);
+    }
 }
 
 static const u32 ed_d[8]={0x135978a3,0x75eb4dca,0x4141d8ab,0x00700a4d,
@@ -973,7 +1207,7 @@ static void p256_add(struct p256_point*r,const struct p256_point*p,
     for(int k=0;k<8;k++){ r->x[k]=x3[k]; r->y[k]=y3[k]; r->z[k]=z3[k]; }
     r->infinity=0;
 }
-static void p256_scalar_mul(struct p256_point*r,const u8 scalar[32],
+static NOINLINE void p256_scalar_mul(struct p256_point*r,const u8 scalar[32],
                             const struct p256_point*p){
     struct p256_point result,addend;
     result.infinity=1;
@@ -1045,6 +1279,42 @@ static int ecdsa_p256_verify(const u8*pub_xy,const u8*r_bytes,int rlen,
     }
     return bn_cmp(x_aff,r,8)==0?0:-1;
 }
+/* Validate an uncompressed P-256 point (x||y bytes) and load it as a
+ * Jacobian point with z=1. Rejects out-of-range or off-curve points
+ * (invalid-curve defense for ECDHE ServerKeyExchange). */
+static NOINLINE int p256_point_from_bytes(struct p256_point*pt,const u8 xy[64]){
+    fe256 x,y;
+    bn_from_bytes(xy,32,x,8);
+    bn_from_bytes(xy+32,32,y,8);
+    if(bn_cmp(x,p256_p,8)>=0||bn_cmp(y,p256_p,8)>=0) return -1;
+    fe256 lhs,rhs,tmp;
+    f256_mul(lhs,y,y,p256_p);
+    f256_mul(tmp,x,x,p256_p);
+    f256_mul(rhs,tmp,x,p256_p);
+    f256_add(tmp,x,x,p256_p); f256_add(tmp,tmp,x,p256_p);
+    f256_sub(rhs,rhs,tmp,p256_p);
+    f256_add(rhs,rhs,p256_b,p256_p);
+    if(bn_cmp(lhs,rhs,8)!=0) return -1;
+    for(int i=0;i<8;i++){ pt->x[i]=x[i]; pt->y[i]=y[i]; pt->z[i]=0; }
+    pt->z[0]=1; pt->infinity=0;
+    return 0;
+}
+/* Affine-encode a Jacobian point as x||y bytes. -1 if infinity. */
+static NOINLINE int p256_affine_encode(const struct p256_point*pt,u8 xy[64]){
+    if(pt->infinity) return -1;
+    int zzero=1;
+    for(int i=0;i<8;i++) if(pt->z[i]) zzero=0;
+    if(zzero) return -1;
+    fe256 zinv,zinv2,zinv3,x,y;
+    f256_inv(zinv,pt->z,p256_p);
+    f256_mul(zinv2,zinv,zinv,p256_p);
+    f256_mul(zinv3,zinv2,zinv,p256_p);
+    f256_mul(x,pt->x,zinv2,p256_p);
+    f256_mul(y,pt->y,zinv3,p256_p);
+    bn_to_bytes(x,8,xy,32);
+    bn_to_bytes(y,8,xy+32,32);
+    return 0;
+}
 
 /* ---------------- RNG ---------------- */
 static u32 rng_state[4]={0x9e3779b9,0x243f6a88,0xb7e15162,0xdeadbeef};
@@ -1075,7 +1345,7 @@ static void rng_bytes(u8*out,int len){
 }
 
 /* ---------------- known-answer self tests ---------------- */
-static int hex_eq(const u8*data,const char*hex,int len){
+static NOINLINE int hex_eq(const u8*data,const char*hex,int len){
     for(int i=0;i<len;i++){
         int hi,lo;
         char a=hex[i*2],b=hex[i*2+1];
@@ -1085,7 +1355,7 @@ static int hex_eq(const u8*data,const char*hex,int len){
     }
     return 1;
 }
-static void hex_decode(const char*hex,u8*out,int len){
+static NOINLINE void hex_decode(const char*hex,u8*out,int len){
     for(int i=0;i<len;i++){
         char a=hex[i*2],b=hex[i*2+1];
         int hi=a<='9'?a-'0':a-'a'+10;
@@ -1150,6 +1420,57 @@ int tls_crypto_selftest(char*out,int out_max){
         sig[10]^=1;
         ok=ok&&ed25519_verify(pub,(const u8*)"",0,sig)!=0;
         selftest_line(out,out_max,&pos,"Ed25519 RFC8032 + tamper reject",ok);
+        fails+=!ok;
+    }
+    /* SHA-384 known answer (FIPS 180-4 example) */
+    {
+        struct sha512 s; u8 h48[48];
+        sha384_init(&s);
+        sha512_update(&s,(const u8*)"abc",3);
+        sha384_final(&s,h48);
+        ok=hex_eq(h48,"cb00753f45a35e8bb5a03d699ac65007272c32ab0eded163"
+                      "1a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",48);
+        selftest_line(out,out_max,&pos,"SHA-384 known answer",ok);
+        fails+=!ok;
+    }
+    /* AES-GCM NIST SP 800-38D / McGrew-Viega test cases */
+    {
+        u8 k[32],nonce[12],cipher[64],plain[64],tag[16];
+        mem_set(k,0,32); mem_set(nonce,0,12);
+        /* case 2: AES-128, one zero block */
+        mem_set(plain,0,16);
+        aes_gcm_encrypt(k,16,nonce,NULL,0,plain,cipher,16,tag);
+        ok=hex_eq(cipher,"0388dace60b6a392f328c2b971b2fe78",16)&&
+           hex_eq(tag,"ab6e47d42cec13bdf53a67b21257bddf",16);
+        /* AES-256 zero key/IV, one zero block */
+        aes_gcm_encrypt(k,32,nonce,NULL,0,plain,cipher,16,tag);
+        ok=ok&&hex_eq(cipher,"cea7403d4d606b6e074ec5d3baf39d18",16)&&
+           hex_eq(tag,"d0d1c8a799996bf0265b98b5d48ab919",16);
+        selftest_line(out,out_max,&pos,"AES-128/256-GCM NIST zero vectors",ok);
+        fails+=!ok;
+    }
+    {
+        /* case 4: AES-128, 60-byte plaintext, 20-byte AAD, plus
+         * decrypt round-trip and tamper rejection */
+        u8 k[16],nonce[12],aad[20],pt[60],cipher[60],plain[60],tag[16];
+        hex_decode("feffe9928665731c6d6a8f9467308308",k,16);
+        hex_decode("cafebabefacedbaddecaf888",nonce,12);
+        hex_decode("feedfacedeadbeeffeedfacedeadbeefabaddad2",aad,20);
+        hex_decode("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da"
+                   "2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525"
+                   "b16aedf5aa0de657ba637b39",pt,60);
+        /* NIST case 4 (with AAD), tag cross-checked vs OpenSSL. */
+        aes_gcm_encrypt(k,16,nonce,aad,20,pt,cipher,60,tag);
+        ok=hex_eq(cipher,"42831ec2217774244b7221b784d0d49ce3aa212f2c02"
+                         "a4e035c17e2329aca12e21d514b25466931c7d8f6a5aa"
+                         "c84aa051ba30b396a0aac973d58e091",60)&&
+           hex_eq(tag,"5bc94fbc3221a5db94fae95ae7121a47",16);
+        int rc=aes_gcm_decrypt(k,16,nonce,aad,20,cipher,plain,60,tag);
+        ok=ok&&rc==0&&mem_cmp(plain,pt,60)==0;
+        cipher[0]^=1;
+        ok=ok&&aes_gcm_decrypt(k,16,nonce,aad,20,cipher,plain,60,tag)!=0;
+        selftest_line(out,out_max,&pos,
+                      "AES-GCM NIST AAD + tamper reject",ok);
         fails+=!ok;
     }
     return fails;
@@ -1548,7 +1869,7 @@ static int cert_chain_validate(struct cert_info*certs,int count,
     return TLS_OK;
 }
 
-/* ---------------- TLS 1.3 client ---------------- */
+/* ---------------- TLS client (1.3 + 1.2) ---------------- */
 #define TLS_MAX_RECORD 18432
 #define TLS_MAX_FLIGHT 49152
 static struct {
@@ -1559,9 +1880,15 @@ static struct {
     u8 plain[TLS_MAX_RECORD];
     int plain_len,plain_pos;
     int established,eof;
+    int version;                /* 0x0304, 0x0303, or 0 = none yet */
+    int key_len;                /* TLS 1.2 AES key length: 16 or 32;
+                                 * client_iv/server_iv then hold the
+                                 * 4-byte implicit GCM IV in [0..4) */
 } tls_state;
+int tls_negotiated_version(void){ return tls_state.version; }
 static u8 tls_record_buf[TLS_MAX_RECORD];
 static u8 tls_flight[TLS_MAX_FLIGHT];
+static struct cert_info tls_certs[4];   /* shared by 1.2/1.3 paths */
 
 static int transport_read_exact(struct tls_transport*t,u8*buf,int len,
                                 int timeout_ticks){
@@ -1586,7 +1913,7 @@ static void record_nonce(const u8 iv[12],u64 seq,u8 nonce[12]){
     mem_copy(nonce,iv,12);
     for(int i=0;i<8;i++) nonce[11-i]^=(u8)(seq>>(8*i));
 }
-static int send_record_plain(struct tls_transport*t,int type,
+static NOINLINE int send_record_plain(struct tls_transport*t,int type,
                              const u8*data,int len){
     u8 header[5];
     header[0]=(u8)type; header[1]=0x03; header[2]=0x03;
@@ -1597,6 +1924,28 @@ static int send_record_plain(struct tls_transport*t,int type,
 static int send_record_encrypted(int inner_type,const u8*data,int len){
     static u8 inner[TLS_MAX_RECORD];
     static u8 cipher[TLS_MAX_RECORD];
+    if(tls_state.version==0x0303){
+        /* TLS 1.2 AES-GCM record (RFC 5288): explicit nonce is the
+         * 64-bit sequence number; AAD = seq || type || version ||
+         * plaintext length. inner_type is the real record type. */
+        if(len+8+16>TLS_MAX_RECORD) return -1;
+        int total=8+len+16;
+        u8 header[5]={(u8)inner_type,0x03,0x03,
+                      (u8)(total>>8),(u8)total};
+        u8 nonce[12],aad[13],tag[16];
+        mem_copy(nonce,tls_state.client_iv,4);
+        wr64be(nonce+4,tls_state.client_seq);
+        mem_copy(cipher,nonce+4,8);     /* explicit nonce */
+        wr64be(aad,tls_state.client_seq);
+        aad[8]=(u8)inner_type; aad[9]=0x03; aad[10]=0x03;
+        aad[11]=(u8)(len>>8); aad[12]=(u8)len;
+        aes_gcm_encrypt(tls_state.client_key,tls_state.key_len,nonce,
+                        aad,13,data,cipher+8,len,tag);
+        mem_copy(cipher+8+len,tag,16);
+        tls_state.client_seq++;
+        if(transport_write_all(tls_state.t,header,5)!=0) return -1;
+        return transport_write_all(tls_state.t,cipher,total);
+    }
     if(len+1+16>TLS_MAX_RECORD) return -1;
     mem_copy(inner,data,len);
     inner[len]=(u8)inner_type;
@@ -1643,6 +1992,46 @@ static int read_record(struct tls_transport*t,int encrypted,
     tls_state.plain_pos=0;
     return inner_type;
 }
+/* Read one TLS 1.2 record using tls_state server keys. Encrypted
+ * records (alert/handshake/appdata) are AES-GCM decrypted into
+ * tls_state.plain and the record type returned. Plaintext
+ * ChangeCipherSpec and 2-byte plaintext alerts are returned as-is
+ * without consuming a sequence number (handshake phase / peer
+ * close_notify). Returns type, -1 transport, -2 protocol, -3 AEAD. */
+static int read_record_gcm(int timeout_ticks){
+    u8 header[5];
+    if(transport_read_exact(tls_state.t,header,5,timeout_ticks)!=0)
+        return -1;
+    int len=(header[3]<<8)|header[4];
+    if(len>TLS_MAX_RECORD-5) return -2;
+    if(header[1]!=0x03||header[2]<0x01||header[2]>0x03) return -2;
+    if(transport_read_exact(tls_state.t,tls_record_buf,len,
+                            timeout_ticks)!=0)
+        return -1;
+    if(header[0]==20||(header[0]==21&&len==2)){
+        mem_copy(tls_state.plain,tls_record_buf,len);
+        tls_state.plain_len=len;
+        tls_state.plain_pos=0;
+        return header[0];
+    }
+    if(header[0]!=21&&header[0]!=22&&header[0]!=23) return -2;
+    if(len<8+16) return -2;
+    int plainlen=len-8-16;
+    u8 nonce[12],aad[13];
+    mem_copy(nonce,tls_state.server_iv,4);
+    mem_copy(nonce+4,tls_record_buf,8); /* explicit nonce */
+    wr64be(aad,tls_state.server_seq);
+    mem_copy(aad+8,header,5);
+    aad[11]=(u8)(plainlen>>8); aad[12]=(u8)plainlen;
+    if(aes_gcm_decrypt(tls_state.server_key,tls_state.key_len,nonce,
+                       aad,13,tls_record_buf+8,tls_state.plain,plainlen,
+                       tls_record_buf+8+plainlen)!=0)
+        return -3;
+    tls_state.server_seq++;
+    tls_state.plain_len=plainlen;
+    tls_state.plain_pos=0;
+    return header[0];
+}
 static void transcript_hash(struct sha256*ctx,u8 out[32]){
     struct sha256 copy=*ctx;
     sha256_final(&copy,out);
@@ -1651,9 +2040,26 @@ static void traffic_keys(const u8*secret,u8 key[32],u8 iv[12]){
     hkdf_expand_label(secret,"key",NULL,0,key,32);
     hkdf_expand_label(secret,"iv",NULL,0,iv,12);
 }
-static int build_client_hello(const char*host,const u8 random32[32],
-                              const u8 session_id[32],
-                              const u8 pubkey[32],u8*out){
+static NOINLINE int build_client_hello(const char*host,
+                                       const u8 random32[32],
+                                       const u8 session_id[32],
+                                       const u8 pubkey[32],u8*out){
+    /* Static templates keep this lean; only randoms, SNI host and the
+     * x25519 key share vary. Suites: TLS1.3 ChaCha, then TLS 1.2
+     * ECDHE-{RSA,ECDSA}-AES{128-GCM-SHA256,256-GCM-SHA384}. */
+    static const u8 after_sid[]={
+        0,10, 0x13,0x03, 0xc0,0x2f, 0xc0,0x2b, 0xc0,0x30, 0xc0,0x2c,
+        1,0};                           /* suites + null compression */
+    static const u8 ext_tail[]={
+        0,43,0,5, 4, 3,4, 3,3,         /* supported_versions 1.3,1.2 */
+        0,10,0,6, 0,4, 0,29, 0,23,     /* groups x25519,secp256r1 */
+        0,11,0,2, 1,0,                  /* ec_point_formats uncompressed */
+        0,13,0,8, 0,6, 8,4, 4,3, 4,1,  /* sigalgs: pss256,ecdsa256,rsa256 */
+        0,51,0,38, 0,36, 0,29, 0,32};  /* key_share header, x25519 */
+    static const u8 alpn[]={0,16,0,11, 0,9,8,
+                            'h','t','t','p','/','1','.','1'};
+    int hostlen=str_len(host);
+    if(hostlen<1||hostlen>512) return -1;
     int pos=0;
     out[pos++]=1;                       /* ClientHello */
     int len_pos=pos; pos+=3;
@@ -1661,43 +2067,22 @@ static int build_client_hello(const char*host,const u8 random32[32],
     mem_copy(out+pos,random32,32); pos+=32;
     out[pos++]=32;
     mem_copy(out+pos,session_id,32); pos+=32;
-    out[pos++]=0; out[pos++]=2;         /* cipher suites len */
-    out[pos++]=0x13; out[pos++]=0x03;   /* CHACHA20_POLY1305_SHA256 */
-    out[pos++]=1; out[pos++]=0;         /* compression: null */
+    mem_copy(out+pos,after_sid,sizeof after_sid);
+    pos+=sizeof after_sid;
     int ext_len_pos=pos; pos+=2;
     int ext_start=pos;
     /* server_name */
-    int hostlen=str_len(host);
-    out[pos++]=0; out[pos++]=0;
     int sn_len=2+1+2+hostlen;
+    out[pos++]=0; out[pos++]=0;
     out[pos++]=(u8)(sn_len>>8); out[pos++]=(u8)sn_len;
     out[pos++]=(u8)((sn_len-2)>>8); out[pos++]=(u8)(sn_len-2);
     out[pos++]=0;
     out[pos++]=(u8)(hostlen>>8); out[pos++]=(u8)hostlen;
     mem_copy(out+pos,host,hostlen); pos+=hostlen;
-    /* supported_versions */
-    out[pos++]=0; out[pos++]=43; out[pos++]=0; out[pos++]=3;
-    out[pos++]=2; out[pos++]=0x03; out[pos++]=0x04;
-    /* supported_groups */
-    out[pos++]=0; out[pos++]=10; out[pos++]=0; out[pos++]=4;
-    out[pos++]=0; out[pos++]=2; out[pos++]=0; out[pos++]=29;
-    /* signature_algorithms */
-    out[pos++]=0; out[pos++]=13; out[pos++]=0; out[pos++]=10;
-    out[pos++]=0; out[pos++]=8;
-    out[pos++]=0x08; out[pos++]=0x04;   /* rsa_pss_rsae_sha256 */
-    out[pos++]=0x04; out[pos++]=0x03;   /* ecdsa_secp256r1_sha256 */
-    out[pos++]=0x04; out[pos++]=0x01;   /* rsa_pkcs1_sha256 */
-    out[pos++]=0x08; out[pos++]=0x05;   /* rsa_pss_rsae_sha384 (certs) */
-    /* key_share */
-    out[pos++]=0; out[pos++]=51; out[pos++]=0; out[pos++]=38;
-    out[pos++]=0; out[pos++]=36;
-    out[pos++]=0; out[pos++]=29;
-    out[pos++]=0; out[pos++]=32;
+    mem_copy(out+pos,ext_tail,sizeof ext_tail);
+    pos+=sizeof ext_tail;
     mem_copy(out+pos,pubkey,32); pos+=32;
-    /* ALPN http/1.1 */
-    out[pos++]=0; out[pos++]=16; out[pos++]=0; out[pos++]=11;
-    out[pos++]=0; out[pos++]=9; out[pos++]=8;
-    mem_copy(out+pos,"http/1.1",8); pos+=8;
+    mem_copy(out+pos,alpn,sizeof alpn); pos+=sizeof alpn;
     int ext_len=pos-ext_start;
     out[ext_len_pos]=(u8)(ext_len>>8); out[ext_len_pos+1]=(u8)ext_len;
     int body_len=pos-4;
@@ -1706,7 +2091,7 @@ static int build_client_hello(const char*host,const u8 random32[32],
     out[len_pos+2]=(u8)body_len;
     return pos;
 }
-static void fingerprint_hex(const u8*der,int derlen,char out[65]){
+static NOINLINE void fingerprint_hex(const u8*der,int derlen,char out[65]){
     u8 h[32];
     sha256_hash(der,derlen,h);
     static const char*hexd="0123456789abcdef";
@@ -1715,6 +2100,364 @@ static void fingerprint_hex(const u8*der,int derlen,char out[65]){
         out[i*2+1]=hexd[h[i]&15];
     }
     out[64]=0;
+}
+static void transcript384_hash(struct sha512*ctx,u8 out[48]){
+    struct sha512 copy=*ctx;
+    sha384_final(&copy,out);
+}
+/* Leaf fingerprint + chain validation + explicit pin rescue, shared
+ * by TLS 1.3 and 1.2 so semantics stay identical. */
+static NOINLINE int cert_validate_pinned(struct cert_info*certs,int count,
+                                         const char*host,
+                                         const char*pin_hex,
+                                         char*fingerprint_out,
+                                         char*err,int err_max){
+    char fp[65];
+    fingerprint_hex(certs[0].der,certs[0].derlen,fp);
+    if(fingerprint_out) mem_copy(fingerprint_out,fp,65);
+    int vrc=cert_chain_validate(certs,count,host,err,err_max);
+    if(vrc==TLS_ERR_UNTRUSTED&&pin_hex&&str_len(pin_hex)==64&&
+       mem_cmp(pin_hex,fp,64)==0){
+        vrc=TLS_OK;                     /* explicit user pin */
+        set_err(err,err_max,"");
+    }
+    return vrc;
+}
+static NOINLINE void transcript12_update(struct sha256*tr256,
+                                         struct sha512*tr384,
+                                         const u8*msg,int len){
+    sha256_update(tr256,msg,len);
+    sha512_update(tr384,msg,len);
+}
+static NOINLINE void finished12_vd(int use384,const u8 master[48],
+                                   const char*label,
+                                   struct sha256*tr256,
+                                   struct sha512*tr384,u8 out[12]){
+    u8 th[48];
+    if(use384) transcript384_hash(tr384,th);
+    else transcript_hash(tr256,th);
+    prf12(use384,master,48,label,th,use384?48:32,out,12);
+}
+/* TLS 1.2 handshake continuation. ClientHello+ServerHello are already
+ * in both transcripts (cipher decides which hash the Finished PRF
+ * uses); init_flight_len bytes of already-read server flight (e.g.
+ * Certificate coalesced into the ServerHello record) sit in
+ * tls_flight. Certificate validation/pin/fingerprint semantics are
+ * identical to the TLS 1.3 path. ECDHE secp256r1/x25519 +
+ * AES-GCM only. */
+static NOINLINE int tls12_handshake(struct tls_transport*t,const char*host,
+                           const char*pin_hex,char*fingerprint_out,
+                           char*err,int err_max,
+                           const u8 client_random[32],
+                           const u8 server_random[32],int cipher,
+                           struct sha256*tr256,struct sha512*tr384,
+                           int init_flight_len){
+    int use384=(cipher==0xc030||cipher==0xc02c);
+    int key_len=use384?32:16;
+    int want_rsa=(cipher==0xc02f||cipher==0xc030);
+    struct cert_info*certs=tls_certs;
+    int cert_count=0,saw_cert=0,saw_ske=0,saw_cert_req=0,ske_group=0;
+    struct p256_point server_pt;
+    u8 server_x_pub[32];                /* x25519 ECDHE (group 29) */
+    int flight_len=init_flight_len,flight_pos=0,done=0;
+    while(!done){
+        if(flight_len-flight_pos>=4){
+            const u8*msg=tls_flight+flight_pos;
+            int bodylen=(msg[1]<<16)|(msg[2]<<8)|msg[3];
+            if(bodylen>TLS_MAX_FLIGHT-4){
+                set_err(err,err_max,"handshake message too large");
+                return TLS_ERR_PROTOCOL;
+            }
+            if(flight_len-flight_pos>=4+bodylen){
+                const u8*body=msg+4;
+                if(msg[0]==11){         /* Certificate */
+                    if(saw_cert||bodylen<3) return TLS_ERR_PROTOCOL;
+                    int listlen=(body[0]<<16)|(body[1]<<8)|body[2];
+                    if(3+listlen>bodylen) return TLS_ERR_PROTOCOL;
+                    int pos=3,list_end=3+listlen;
+                    while(pos+3<=list_end&&cert_count<4){
+                        int certlen=(body[pos]<<16)|(body[pos+1]<<8)|
+                                    body[pos+2];
+                        pos+=3;
+                        if(pos+certlen>list_end) return TLS_ERR_PROTOCOL;
+                        if(cert_parse(body+pos,certlen,
+                                      &certs[cert_count])!=0){
+                            set_err(err,err_max,
+                                    "certificate parse failed");
+                            return TLS_ERR_CERT;
+                        }
+                        cert_count++;
+                        pos+=certlen;
+                    }
+                    if(cert_count<1){
+                        set_err(err,err_max,"server sent no certificate");
+                        return TLS_ERR_CERT;
+                    }
+                    saw_cert=1;
+                    int vrc=cert_validate_pinned(certs,cert_count,host,
+                                                 pin_hex,fingerprint_out,
+                                                 err,err_max);
+                    if(vrc!=TLS_OK) return vrc;
+                    if(want_rsa&&certs[0].key_type!=1){
+                        set_err(err,err_max,
+                                "cipher/cert key mismatch");
+                        return TLS_ERR_CERT;
+                    }
+                    if(!want_rsa&&certs[0].key_type!=2){
+                        set_err(err,err_max,
+                                "cipher/cert key mismatch");
+                        return TLS_ERR_CERT;
+                    }
+                } else if(msg[0]==12){  /* ServerKeyExchange */
+                    if(!saw_cert||saw_ske||bodylen<4)
+                        return TLS_ERR_PROTOCOL;
+                    int group=(body[1]<<8)|body[2];
+                    if(body[0]!=3||(group!=23&&group!=29)){
+                        set_err(err,err_max,
+                                "unsupported ECDHE group");
+                        return TLS_ERR_PROTOCOL;
+                    }
+                    int pointlen=body[3];
+                    int want_pointlen=group==23?65:32;
+                    if(pointlen!=want_pointlen||
+                       bodylen<4+pointlen+4||
+                       (group==23&&body[4]!=0x04)){
+                        set_err(err,err_max,"bad ECDHE public point");
+                        return TLS_ERR_PROTOCOL;
+                    }
+                    int params_len=4+pointlen;
+                    int sigalg=(body[params_len]<<8)|body[params_len+1];
+                    int siglen=(body[params_len+2]<<8)|body[params_len+3];
+                    if(params_len+4+siglen!=bodylen)
+                        return TLS_ERR_PROTOCOL;
+                    const u8*sig=body+params_len+4;
+                    if(group==23){
+                        if(p256_point_from_bytes(&server_pt,body+5)!=0){
+                            set_err(err,err_max,
+                                    "ECDHE point off curve");
+                            return TLS_ERR_CRYPTO;
+                        }
+                    } else {
+                        mem_copy(server_x_pub,body+4,32);
+                    }
+                    ske_group=group;
+                    /* signed: client_random||server_random||params */
+                    struct sha256 hs; u8 hash[32];
+                    sha256_init(&hs);
+                    sha256_update(&hs,client_random,32);
+                    sha256_update(&hs,server_random,32);
+                    sha256_update(&hs,body,params_len);
+                    sha256_final(&hs,hash);
+                    int vrc=-1;
+                    if(sigalg==0x0401&&certs[0].key_type==1){
+                        vrc=rsa_pkcs1_sha256_verify(
+                            certs[0].rsa_mod,certs[0].rsa_modlen,
+                            certs[0].rsa_exp,certs[0].rsa_explen,
+                            sig,siglen,hash);
+                    } else if(sigalg==0x0804&&certs[0].key_type==1){
+                        /* OpenSSL selects RSA-PSS for TLS 1.2 SKE
+                         * when offered (it is, for TLS 1.3). */
+                        vrc=rsa_pss_sha256_verify(
+                            certs[0].rsa_mod,certs[0].rsa_modlen,
+                            certs[0].rsa_exp,certs[0].rsa_explen,
+                            sig,siglen,hash);
+                    } else if(sigalg==0x0403&&certs[0].key_type==2){
+                        struct der seq,r,s;
+                        if(der_read(sig,siglen,&seq)==0&&seq.tag==0x30&&
+                           der_read(seq.content,seq.len,&r)==0&&
+                           r.tag==0x02&&
+                           der_read(seq.content+r.total,seq.len-r.total,
+                                    &s)==0&&s.tag==0x02)
+                            vrc=ecdsa_p256_verify(certs[0].ec_point+1,
+                                                  r.content,r.len,
+                                                  s.content,s.len,hash);
+                    }
+                    if(vrc!=0){
+                        set_err(err,err_max,
+                                "SKE signature invalid");
+                        return TLS_ERR_CERT;
+                    }
+                    saw_ske=1;
+                } else if(msg[0]==13){  /* CertificateRequest */
+                    saw_cert_req=1;     /* answered with empty cert */
+                } else if(msg[0]==14){  /* ServerHelloDone */
+                    if(!saw_cert||!saw_ske||bodylen!=0){
+                        set_err(err,err_max,
+                                "early ServerHelloDone");
+                        return TLS_ERR_PROTOCOL;
+                    }
+                    done=1;
+                } else {
+                    set_err(err,err_max,
+                            "unexpected handshake message");
+                    return TLS_ERR_PROTOCOL;
+                }
+                transcript12_update(tr256,tr384,msg,bodylen+4);
+                flight_pos+=bodylen+4;
+                continue;
+            }
+        }
+        int type=read_record(t,0,NULL,NULL,NULL,1500);
+        if(type==21){
+            set_err(err,err_max,"TLS alert during handshake");
+            return TLS_ERR_PROTOCOL;
+        }
+        if(type!=22){
+            set_err(err,err_max,"expected server flight");
+            return type<0?TLS_ERR_TRANSPORT:TLS_ERR_PROTOCOL;
+        }
+        if(tls_state.plain_len>TLS_MAX_FLIGHT-flight_len){
+            set_err(err,err_max,"server flight too large");
+            return TLS_ERR_PROTOCOL;
+        }
+        mem_copy(tls_flight+flight_len,tls_state.plain,
+                 tls_state.plain_len);
+        flight_len+=tls_state.plain_len;
+    }
+    if(flight_pos!=flight_len){
+        set_err(err,err_max,"trailing handshake data");
+        return TLS_ERR_PROTOCOL;
+    }
+    /* ephemeral ECDHE key pair + shared secret (premaster = X coord
+     * for secp256r1, X25519 output for group 29) */
+    u8 priv[32],pub_point[65],shared_xy[64];
+    int pub_point_len;
+    if(ske_group==29){
+        static const u8 basepoint[32]={9};
+        rng_bytes(priv,32);
+        x25519(pub_point,priv,basepoint);
+        x25519(shared_xy,priv,server_x_pub);
+        pub_point_len=32;
+    } else {
+        u8 pub_xy[64];
+        int have_priv=0;
+        for(int attempt=0;attempt<16&&!have_priv;attempt++){
+            fe256 k; int nonzero=0;
+            rng_bytes(priv,32);
+            bn_from_bytes(priv,32,k,8);
+            for(int i=0;i<8;i++) if(k[i]) nonzero=1;
+            have_priv=nonzero&&bn_cmp(k,p256_n,8)<0;
+        }
+        if(!have_priv) return TLS_ERR_CRYPTO;
+        struct p256_point g,pub_pt,shared_pt;
+        for(int i=0;i<8;i++){
+            g.x[i]=p256_gx[i]; g.y[i]=p256_gy[i]; g.z[i]=0;
+        }
+        g.z[0]=1; g.infinity=0;
+        p256_scalar_mul(&pub_pt,priv,&g);
+        p256_scalar_mul(&shared_pt,priv,&server_pt);
+        if(p256_affine_encode(&pub_pt,pub_xy)!=0||
+           p256_affine_encode(&shared_pt,shared_xy)!=0){
+            set_err(err,err_max,
+                    "ECDHE shared secret invalid");
+            return TLS_ERR_CRYPTO;
+        }
+        pub_point[0]=0x04;
+        mem_copy(pub_point+1,pub_xy,64);
+        pub_point_len=65;
+    }
+    int premaster_zero=1;
+    for(int i=0;i<32;i++) if(shared_xy[i]) premaster_zero=0;
+    if(premaster_zero) return TLS_ERR_CRYPTO;
+    /* master secret + key block (RFC 5246 6.3, 8.1) */
+    u8 seed[64],master[48],kb[72];
+    mem_copy(seed,client_random,32);
+    mem_copy(seed+32,server_random,32);
+    prf12(use384,shared_xy,32,"master secret",seed,64,master,48);
+    mem_copy(seed,server_random,32);
+    mem_copy(seed+32,client_random,32);
+    int kb_len=2*key_len+8;             /* keys + 4-byte implicit IVs */
+    prf12(use384,master,48,"key expansion",seed,64,kb,kb_len);
+    mem_set(tls_state.client_key,0,32);
+    mem_set(tls_state.server_key,0,32);
+    mem_set(tls_state.client_iv,0,12);
+    mem_set(tls_state.server_iv,0,12);
+    mem_copy(tls_state.client_key,kb,key_len);
+    mem_copy(tls_state.server_key,kb+key_len,key_len);
+    mem_copy(tls_state.client_iv,kb+2*key_len,4);
+    mem_copy(tls_state.server_iv,kb+2*key_len+4,4);
+    tls_state.key_len=key_len;
+    tls_state.client_seq=0;
+    tls_state.server_seq=0;
+    /* client flight: [empty Certificate] ClientKeyExchange, CCS,
+     * encrypted Finished */
+    if(saw_cert_req){
+        static const u8 empty_cert[7]={11,0,0,3,0,0,0};
+        transcript12_update(tr256,tr384,empty_cert,7);
+        if(send_record_plain(t,22,empty_cert,7)!=0)
+            return TLS_ERR_TRANSPORT;
+    }
+    u8 cke[4+1+65];
+    int cke_len=4+1+pub_point_len;
+    cke[0]=16; cke[1]=0; cke[2]=0; cke[3]=(u8)(1+pub_point_len);
+    cke[4]=(u8)pub_point_len;
+    mem_copy(cke+5,pub_point,pub_point_len);
+    transcript12_update(tr256,tr384,cke,cke_len);
+    if(send_record_plain(t,22,cke,cke_len)!=0)
+        return TLS_ERR_TRANSPORT;
+    u8 verify_data[12];
+    finished12_vd(use384,master,"client finished",tr256,tr384,
+                  verify_data);
+    u8 finished_msg[16];
+    finished_msg[0]=20; finished_msg[1]=0; finished_msg[2]=0;
+    finished_msg[3]=12;
+    mem_copy(finished_msg+4,verify_data,12);
+    transcript12_update(tr256,tr384,finished_msg,16);
+    u8 ccs=1;
+    if(send_record_plain(t,20,&ccs,1)!=0) return TLS_ERR_TRANSPORT;
+    if(send_record_encrypted(22,finished_msg,16)!=0)
+        return TLS_ERR_TRANSPORT;
+    /* server ChangeCipherSpec + encrypted Finished (may be split or
+     * coalesced with a session ticket, which we ignore) */
+    int saw_ccs=0,fin_len=0;
+    u8 fin[16];
+    while(fin_len<16){
+        int type=read_record_gcm(1500);
+        if(type==20){
+            if(saw_ccs||fin_len>0||tls_state.plain_len!=1||
+               tls_state.plain[0]!=1){
+                set_err(err,err_max,"bad ChangeCipherSpec");
+                return TLS_ERR_PROTOCOL;
+            }
+            saw_ccs=1;
+            continue;
+        }
+        if(type==21){
+            set_err(err,err_max,"TLS alert during handshake");
+            return TLS_ERR_PROTOCOL;
+        }
+        if(type<0){
+            set_err(err,err_max,"failed reading server Finished");
+            return TLS_ERR_PROTOCOL;
+        }
+        if(!saw_ccs||type!=22){
+            set_err(err,err_max,"Finished before CCS");
+            return TLS_ERR_PROTOCOL;
+        }
+        int take=16-fin_len;
+        if(take>tls_state.plain_len) take=tls_state.plain_len;
+        mem_copy(fin+fin_len,tls_state.plain,take);
+        fin_len+=take;
+    }
+    if(fin[0]!=20||fin[1]!=0||fin[2]!=0||fin[3]!=12)
+        return TLS_ERR_PROTOCOL;
+    finished12_vd(use384,master,"server finished",tr256,tr384,
+                  verify_data);
+    u8 diff=0;
+    for(int i=0;i<12;i++) diff|=(u8)(verify_data[i]^fin[4+i]);
+    mem_set(priv,0,32);
+    mem_set(shared_xy,0,64);
+    mem_set(master,0,48);
+    mem_set(kb,0,sizeof kb);
+    if(diff){
+        set_err(err,err_max,"server Finished verification failed");
+        return TLS_ERR_CRYPTO;
+    }
+    tls_state.plain_len=0;
+    tls_state.plain_pos=0;
+    tls_state.established=1;
+    tls_state.eof=0;
+    return TLS_OK;
 }
 int tls_connect(struct tls_transport*t,const char*host,const char*pin_hex,
                 char*fingerprint_out,char*err,int err_max){
@@ -1729,17 +2472,40 @@ int tls_connect(struct tls_transport*t,const char*host,const char*pin_hex,
     x25519(pubkey,private_key,basepoint);
     static u8 hello[1024];
     int hello_len=build_client_hello(host,random32,session_id,pubkey,hello);
+    if(hello_len<0){
+        set_err(err,err_max,"hostname too long");
+        return TLS_ERR_PROTOCOL;
+    }
     struct sha256 transcript;
+    struct sha512 transcript384;        /* TLS 1.2 SHA384 suites */
     sha256_init(&transcript);
+    sha384_init(&transcript384);
     sha256_update(&transcript,hello,hello_len);
+    sha512_update(&transcript384,hello,hello_len);
     if(send_record_plain(t,22,hello,hello_len)!=0){
         set_err(err,err_max,"failed to send ClientHello");
         return TLS_ERR_TRANSPORT;
     }
-    /* ServerHello (may be preceded by a plaintext alert / CCS) */
-    u8 server_pub[32];
-    int got_sh=0;
-    for(int attempt=0;attempt<4&&!got_sh;attempt++){
+    /* ServerHello: accumulate handshake bytes in tls_flight so a
+     * ServerHello split across records, or a TLS 1.2 flight coalesced
+     * into the ServerHello record, both work. Bytes after the
+     * ServerHello message are handed to the TLS 1.2 branch. */
+    u8 server_pub[32],server_random[32];
+    int got_sh=0,sh_cipher=0,sh_flight_len=0,sh_bodylen=0;
+    while(!got_sh){
+        if(sh_flight_len>=4){
+            if(tls_flight[0]!=2){
+                set_err(err,err_max,"expected ServerHello");
+                return TLS_ERR_PROTOCOL;
+            }
+            sh_bodylen=(tls_flight[1]<<16)|(tls_flight[2]<<8)|
+                       tls_flight[3];
+            if(sh_bodylen>TLS_MAX_FLIGHT-4){
+                set_err(err,err_max,"ServerHello too large");
+                return TLS_ERR_PROTOCOL;
+            }
+            if(sh_flight_len>=4+sh_bodylen) break;
+        }
         int type=read_record(t,0,NULL,NULL,NULL,1500);
         if(type<0){
             set_err(err,err_max,"no ServerHello from peer");
@@ -1749,64 +2515,107 @@ int tls_connect(struct tls_transport*t,const char*host,const char*pin_hex,
             set_err(err,err_max,"TLS alert during handshake");
             return TLS_ERR_PROTOCOL;
         }
-        if(type!=22) continue;
-        const u8*msg=tls_state.plain;
-        int msglen=tls_state.plain_len;
-        if(msglen<4||msg[0]!=2){
-            set_err(err,err_max,"expected ServerHello");
+        if(type!=22) continue;          /* compat ChangeCipherSpec */
+        if(tls_state.plain_len>TLS_MAX_FLIGHT-sh_flight_len){
+            set_err(err,err_max,"ServerHello too large");
             return TLS_ERR_PROTOCOL;
         }
-        int bodylen=(msg[1]<<16)|(msg[2]<<8)|msg[3];
-        if(bodylen+4>msglen){
-            set_err(err,err_max,"truncated ServerHello");
-            return TLS_ERR_PROTOCOL;
-        }
+        mem_copy(tls_flight+sh_flight_len,tls_state.plain,
+                 tls_state.plain_len);
+        sh_flight_len+=tls_state.plain_len;
+    }
+    {
+        const u8*msg=tls_flight;
+        int bodylen=sh_bodylen;
         sha256_update(&transcript,msg,bodylen+4);
+        sha512_update(&transcript384,msg,bodylen+4);
         const u8*p=msg+4;
         const u8*end=msg+4+bodylen;
         if(p+2+32+1>end) return TLS_ERR_PROTOCOL;
-        p+=2;
-        static const u8 hrr_magic[32]={
-            0xcf,0x21,0xad,0x74,0xe5,0x9a,0x61,0x11,0xbe,0x1d,0x8c,0x02,
-            0x1e,0x65,0xb8,0x91,0xc2,0xa2,0x11,0x16,0x7a,0xbb,0x8c,0x5e,
-            0x07,0x9e,0x09,0xe2,0xc8,0xa8,0x33,0x9c};
-        if(mem_cmp(p,hrr_magic,32)==0){
-            set_err(err,err_max,"HelloRetryRequest not supported");
+        int legacy_version=(p[0]<<8)|p[1]; p+=2;
+        if(legacy_version!=0x0303){
+            /* rejects TLS <1.2 (and anything else unexpected) */
+            set_err(err,err_max,"unsupported TLS version");
             return TLS_ERR_PROTOCOL;
         }
-        p+=32;
+        mem_copy(server_random,p,32); p+=32;
         int sidlen=*p++;
+        if(sidlen>32||p+sidlen+2+1>end) return TLS_ERR_PROTOCOL;
         p+=sidlen;
-        if(p+2+1+2>end) return TLS_ERR_PROTOCOL;
-        int cipher=(p[0]<<8)|p[1]; p+=2;
-        if(cipher!=0x1303){
-            set_err(err,err_max,"server chose unsupported cipher suite");
+        sh_cipher=(p[0]<<8)|p[1]; p+=2;
+        if(*p++!=0){
+            set_err(err,err_max,"compression not supported");
             return TLS_ERR_PROTOCOL;
         }
-        p++;                            /* compression */
-        int extlen=(p[0]<<8)|p[1]; p+=2;
-        const u8*ext_end=p+extlen;
-        if(ext_end>end) return TLS_ERR_PROTOCOL;
-        int found_key=0;
-        while(p+4<=ext_end){
-            int etype=(p[0]<<8)|p[1];
-            int elen=(p[2]<<8)|p[3];
-            p+=4;
-            if(p+elen>ext_end) return TLS_ERR_PROTOCOL;
-            if(etype==51&&elen>=4){
-                int group=(p[0]<<8)|p[1];
-                int klen=(p[2]<<8)|p[3];
-                if(group!=29||klen!=32||elen<4+32){
-                    set_err(err,err_max,"unsupported key share group");
-                    return TLS_ERR_PROTOCOL;
+        int ext_version=0,found_key=0;
+        if(p<end){
+            if(p+2>end) return TLS_ERR_PROTOCOL;
+            int extlen=(p[0]<<8)|p[1]; p+=2;
+            const u8*ext_end=p+extlen;
+            if(ext_end>end) return TLS_ERR_PROTOCOL;
+            while(p+4<=ext_end){
+                int etype=(p[0]<<8)|p[1];
+                int elen=(p[2]<<8)|p[3];
+                p+=4;
+                if(p+elen>ext_end) return TLS_ERR_PROTOCOL;
+                if(etype==43){          /* supported_versions */
+                    if(elen!=2) return TLS_ERR_PROTOCOL;
+                    ext_version=(p[0]<<8)|p[1];
+                } else if(etype==51&&elen>=4){  /* key_share (1.3) */
+                    int group=(p[0]<<8)|p[1];
+                    int klen=(p[2]<<8)|p[3];
+                    if(group==29&&klen==32&&elen>=4+32){
+                        mem_copy(server_pub,p+4,32);
+                        found_key=1;
+                    } else found_key=-1;
                 }
-                mem_copy(server_pub,p+4,32);
-                found_key=1;
+                p+=elen;
             }
-            p+=elen;
+            if(p!=ext_end) return TLS_ERR_PROTOCOL;
         }
-        if(!found_key){
-            set_err(err,err_max,"ServerHello missing key share");
+        if(ext_version==0x0304){
+            tls_state.version=0x0304;
+            static const u8 hrr_magic[32]={
+                0xcf,0x21,0xad,0x74,0xe5,0x9a,0x61,0x11,0xbe,0x1d,0x8c,
+                0x02,0x1e,0x65,0xb8,0x91,0xc2,0xa2,0x11,0x16,0x7a,0xbb,
+                0x8c,0x5e,0x07,0x9e,0x09,0xe2,0xc8,0xa8,0x33,0x9c};
+            if(mem_cmp(server_random,hrr_magic,32)==0){
+                set_err(err,err_max,"HelloRetryRequest not supported");
+                return TLS_ERR_PROTOCOL;
+            }
+            if(sh_cipher!=0x1303){
+                set_err(err,err_max,
+                        "unsupported cipher suite");
+                return TLS_ERR_PROTOCOL;
+            }
+            if(found_key!=1){
+                set_err(err,err_max,
+                        "bad key share");
+                return TLS_ERR_PROTOCOL;
+            }
+        } else if(ext_version==0||ext_version==0x0303){
+            /* No supported_versions (or explicit 1.2): TLS 1.2 branch.
+             * Only the four ECDHE+AES-GCM suites we offered; anything
+             * else (CBC, RSA key exchange, ...) is rejected. The
+             * RFC 8446 downgrade sentinel is deliberately not treated
+             * as fatal: negotiating 1.2 with a 1.3-capable server is
+             * the supported fallback here, <1.2 is rejected above. */
+            if(sh_cipher!=0xc02f&&sh_cipher!=0xc02b&&
+               sh_cipher!=0xc030&&sh_cipher!=0xc02c){
+                set_err(err,err_max,
+                        "unsupported cipher suite");
+                return TLS_ERR_PROTOCOL;
+            }
+            tls_state.version=0x0303;
+            int leftover=sh_flight_len-(bodylen+4);
+            if(leftover>0)
+                mem_copy(tls_flight,tls_flight+bodylen+4,leftover);
+            return tls12_handshake(t,host,pin_hex,fingerprint_out,err,
+                                   err_max,random32,server_random,
+                                   sh_cipher,&transcript,&transcript384,
+                                   leftover);
+        } else {
+            set_err(err,err_max,"unsupported TLS version");
             return TLS_ERR_PROTOCOL;
         }
         got_sh=1;
@@ -1837,7 +2646,7 @@ int tls_connect(struct tls_transport*t,const char*host,const char*pin_hex,
     traffic_keys(client_hs_secret,hs_client_key,hs_client_iv);
     traffic_keys(server_hs_secret,hs_server_key,hs_server_iv);
     /* server flight */
-    static struct cert_info certs[4];
+    struct cert_info*certs=tls_certs;
     int cert_count=0;
     int saw_cert=0,saw_verify=0,saw_finished=0;
     int flight_len=0,flight_pos=0;
@@ -1927,14 +2736,8 @@ int tls_connect(struct tls_transport*t,const char*host,const char*pin_hex,
                 return TLS_ERR_CERT;
             }
             saw_cert=1;
-            if(fingerprint_out)
-                fingerprint_hex(certs[0].der,certs[0].derlen,
-                                fingerprint_out);
-            int vrc=cert_chain_validate(certs,cert_count,host,err,err_max);
-            if(vrc==TLS_ERR_UNTRUSTED&&pin_hex&&fingerprint_out&&
-               mem_cmp(pin_hex,fingerprint_out,64)==0){
-                vrc=TLS_OK;             /* explicit user pin */
-            }
+            int vrc=cert_validate_pinned(certs,cert_count,host,pin_hex,
+                                         fingerprint_out,err,err_max);
             if(vrc!=TLS_OK) return vrc;
         } else if(msg_type==15){
             if(!saw_cert||bodylen<4) return TLS_ERR_PROTOCOL;
@@ -2059,9 +2862,11 @@ int tls_read(tls_u8*buf,int max,int timeout_ticks){
             return take;
         }
         if(tls_state.eof) return 0;
-        int type=read_record(tls_state.t,1,tls_state.server_key,
-                             tls_state.server_iv,&tls_state.server_seq,
-                             timeout_ticks);
+        int type=tls_state.version==0x0303
+            ?read_record_gcm(timeout_ticks)
+            :read_record(tls_state.t,1,tls_state.server_key,
+                         tls_state.server_iv,&tls_state.server_seq,
+                         timeout_ticks);
         if(type<0){
             tls_state.eof=1;
             return tls_state.plain_len>0?0:-1;
@@ -2071,10 +2876,23 @@ int tls_read(tls_u8*buf,int max,int timeout_ticks){
             tls_state.eof=1;
             return 0;                   /* close_notify / alert */
         }
-        if(type==22){                   /* NewSessionTicket etc. */
+        if(type==22){
+            if(tls_state.version==0x0303){
+                /* Renegotiation (HelloRequest) not supported:
+                 * treat as graceful EOF, never renegotiate. */
+                tls_state.eof=1;
+                tls_state.plain_len=0;
+                tls_state.plain_pos=0;
+                return 0;
+            }
+            /* TLS 1.3 NewSessionTicket etc. */
             tls_state.plain_len=0;
             tls_state.plain_pos=0;
             continue;
+        }
+        if(type==20){                   /* stray ChangeCipherSpec */
+            tls_state.eof=1;
+            return 0;
         }
         tls_state.eof=1;
         return -1;

@@ -91,14 +91,14 @@ int acpi_init(void) {
     memcpy(acpi_oem, rsdp + 9, 6);
     acpi_oem[6] = 0;
     u32 rsdt_addr = rd32(rsdp + 16);
-    if (!rsdt_addr) return -1;
+    if (!rsdt_addr || rsdt_addr >= (1u<<30)) return -1;
     const u8 *rsdt = (const u8 *)rsdt_addr;
     if (memcmp(rsdt, "RSDT", 4)) return -1;
     u32 len = rd32(rsdt + 4);
     if (len < 36 || len > 65536) return -1;
     for (u32 off = 36; off + 4 <= len; off += 4) {
         const u8 *table = (const u8 *)rd32(rsdt + off);
-        if (!table) continue;
+        if (!table || (u32)table >= (1u<<30)) continue;
         if (!memcmp(table, "FACP", 4)) {
             parse_fadt(table, rd32(table + 4));
             acpi_found = 1;

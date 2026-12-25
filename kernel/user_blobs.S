@@ -35,4 +35,16 @@ user_net_service_start:
     .incbin "build/net_service.ubin"
 user_net_service_end:
 
+    .balign 16
+    .globl user_llm_service_start, user_llm_service_end
+user_llm_service_start:
+    .incbin "build/llm_service.ubin"
+user_llm_service_end:
+
+    .balign 16
+    .globl user_embed_service_start, user_embed_service_end
+user_embed_service_start:
+    .incbin "build/embed_service.ubin"
+user_embed_service_end:
+
     .section .note.GNU-stack,"",@progbits

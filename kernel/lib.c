@@ -110,6 +110,9 @@ int vsnprintf(char*buf,size_t size,const char*fmt,va_list ap){
             else break;
         }
         while(isdigit((u8)*f)) width=width*10+(*f++-'0');
+        int prec=-1;
+        if(*f=='.'){ f++; prec=0;
+            while(isdigit((u8)*f)) prec=prec*10+(*f++-'0'); }
         switch(*f){
             case 'd': case 'i': { i32 v=va_arg(ap,i32);
                 ob_num(&o, v<0?(u32)(-v):(u32)v,10,0,width,zero,v<0,left); break; }
@@ -120,8 +123,9 @@ int vsnprintf(char*buf,size_t size,const char*fmt,va_list ap){
             case 's': { const char*s=va_arg(ap,const char*);
                 if(!s) s="(null)";
                 int len=(int)strlen(s);
+                if(prec>=0&&len>prec) len=prec;
                 if(!left) for(int i=len;i<width;i++) ob_putc(&o,' ');
-                ob_puts(&o,s);
+                for(int i=0;i<len;i++) ob_putc(&o,s[i]);
                 if(left) for(int i=len;i<width;i++) ob_putc(&o,' ');
                 break; }
             case 'c': ob_putc(&o,(char)va_arg(ap,int)); break;

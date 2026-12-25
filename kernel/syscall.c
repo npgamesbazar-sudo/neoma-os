@@ -122,9 +122,12 @@ u32 syscall_entry(u32 esp){
         }
         case SYS_IPC_SEND: {
             if(!cap_check(principal,RIGHT_IPC,"ipc send")){ result=-3; break; }
-            /* app IPC cap 128; the net service cell returns socket
-             * data in larger internal messages */
-            if(c>128&&principal!=PR_NET){ result=-7; break; }
+            /* app IPC cap 128; kernel-spawned service cells (net,
+             * ai/llm/embed) return socket data / embedding vectors
+             * in larger internal messages. Apps stay capped. */
+            if(c>128&&principal!=PR_NET&&principal!=PR_AI&&principal!=PR_RENDERER){
+                result=-7; break;
+            }
             if(c>IPC_MAX_MSG){ result=-7; break; }
             if(a>=(u32)MAX_TASKS){ result=-2; break; }
             struct task*dst=&tasks[a];

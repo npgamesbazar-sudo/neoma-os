@@ -14,7 +14,7 @@
 #include "kernel.h"
 
 /* ---------------- principals & capabilities ---------------- */
-static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox","net-service"};
+static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox","net-service","renderer"};
 const char *principal_name(int p){
     return (p>=0&&p<PR_COUNT)?pr_names[p]:"?";
 }
@@ -34,6 +34,7 @@ void caps_init(void){
     cap_rights[PR_AI]=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
     cap_rights[PR_APP]=RIGHT_READ;
     cap_rights[PR_NET]=RIGHT_NET|RIGHT_IPC;
+    cap_rights[PR_RENDERER]=RIGHT_IPC; /* JS renderer cells: IPC to broker only */
 }
 static void purge_expired(int p){
     for(int i=0;i<RIGHT_BITS;i++){
@@ -211,8 +212,13 @@ int obj_search(const char*query,int*out_idx,int max_out){
     return found;
 }
 
-/* ---------------- persistence (reserved disk region) ---------------- */
-#define PERSIST_LBA 4096
+/* ---------------- persistence (reserved disk region) ----------------
+ * Store v2 layout: model store LBA 2048..8191 (3 MiB), object store
+ * at LBA 8192. Pre-1.3 disks kept objects at LBA 4096; objects_init
+ * detects that layout, loads it, and migrates by syncing to the new
+ * location - user objects are never silently dropped. */
+#define PERSIST_LBA 8192
+#define PERSIST_LBA_OLD 4096
 struct store_header { u32 magic, version, count, checksum; };
 #define STORE_MAGIC 0x4F454F4Eu   /* 'NOEO' */
 
@@ -236,17 +242,17 @@ int obj_sync(void){
     if(rc==0){ store_dirty=0; audit_log(PR_USER,"sync object store",1); }
     return rc;
 }
-static int obj_load(void){
+static int obj_load_from(u32 lba){
     if(!ata_sectors()) return -1;
     u8 sector[512];
-    if(ata_read(PERSIST_LBA,1,sector)!=0) return -1;
+    if(ata_read(lba,1,sector)!=0) return -1;
     struct store_header*h=(struct store_header*)sector;
     if(h->magic!=STORE_MAGIC||h->version!=1||h->count>MAX_OBJECTS) return -1;
     u32 payload=h->count*sizeof(struct object);
     u32 sectors=(sizeof *h+payload+511)/512;
     u8 *buf=kmalloc(sectors*512);
     if(!buf) return -1;
-    if(ata_read(PERSIST_LBA,(u8)sectors,buf)!=0){ kfree(buf); return -1; }
+    if(ata_read(lba,(u8)sectors,buf)!=0){ kfree(buf); return -1; }
     struct store_header*h2=(struct store_header*)buf;
     struct object*src=(struct object*)(buf+sizeof *h2);
     if(fnv1a(src,payload)!=h2->checksum){ kfree(buf); return -1; }
@@ -298,7 +304,16 @@ static void seed_objects(void){
     store_dirty=1;
 }
 void objects_init(void){
-    if(obj_load()==0){ store_status=1; return; }
+    if(obj_load_from(PERSIST_LBA)==0){ store_status=1; return; }
+    if(obj_load_from(PERSIST_LBA_OLD)==0){
+        /* pre-v2 layout: migrate objects to LBA 8192, verified by
+         * the checksum already checked during load */
+        store_status=1;
+        store_dirty=1;
+        if(obj_sync()==0)
+            audit_log(PR_KERNEL,"object store migrated to v2 layout",1);
+        return;
+    }
     seed_objects();
     store_status=0;
     if(ata_sectors() && obj_sync()==0) store_status=2;

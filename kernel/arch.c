@@ -371,6 +371,11 @@ u32 exception_entry(u32 esp,u32 int_no,u32 err){
      * address space (or executing a privileged instruction). Kill only
      * that cell; the kernel and every other cell carry on. */
     if((cs&3)==3 && current_task && current_task->is_user){
+        /* demand paging: first touch inside the cell's reserved
+         * region materializes a zero page (quota-bounded) and the
+         * faulting instruction simply resumes */
+        if(int_no==14 && cell_demand_fault(current_task,read_cr2(),err))
+            return esp;
         struct task *t=current_task;
         task_set_dead(t);
         console_unlock_force();
@@ -398,7 +403,7 @@ u32 exception_entry(u32 esp,u32 int_no,u32 err){
 }
 
 /* ---------------- physical memory ---------------- */
-#define MAX_FRAMES (512*1024/4)    /* manage up to 512 MiB */
+#define MAX_FRAMES (1024*1024/4)   /* manage up to 1 GiB (32-bit VA: identity map 0..1GiB, cell window above) */
 static u8 frame_bitmap[MAX_FRAMES/8];
 static u32 total_frames, used_frames, alloc_hint;
 #define HEAP_BASE 0x01000000u       /* 16 MiB */
@@ -435,7 +440,7 @@ void pmm_init(struct boot_info*bi){
     for(u32 p=0x100000;p<(u32)&kernel_end;p+=0x1000) frame_mark(p,1);
     for(u32 p=HEAP_BASE;p<HEAP_BASE+HEAP_SIZE;p+=0x1000) frame_mark(p,1);
     if(bi->lfb) for(u32 p=bi->lfb&~0xFFFu;p<bi->lfb+bi->pitch*bi->height;p+=0x1000)
-        if(p<512u*1024*1024) frame_mark(p,1);
+        if(p<(1u<<30)) frame_mark(p,1);
     alloc_hint=256;                                  /* start search at 1 MiB */
 }
 u32 frame_alloc(void){
@@ -462,15 +467,30 @@ void pmm_stats(u32*total_kb,u32*used_kb){
  * v0 is enforced by capabilities at the object/API layer, not yet by MMU. */
 static u32 page_dir[1024] __attribute__((aligned(4096)));
 void paging_map_mmio(u32 phys){
-    page_dir[phys>>22]=(phys&0xFFC00000u)|0x83;     /* present, rw, 4MiB page */
+    u32 idx=phys>>22;
+    if(idx>=256&&idx<512) return;   /* user window: never identity-map */
+    page_dir[idx]=(phys&0xFFC00000u)|0x83;     /* present, rw, 4MiB page */
     for(int i=0;i<MAX_TASKS;i++)
         if(tasks[i].is_user && tasks[i].as.pd_phys)
-            ((u32*)tasks[i].as.pd_phys)[phys>>22]=(phys&0xFFC00000u)|0x83;
+            ((u32*)tasks[i].as.pd_phys)[idx]=(phys&0xFFC00000u)|0x83;
     u32 cr3; __asm__ volatile("mov %%cr3,%0":"=r"(cr3));
     __asm__ volatile("mov %0,%%cr3"::"r"(cr3):"memory");   /* flush TLB */
 }
 void paging_init(struct boot_info*bi){
-    for(int i=0;i<64;i++) page_dir[i]=((u32)i<<22)|0x83;    /* 0..256 MiB */
+    /* Identity-map all RAM (ACPI tables live near the top of RAM;
+     * mapping only 256 MiB faulted on >256 MiB machines). Cap at
+     * 1 GiB; supervisor-only, cell PDs clone this directory. */
+    u32 top=256u<<20;
+    if(bi&&bi->mem_map_addr){
+        struct e820_entry*e=(struct e820_entry*)bi->mem_map_addr;
+        for(u32 i=0;i<bi->mem_map_count&&i<64;i++){
+            if(e[i].base_hi||e[i].len_hi) continue;
+            u32 end=e[i].base_lo+e[i].len_lo;
+            if(end>top) top=end;
+        }
+    }
+    if(top>(1u<<30)) top=1u<<30;
+    for(u32 i=0;i<(top>>22);i++) page_dir[i]=(i<<22)|0x83;
     if(bi->lfb) page_dir[bi->lfb>>22]=(bi->lfb&0xFFC00000u)|0x83;
     u32 cr4; __asm__ volatile("mov %%cr4,%0":"=r"(cr4));
     cr4|=0x10;                                               /* PSE */
@@ -527,99 +547,189 @@ void gdt_init(void){
     /* CS keeps its cached descriptor: entry 1 is identical to stage 2's. */
 }
 
-/* ---------------- per-cell address spaces ---------------- */
+/* ---------------- per-cell address spaces ----------------
+ * v1.4: window VA 0x40000000..0x7FFFFFFF (PDEs 256..511), page tables
+ * allocated as regions are mapped, owned frames in a dynamic list.
+ * Shared weight pages are mapped RO and stay owned by the pack cache.
+ * The demand region is reserved VA; cell_demand_fault() supplies
+ * zero pages on first touch up to the cell's quota. */
 u32 kernel_pd_phys(void){ return (u32)page_dir; }
 
 static int as_add_frame(struct cell_as*as,u32 phys){
-    if(as->frame_count>=1024) return -1;
+    if(as->frame_count>=as->frame_cap){
+        int ncap=as->frame_cap?as->frame_cap*2:128;
+        u32*nf=kmalloc((u32)ncap*4);
+        if(!nf) return -1;
+        if(as->frames){
+            memcpy(nf,as->frames,(u32)as->frame_count*4);
+            kfree(as->frames);
+        }
+        as->frames=nf; as->frame_cap=ncap;
+    }
     as->frames[as->frame_count++]=phys;
     return 0;
 }
+/* Map one page; allocates the page table on first use in a PDE. */
+static int as_map(struct cell_as*as,u32 va,u32 phys,u32 flags,int owned){
+    u32 idx=va>>22;
+    if(idx<256||idx>=512) return -1;
+    if(!as->pts[idx-256]){
+        u32 pt=frame_alloc();
+        if(!pt) return -1;
+        memset((void*)pt,0,4096);
+        if(as_add_frame(as,pt)!=0){ frame_free(pt); return -1; }
+        as->pts[idx-256]=pt;
+        ((u32*)as->pd_phys)[idx]=pt|0x07;    /* present, rw, user */
+    }
+    if(owned&&as_add_frame(as,phys)!=0) return -1;
+    ((u32*)as->pts[idx-256])[(va>>12)&0x3FF]=(phys&~0xFFFu)|flags;
+    return 0;
+}
+static u32 as_va_phys(struct cell_as*as,u32 va){
+    u32 idx=va>>22;
+    if(idx<256||idx>=512||!as->pts[idx-256]) return 0;
+    u32 e=((u32*)as->pts[idx-256])[(va>>12)&0x3FF];
+    if(!(e&1)) return 0;
+    return (e&~0xFFFu)|(va&0xFFF);
+}
 int cell_as_create(const u8*blob,u32 blob_len,const u8*preload,
                    u32 preload_len,u32 preload_off,struct cell_as*out){
-    return cell_as_create_ex(blob,blob_len,preload,preload_len,preload_off,
-                             USER_ARENA_SIZE,out);
+    (void)preload_off;
+    struct cell_spawn o; memset(&o,0,sizeof o);
+    o.preload=preload; o.preload_len=preload_len;
+    return cell_as_create2(blob,blob_len,&o,out);
 }
 int cell_as_create_ex(const u8*blob,u32 blob_len,const u8*preload,
                       u32 preload_len,u32 preload_off,u32 arena_size,
                       struct cell_as*out){
+    (void)preload_off;
+    struct cell_spawn o; memset(&o,0,sizeof o);
+    o.preload=preload; o.preload_len=preload_len; o.arena_size=arena_size;
+    return cell_as_create2(blob,blob_len,&o,out);
+}
+int cell_as_create2(const u8*blob,u32 blob_len,
+                    const struct cell_spawn*opts,struct cell_as*out){
     memset(out,0,sizeof *out);
     if(blob_len>USER_CODE_MAX) return -1;
+    u32 arena_size=opts->arena_size?opts->arena_size:USER_ARENA_SIZE;
     if(arena_size<USER_ARENA_SIZE) arena_size=USER_ARENA_SIZE;
     arena_size=(arena_size+4095)&~4095u;
-    if(USER_ARENA+arena_size+0x1000+0x4000>USER_BASE+0x400000u) return -1;
+    if(opts->preload_len>arena_size) return -1;
+    u32 stack_size=opts->stack_size?opts->stack_size:0x4000;
+    stack_size=(stack_size+4095)&~4095u;
+    if(stack_size>4*1024*1024) return -1;
+    if(USER_ARENA+arena_size+0x1000+stack_size>USER_SHARED_VA) return -1;
     out->arena_size=arena_size;
-    out->stack_top=USER_ARENA+arena_size+0x1000+0x4000;
-    u32 pd=frame_alloc(), pt=frame_alloc();
-    if(!pd||!pt){ if(pd) frame_free(pd); if(pt) frame_free(pt); return -1; }
-    as_add_frame(out,pd);
-    as_add_frame(out,pt);
+    out->stack_top=USER_ARENA+arena_size+0x1000+stack_size;
+    out->window_top=out->stack_top;
+    out->pts=kcalloc(256*4);
+    if(!out->pts) return -1;
+    u32 pd=frame_alloc();
+    if(!pd){ kfree(out->pts); out->pts=NULL; return -1; }
     out->pd_phys=pd;
-    out->pt_phys=pt;
-    /* kernel mappings shared, supervisor-only; private window user-accessible */
+    if(as_add_frame(out,pd)!=0){ cell_as_destroy(out); return -1; }
+    /* kernel mappings shared, supervisor-only; user window starts empty */
     memcpy((void*)pd,page_dir,4096);
-    memset((void*)pt,0,4096);
-    ((u32*)pd)[USER_BASE>>22]=pt|0x07;       /* present, rw, user */
-    u32 *pte=(u32*)pt;
+    for(int i=256;i<512;i++) ((u32*)pd)[i]=0;
     /* code pages: read-only (execute is implicit on x86 without NX) */
     u32 code_pages=(blob_len+4095)/4096;
     if(code_pages==0) code_pages=1;
     for(u32 i=0;i<code_pages;i++){
         u32 f=frame_alloc();
         if(!f){ cell_as_destroy(out); return -1; }
-        as_add_frame(out,f);
         memset((void*)f,0,4096);
         u32 chunk=blob_len-i*4096;
         if(chunk>4096) chunk=4096;
         memcpy((void*)f,blob+i*4096,chunk);
-        pte[i]=f|0x05;                       /* present, user, read-only */
+        if(as_map(out,USER_BASE+i*4096,f,0x05,1)!=0){
+            frame_free(f); cell_as_destroy(out); return -1;
+        }
     }
-    /* arena pages, then a guard page, then stack pages */
-    u32 arena_idx=(USER_ARENA-USER_BASE)/4096;
-    u32 arena_pages=arena_size/4096;
-    static u32 arena_frames[1024];
-    for(u32 i=0;i<arena_pages;i++){
+    /* arena pages (eager), then a guard page, then stack pages */
+    for(u32 off=0;off<arena_size;off+=4096){
         u32 f=frame_alloc();
         if(!f){ cell_as_destroy(out); return -1; }
-        as_add_frame(out,f);
-        arena_frames[i]=f;
         memset((void*)f,0,4096);
-        pte[arena_idx+i]=f|0x07;
+        if(as_map(out,USER_ARENA+off,f,0x07,1)!=0){
+            frame_free(f); cell_as_destroy(out); return -1;
+        }
     }
-    /* optional preload (e.g. WASM launch config + module) into the arena */
-    if(preload && preload_len){
-        if(preload_off+preload_len>arena_size){
+    if(opts->preload&&opts->preload_len){
+        for(u32 i=0;i<opts->preload_len;i++){
+            u32 phys=as_va_phys(out,USER_ARENA+i);
+            if(!phys){ cell_as_destroy(out); return -1; }
+            *(u8*)phys=opts->preload[i];
+        }
+    }
+    for(u32 i=0;i<stack_size/4096;i++){
+        u32 f=frame_alloc();
+        if(!f){ cell_as_destroy(out); return -1; }
+        memset((void*)f,0,4096);
+        if(as_map(out,out->stack_top-stack_size+i*4096,f,0x07,1)!=0){
+            frame_free(f); cell_as_destroy(out); return -1;
+        }
+    }
+    /* shared read-only weight pages (owned by the pack cache) */
+    if(opts->shared_count){
+        u32 va=opts->shared_va?opts->shared_va:USER_SHARED_VA;
+        if(va<USER_BASE||va+(u64)opts->shared_count*4096>USER_WINDOW_TOP){
             cell_as_destroy(out); return -1;
         }
-        for(u32 i=0;i<preload_len;i++){
-            u32 off=preload_off+i;
-            ((u8*)arena_frames[off/4096])[off%4096]=preload[i];
-        }
+        for(u32 i=0;i<opts->shared_count;i++)
+            if(as_map(out,va+i*4096,opts->shared_frames[i],0x05,0)!=0){
+                cell_as_destroy(out); return -1;
+            }
+        out->shared_base=va;
+        out->shared_size=opts->shared_count*4096;
+        if(va+out->shared_size>out->window_top)
+            out->window_top=va+out->shared_size;
     }
-    u32 stack_base=out->stack_top-0x4000;
-    u32 stack_idx=(stack_base-USER_BASE)/4096;
-    for(int i=0;i<4;i++){
-        u32 f=frame_alloc();
-        if(!f){ cell_as_destroy(out); return -1; }
-        as_add_frame(out,f);
-        memset((void*)f,0,4096);
-        pte[stack_idx+i]=f|0x07;
+    /* demand region: reserved VA only, pages supplied on fault */
+    if(opts->demand_size){
+        u32 va=opts->demand_va?opts->demand_va:USER_DEMAND_VA;
+        u32 size=(opts->demand_size+4095)&~4095u;
+        if(va<USER_BASE||va+(u64)size>USER_WINDOW_TOP){
+            cell_as_destroy(out); return -1;
+        }
+        out->demand_base=va;
+        out->demand_top=va+size;
+        out->demand_cap=opts->demand_cap?opts->demand_cap:size;
+        if(out->demand_top>out->window_top)
+            out->window_top=out->demand_top;
     }
     return 0;
 }
+int cell_demand_fault(struct task*t,u32 va,u32 err){
+    if(!t||!t->is_user) return 0;
+    if(err&1) return 0;                    /* protection fault, not absent */
+    struct cell_as*as=&t->as;
+    if(va<as->demand_base||va>=as->demand_top) return 0;
+    if(as->demand_used+4096>as->demand_cap) return 0;   /* quota exhausted */
+    u32 page=va&~0xFFFu;
+    if(as_va_phys(as,page)) return 0;
+    u32 f=frame_alloc();
+    if(!f) return 0;
+    memset((void*)f,0,4096);
+    if(as_map(as,page,f,0x07,1)!=0){ frame_free(f); return 0; }
+    as->demand_used+=4096;
+    return 1;
+}
 void cell_as_destroy(struct cell_as*as){
     for(int i=0;i<as->frame_count;i++) frame_free(as->frames[i]);
+    if(as->frames) kfree(as->frames);
+    if(as->pts) kfree(as->pts);
     memset(as,0,sizeof *as);
 }
-/* Translate a user VA through the cell's own page table; 0 if not a
+/* Translate a user VA through the cell's own page tables; 0 if not a
  * present user page (with write permission when required). The kernel
  * dereferences the physical identity address, so this is safe under any CR3
  * and never follows a pointer the cell should not have. */
 static u32 user_va_to_phys(struct task*t,u32 va,int write){
     if(!t||!t->is_user) return 0;
-    if(va<USER_BASE||va>=USER_BASE+0x400000u) return 0;
-    u32 *pte=(u32*)t->as.pt_phys;
-    u32 entry=pte[(va>>12)&0x3FF];
+    if(va<USER_BASE||va>=t->as.window_top) return 0;
+    u32 idx=va>>22;
+    if(idx<256||idx>=512||!t->as.pts[idx-256]) return 0;
+    u32 entry=((u32*)t->as.pts[idx-256])[(va>>12)&0x3FF];
     if(!(entry&1)||!(entry&4)) return 0;
     if(write&&!(entry&2)) return 0;
     return (entry&~0xFFFu)|(va&0xFFF);

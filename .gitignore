@@ -15,3 +15,9 @@ __pycache__/
 
 # Release tarballs: attach to GitHub Releases, not git history
 noema-os-*.tar.gz
+# open-model packs/weights: never commit (docs/MODELS.md provenance)
+*.noempack
+*.gguf
+*.safetensors
+noema-ai.img
+packs/

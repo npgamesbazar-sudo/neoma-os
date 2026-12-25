@@ -1,0 +1,348 @@
+{
+ "catalogue_version": 1,
+ "generated_from": "Hugging Face API metadata at pinned revisions + locally measured files",
+ "licence_rule": "Apache-2.0 or MIT only in default catalogue",
+ "models": [
+  {
+   "manifest_version": 1,
+   "name": "smollm2-135m-instruct",
+   "task": "chat",
+   "architecture": {
+    "model_type": "llama",
+    "hidden_size": 576,
+    "intermediate_size": 1536,
+    "num_hidden_layers": 30,
+    "num_attention_heads": 9,
+    "num_key_value_heads": 3,
+    "vocab_size": 49152,
+    "tie_word_embeddings": true,
+    "rope_theta": 100000,
+    "rms_norm_eps": 1e-05,
+    "hidden_act": "silu",
+    "head_dim": 64
+   },
+   "params": 134515008,
+   "tensor_count": 272,
+   "quant_plan": {
+    "default": "Q8_0",
+    "scheme": "32-weight blocks, fp16 scale + int8 (ggml Q8_0 layout); 2D matrices quantized row-wise, norms/biases F32",
+    "matrix_params": 134479872,
+    "non_matrix_params_f32": 35136,
+    "q8_0_matrix_bytes": 142884864,
+    "q4_0_matrix_bytes_estimate": 75644928,
+    "non_matrix_f32_bytes": 140544
+   },
+   "context_tokens": 8192,
+   "disk_bytes": {
+    "source_safetensors": 269060552,
+    "tokenizer_files": 3376160,
+    "pack_q8_0_estimate": 146401568,
+    "pack_q4_0_estimate": 79161632
+   },
+   "ram_bytes": {
+    "weights_q8_0": 143025408,
+    "kv_cache_per_token_f16": 23040,
+    "kv_cache_2048_ctx": 47185920,
+    "kv_cache_max_ctx": 188743680,
+    "min_total_2048_ctx": 190211328
+   },
+   "licence": "apache-2.0",
+   "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct",
+   "source_files_url": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac",
+   "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+   "sha256": {
+    "model.safetensors": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+    "tokenizer.json": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+    "vocab.json": "82b84012e3add4d01d12ba14442026e49b8cbbaead1f79ecf3d919784f82dc79",
+    "merges.txt": "0b54e8aa4e53d5383e2e4bc635a56b43f9647f7b13832d5d9ecd8f82dac4f510",
+    "tokenizer_config.json": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df",
+    "special_tokens_map.json": "2b7379f3ae813529281a5c602bc5a11c1d4e0a99107aaa597fe936c1e813ca52",
+    "generation_config.json": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013"
+   },
+   "capabilities": [
+    "ai.chat"
+   ],
+   "upstream_files": [
+    {
+     "rfilename": ".gitattributes",
+     "size": 1519
+    },
+    {
+     "rfilename": "README.md",
+     "size": 6772
+    },
+    {
+     "rfilename": "all_results.json",
+     "size": 783
+    },
+    {
+     "rfilename": "config.json",
+     "size": 861
+    },
+    {
+     "rfilename": "eval_results.json",
+     "size": 586
+    },
+    {
+     "rfilename": "generation_config.json",
+     "size": 132
+    },
+    {
+     "rfilename": "merges.txt",
+     "size": 466391
+    },
+    {
+     "rfilename": "model.safetensors",
+     "size": 269060552
+    },
+    {
+     "rfilename": "onnx/model.onnx",
+     "size": 540345794
+    },
+    {
+     "rfilename": "onnx/model_bnb4.onnx",
+     "size": 175434623
+    },
+    {
+     "rfilename": "onnx/model_fp16.onnx",
+     "size": 270267067
+    },
+    {
+     "rfilename": "onnx/model_int8.onnx",
+     "size": 137147867
+    },
+    {
+     "rfilename": "onnx/model_q4.onnx",
+     "size": 182068553
+    },
+    {
+     "rfilename": "onnx/model_q4f16.onnx",
+     "size": 117691126
+    },
+    {
+     "rfilename": "onnx/model_quantized.onnx",
+     "size": 137147981
+    },
+    {
+     "rfilename": "onnx/model_uint8.onnx",
+     "size": 137147981
+    },
+    {
+     "rfilename": "runs/Oct31_10-14-22_ip-26-0-174-36/events.out.tfevents.1730370128.ip-26-0-174-36.3239327.0",
+     "size": 78157
+    },
+    {
+     "rfilename": "runs/Oct31_10-14-22_ip-26-0-174-36/events.out.tfevents.1730376056.ip-26-0-174-36.3239327.1",
+     "size": 828
+    },
+    {
+     "rfilename": "special_tokens_map.json",
+     "size": 655
+    },
+    {
+     "rfilename": "tokenizer.json",
+     "size": 2104556
+    },
+    {
+     "rfilename": "tokenizer_config.json",
+     "size": 3764
+    },
+    {
+     "rfilename": "train_results.json",
+     "size": 232
+    },
+    {
+     "rfilename": "trainer_state.json",
+     "size": 57225
+    },
+    {
+     "rfilename": "training_args.bin",
+     "size": 6520
+    },
+    {
+     "rfilename": "vocab.json",
+     "size": 800662
+    }
+   ]
+  },
+  {
+   "manifest_version": 1,
+   "name": "all-minilm-l6-v2",
+   "task": "embed",
+   "architecture": {
+    "model_type": "bert",
+    "hidden_size": 384,
+    "intermediate_size": 1536,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 12,
+    "vocab_size": 30522,
+    "hidden_act": "gelu",
+    "layer_norm_eps": 1e-12,
+    "pooling": "mean",
+    "embedding_dim": 384
+   },
+   "params": 22713728,
+   "tensor_count": 104,
+   "quant_plan": {
+    "default": "Q8_0",
+    "scheme": "32-weight blocks, fp16 scale + int8 (ggml Q8_0 layout); 2D matrices quantized row-wise, norms/biases F32",
+    "matrix_params": 22682624,
+    "non_matrix_params_f32": 31104,
+    "q8_0_matrix_bytes": 24100288,
+    "q4_0_matrix_bytes_estimate": 12758976,
+    "non_matrix_f32_bytes": 124416
+   },
+   "context_tokens": 512,
+   "disk_bytes": {
+    "source_safetensors": 90868376,
+    "tokenizer_files": 698809,
+    "pack_q8_0_estimate": 24923513,
+    "pack_q4_0_estimate": 13582201
+   },
+   "ram_bytes": {
+    "weights_q8_0": 24224704,
+    "note": "encoder: no KV cache; activations bounded by 512-token max sequence, small vs weights",
+    "min_total": 24224704
+   },
+   "licence": "apache-2.0",
+   "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
+   "source_files_url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+   "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+   "sha256": {
+    "model.safetensors": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db",
+    "tokenizer.json": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
+    "vocab.txt": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+    "tokenizer_config.json": "acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b",
+    "special_tokens_map.json": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+    "modules.json": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf",
+    "sentence_bert_config.json": "fc1993fde0a95c24ec6c022539d41cf6e2f7c9721e5415d6fb6897472a9cd4b7",
+    "1_Pooling/config.json": "4be450dde3b0273bb9787637cfbd28fe04a7ba6ab9d36ac48e92b11e350ffc23"
+   },
+   "capabilities": [
+    "ai.embed"
+   ],
+   "upstream_files": [
+    {
+     "rfilename": ".gitattributes",
+     "size": 1229
+    },
+    {
+     "rfilename": "1_Pooling/config.json",
+     "size": 190
+    },
+    {
+     "rfilename": "README.md",
+     "size": 10502
+    },
+    {
+     "rfilename": "config.json",
+     "size": 612
+    },
+    {
+     "rfilename": "config_sentence_transformers.json",
+     "size": 116
+    },
+    {
+     "rfilename": "data_config.json",
+     "size": 39265
+    },
+    {
+     "rfilename": "model.safetensors",
+     "size": 90868376
+    },
+    {
+     "rfilename": "modules.json",
+     "size": 349
+    },
+    {
+     "rfilename": "onnx/model.onnx",
+     "size": 90405214
+    },
+    {
+     "rfilename": "onnx/model_O1.onnx",
+     "size": 90360328
+    },
+    {
+     "rfilename": "onnx/model_O2.onnx",
+     "size": 90326566
+    },
+    {
+     "rfilename": "onnx/model_O3.onnx",
+     "size": 90326497
+    },
+    {
+     "rfilename": "onnx/model_O4.onnx",
+     "size": 45212349
+    },
+    {
+     "rfilename": "onnx/model_qint8_arm64.onnx",
+     "size": 23026053
+    },
+    {
+     "rfilename": "onnx/model_qint8_avx512.onnx",
+     "size": 23026053
+    },
+    {
+     "rfilename": "onnx/model_qint8_avx512_vnni.onnx",
+     "size": 23026053
+    },
+    {
+     "rfilename": "onnx/model_quint8_avx2.onnx",
+     "size": 23046789
+    },
+    {
+     "rfilename": "openvino/openvino_model.bin",
+     "size": 90265744
+    },
+    {
+     "rfilename": "openvino/openvino_model.xml",
+     "size": 211315
+    },
+    {
+     "rfilename": "openvino/openvino_model_qint8_quantized.bin",
+     "size": 22933664
+    },
+    {
+     "rfilename": "openvino/openvino_model_qint8_quantized.xml",
+     "size": 368006
+    },
+    {
+     "rfilename": "pytorch_model.bin",
+     "size": 90888945
+    },
+    {
+     "rfilename": "rust_model.ot",
+     "size": 90887379
+    },
+    {
+     "rfilename": "sentence_bert_config.json",
+     "size": 53
+    },
+    {
+     "rfilename": "special_tokens_map.json",
+     "size": 112
+    },
+    {
+     "rfilename": "tf_model.h5",
+     "size": 91005696
+    },
+    {
+     "rfilename": "tokenizer.json",
+     "size": 466247
+    },
+    {
+     "rfilename": "tokenizer_config.json",
+     "size": 350
+    },
+    {
+     "rfilename": "train_script.py",
+     "size": 13156
+    },
+    {
+     "rfilename": "vocab.txt",
+     "size": 231508
+    }
+   ]
+  }
+ ]
+}

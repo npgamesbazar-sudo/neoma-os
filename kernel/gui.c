@@ -1,30 +1,44 @@
-/* Noema native graphical desktop ("quiet orbit" design language).
+/* Noema native graphical desktop - v1.3 "Aurora".
+ *
+ * A professional, calm design system: semantic colour tokens (five
+ * neutral themes), a proportional anti-aliased UI font (Liberation
+ * Sans atlases in ui_font.h; monospace only in Terminal/Editor/code),
+ * harmonised drawn icons, one floating bottom dock, a slim top bar,
+ * and a clean empty desktop at boot. Content first, chrome recedes:
+ * neutral surfaces dominate, accent is reserved for the primary
+ * action, selection and focus.
  *
  * A kernel compositor + window manager on the VESA framebuffer:
- * double-buffered rendering, draggable/resizable/minimizable/maximizable
- * windows with z-order and focus, a left orbit dock, top status bar,
- * bottom window pills, desktop icons, an application launcher (native +
- * WASM apps), notifications, RTC clock, and native applications
- * (terminal, files, monitor, settings, editor, calculator, AI assistant).
+ * double-buffered rendering, draggable/resizable/minimizable/
+ * maximizable windows with z-order and focus, a launcher (native +
+ * WASM apps), notifications for meaningful events only, RTC clock,
+ * and nine native applications.
  *
- * WASM apps get windows only through the capability-gated graphical ABI
- * (RIGHT_GUI): the kernel owns every window, clips every draw command to
- * the window content, caps command counts, queues validated input events,
- * and removes windows when the owning cell dies. One app crashing cannot
- * take down the desktop or the kernel.
+ * WASM apps get windows only through the capability-gated graphical
+ * ABI (RIGHT_GUI): the kernel owns every window, clips every draw
+ * command to the window content, caps command counts, queues
+ * validated input events, and removes windows when the owning cell
+ * dies. One app crashing cannot take down the desktop or kernel.
  *
- * The terminal window is a view of the existing intent-console grid and
- * forwards keystrokes to the shell cell, so serial and GUI share one
- * session and all previous behaviour is preserved. */
+ * The terminal window is a view of the existing intent-console grid
+ * and forwards keystrokes to the shell cell, so serial and GUI share
+ * one session and all previous behaviour is preserved. */
 #include "kernel.h"
 #include "syscall.h"
 #include "font.h"
+#include "ui_font.h"
+#include "icon_atlas.h"
+#include "browser.h"
 
+/* spacing/radius tokens: 4px grid; control 6, card 8, window 12,
+ * dock 18, pill full. Content margin 20, label-to-control gap 8. */
 #define MAX_WINDOWS 12
-#define TITLE_H 30
-#define DOCK_W 64
-#define TOP_H 36
-#define TASKBAR_H 40
+#define TITLE_H 40
+#define TOP_H 32
+#define DOCK_H 64
+#define DOCK_ICON 44
+#define DOCK_GAP 8
+#define WORK_BOT ((int)scr_h-88)    /* top bar + floating dock area */
 #define MAX_DRAW_CMDS 64
 #define GUI_MAX_W 1280
 #define GUI_MAX_H 1024
@@ -38,8 +52,10 @@ static const char *app_titles[APP_COUNT]={
     "Terminal","Files","System Monitor","Settings","Text Editor",
     "Calculator","AI Assistant","Network","Browser","WASM App"
 };
+/* harmonised icon tiles: one lightness/saturation family */
 static const u32 app_colors[APP_COUNT]={
-    0x164E63,0x7C5C10,0x14532D,0x3B2F63,0x5B21B6,0x7C2D12,0x155E75,0x0F766E,0x0369A1,0x334155
+    0x3E5C76,0xC08A3E,0x4E7D5B,0x6B7280,0x5B7DB1,
+    0xB06A4A,0x6D5BD0,0x3E7D7A,0x3A6EA5,0x5A6472
 };
 
 struct draw_cmd {
@@ -65,6 +81,7 @@ struct window {
     int ai_pending_action;      /* 1 grant, 2 delete object */
     char ai_pending_arg[64];
     int settings_page;
+    int editor_dirty;
     /* WASM surface */
     struct draw_cmd cmds[MAX_DRAW_CMDS];
     int cmd_count;
@@ -78,6 +95,7 @@ static int focus_id=-1;
 static int z_counter=1;
 
 static int gui_active;
+static void draw_desktop_gui(void);
 static volatile u32 *fb;
 static u32 fb_pitch,scr_w,scr_h;
 static u32 backbuffer[GUI_MAX_W*GUI_MAX_H];
@@ -88,35 +106,140 @@ static int mouse_rem_x,mouse_rem_y;
 static int drag_id=-1,drag_mode;        /* 1 move, 2 resize */
 static int drag_off_x,drag_off_y;
 static int launcher_open;
+static int launcher_sel;
 static char launcher_query[48]; static int launcher_query_len;
 static int hover_dock=-1;
+static int selected_desktop_icon=-1;
 static u32 last_click_tick; static int last_click_id=-1;
 static int frames_drawn;
 static u32 fps_window_start; static int fps_count,fps_value;
 static u32 last_second_tick;
 
+/* ---------------- theme engine (v1.3 "Aurora") ----------------
+ * One struct re-skins the whole GUI: wallpaper gradient, panels, sunken
+ * surfaces, edges, text, accents and status colours. Every draw path
+ * reads through TH / the COL_* aliases below; no app hardcodes a surface
+ * colour any more. Persisted as theme=<name> in desktop-settings, with
+ * the pre-1.2 accent=/wallpaper= keys still honoured (accent 0..3 is a
+ * user override on top of the theme; accent=4 means "theme accent"). */
+struct theme {
+    const char *name;           /* persisted id, lowercase */
+    const char *label;          /* display name */
+    u32 bg_top,bg_bot;          /* wallpaper gradient */
+    u32 panel,panel2,sunken;    /* window / raised / inset surfaces */
+    u32 edge;                   /* borders and dividers */
+    u32 text,dim;               /* primary / secondary text */
+    u32 accent,accent2,on_accent;
+    u32 success,warn,danger;
+    u32 shadow;
+    int light;
+    u32 tile_tint;              /* app-tile family shift per theme */
+    int tile_amt;               /* 0..100 blend toward tile_tint */
+};
+static const struct theme themes[]={
+    /* Aurora: graphite-blue neutrals, calm blue accent; violet lives
+     * only in the wallpaper ring and the AI identity. */
+    {"aurora","Aurora",0x2A3348,0x171C26,0x1C212B,0x252B36,0x151922,
+     0x333B4A,0xEDF1F7,0xA7B0C0,0x4A9DFF,0x8B7CF0,0x08131F,
+     0x57B98A,0xE0B45C,0xE5736B,0x0A0D13,0,0x8B7CF0,0},
+    /* Daylight: the tone reference - white surfaces, ink text. */
+    {"daylight","Daylight",0xDCE8F5,0xEEF3FA,0xFFFFFF,0xF3F6FA,0xEDF1F7,
+     0xD4DCE8,0x17202E,0x5A6B82,0x2563EB,0x7C5CD6,0xFFFFFF,
+     0x15803D,0xB45309,0xDC2626,0x94A3B8,1,0xFFFFFF,8},
+    {"ember","Ember",0x33261E,0x1C1512,0x28221F,0x332B27,0x1E1917,
+     0x453A34,0xF3ECE6,0xB8A99E,0xE08A4C,0xC96F5A,0x241105,
+     0x8FB573,0xE0B45C,0xE5736B,0x120D0A,0,0xE08A4C,14},
+    {"forest","Forest",0x24352C,0x141D19,0x1F2723,0x28322C,0x171F1B,
+     0x37463D,0xEAF2EC,0xA9BBAE,0x4CAF7D,0x7FA85C,0x0A1F14,
+     0x57B98A,0xD9B45C,0xE5736B,0x0B120E,0,0x4CAF7D,12},
+    {"graphite","Graphite",0x262626,0x171717,0x212121,0x2B2B2B,0x191919,
+     0x3A3A3A,0xF2F2F2,0xB5B5B5,0xD8D8D8,0x9A9A9A,0x111111,
+     0xA8C3A0,0xD8C08A,0xE08A8A,0x000000,0,0x9A9A9A,22},
+    /* Papirus-inspired: flat blue-grey, blue accent, blue folders.
+     * Palette inspiration only; no pack assets copied. */
+    {"papirus","Papirus",0xCFDAE6,0xE8EEF4,0xF7F9FC,0xE9EEF4,0xE2EAF2,
+     0xC3CFDD,0x243447,0x5B6B7F,0x2568B8,0x5B8DEF,0xFFFFFF,
+     0x2E7D46,0xB45309,0xC62828,0x8FA3B8,1,0x5B8DEF,26},
+    /* Numix-inspired: charcoal surfaces, warm red-orange accent. */
+    {"numix","Numix",0x3A3230,0x211D1B,0x2D2D2D,0x383838,0x242424,
+     0x454545,0xF2EDE8,0xB8AFA6,0xF06A3B,0xE8A13A,0x2A1206,
+     0x8FB573,0xE8C05C,0xE5736B,0x100D0C,0,0xE4572E,18},
+};
+#define THEME_COUNT ((int)(sizeof themes/sizeof themes[0]))
+static int theme_idx;                   /* Aurora by default */
+#define TH (&themes[theme_idx])
+
 /* settings (persisted to the desktop-settings object on change) */
-static u32 accent_color=0x6EE7FF;
-static int accent_idx;
+static u32 accent_color=0x4A9DFF;
+static int accent_idx=4;                /* 0..3 override, 4 = theme accent */
 static int wallpaper_style;             /* 0 orbit, 1 grid, 2 plain */
 static int mouse_speed=2;               /* 1..4 -> 0.5x..2x */
 static int icons_visible=1;
 static int seconds_visible=1;
-static const u32 accent_choices[4]={0x6EE7FF,0xA78BFA,0xFFC978,0x7EE2A8};
-static const char *accent_names[4]={"cyan","violet","amber","green"};
+static const u32 accent_choices[4]={0x4A9DFF,0x8B7CF0,0xE0A458,0x57B98A};
+static const char *accent_names[4]={"blue","violet","amber","green"};
 
-#define COL_BG_TOP 0x0B1026
-#define COL_BG_BOT 0x05070F
-#define COL_PANEL  0x10172E
-#define COL_PANEL2 0x161F42
-#define COL_EDGE   0x2B3766
-#define COL_TEXT   0xE6E9F5
-#define COL_DIM    0x8A93B2
-#define COL_WHITE  0xFFFFFF
-#define COL_RED    0xFF7A90
-#define COL_AMBER  0xFFC978
-#define COL_GREEN  0x7EE2A8
-#define COL_VIOLET 0xA78BFA
+#define COL_BG_TOP (TH->bg_top)
+#define COL_BG_BOT (TH->bg_bot)
+#define COL_PANEL  (TH->panel)
+#define COL_PANEL2 (TH->panel2)
+#define COL_SUNKEN (TH->sunken)
+#define COL_EDGE   (TH->edge)
+#define COL_TEXT   (TH->text)
+#define COL_DIM    (TH->dim)
+#define COL_WHITE  (TH->text)   /* strong text; literal white is ICON_FG */
+#define COL_RED    (TH->danger)
+#define COL_AMBER  (TH->warn)
+#define COL_GREEN  (TH->success)
+#define COL_VIOLET (TH->accent2)
+#define ICON_FG    0xFFFFFFu    /* glyphs sit on saturated icon tiles */
+
+/* WCAG contrast, integer-only: sRGB linearisation table (x10000, step 8) */
+static int srgb_lin(int v){
+    static const short tab[32]={0,24,52,91,144,212,296,395,513,648,802,
+        976,1170,1384,1620,1878,2159,2462,2789,3140,3515,3916,4342,4793,
+        5271,5776,6308,6867,7454,8070,8714,9387};
+    if(v>=248) return 9387+(10000-9387)*(v-248)/7;
+    int i=v/8;
+    return tab[i]+(tab[i+1]-tab[i])*(v%8)/8;
+}
+static int luminance_x10000(u32 c){
+    return (2126*srgb_lin((c>>16)&255)+7152*srgb_lin((c>>8)&255)+
+            722*srgb_lin(c&255))/10000;
+}
+/* contrast ratio x100; 450 == 4.5:1 (WCAG AA for normal text) */
+static int contrast_x100(u32 a,u32 b){
+    int la=luminance_x10000(a),lb=luminance_x10000(b);
+    int hi=la>lb?la:lb,lo=la>lb?lb:la;
+    return (hi+500)*100/(lo+500);
+}
+/* derived semantic surfaces: components use tokens, never raw hex */
+static u32 blend_color(u32 fg,u32 bg,int alpha);
+static u32 surf_hover(void){
+    return blend_color(TH->text,TH->panel,TH->light?10:16);
+}
+static u32 surf_selected(void){
+    return blend_color(accent_color,TH->panel,TH->light?30:42);
+}
+static u32 accent_on(void){
+    return luminance_x10000(accent_color)>1800?0x10151Du:0xFFFFFFu;
+}
+static int theme_from_name(const char*name){
+    if(!name) return -1;
+    int len=0;
+    while(name[len]&&len<24) len++;
+    if(len>=24) return -1;              /* bounded: reject overlong */
+    for(int i=0;i<THEME_COUNT;i++)
+        if(!strcasecmp(name,themes[i].name)) return i;
+    return -1;
+}
+static void apply_theme(int idx){
+    if(idx<0||idx>=THEME_COUNT) return;
+    theme_idx=idx;
+    accent_idx=4;
+    accent_color=TH->accent;
+    dirty=1;
+}
 
 /* ---------------- input event queue (IRQ producers) ---------------- */
 struct in_event { int type,dx,dy,buttons,ch,code,mods; };
@@ -155,9 +278,9 @@ static int inq_pop(struct in_event*out){
 
 /* ---------------- notifications ---------------- */
 struct toast { char text[80]; u32 expiry; };
-static struct toast toasts[3];
+static struct toast toasts[2];
 void gui_notify(const char*text){
-    for(int i=2;i>0;i--) toasts[i]=toasts[i-1];
+    toasts[1]=toasts[0];
     strncpy(toasts[0].text,text,sizeof toasts[0].text-1);
     toasts[0].text[sizeof toasts[0].text-1]=0;
     toasts[0].expiry=ticks+500;
@@ -203,13 +326,6 @@ static void fill_rounded(int x,int y,int w,int h,int r,u32 c){
         fill_rect(x+inset,y+j,w-2*inset,1,c);
     }
 }
-static void draw_line(int x0,int y0,int x1,int y1,u32 c){
-    int dx=x1-x0,dy=y1-y0;
-    int steps=(dx<0?-dx:dx)>(dy<0?-dy:dy)?(dx<0?-dx:dx):(dy<0?-dy:dy);
-    if(!steps){ px(x0,y0,c); return; }
-    for(int i=0;i<=steps;i++)
-        px(x0+dx*i/steps,y0+dy*i/steps,c);
-}
 static void draw_circle(int cx,int cy,int r,u32 c,int filled){
     for(int j=-r;j<=r;j++) for(int i=-r;i<=r;i++){
         int d=i*i+j*j;
@@ -223,7 +339,73 @@ static u32 lerp_color(u32 a,u32 b,int t,int max){
     return (u32)(((ar+(br-ar)*t/max)<<16)|((ag+(bg-ag)*t/max)<<8)|
                  (ab+(bb-ab)*t/max));
 }
+
+/* alpha blend: alpha 255 = fg, 0 = bg */
+static u32 blend_color(u32 fg,u32 bg,int alpha){
+    if(alpha<=0) return bg;
+    if(alpha>=255) return fg;
+    int ia=255-alpha;
+    int r=(((fg>>16)&255)*alpha+((bg>>16)&255)*ia)>>8;
+    int g=(((fg>>8)&255)*alpha+((bg>>8)&255)*ia)>>8;
+    int b=((fg&255)*alpha+(bg&255)*ia)>>8;
+    return (u32)((r<<16)|(g<<8)|b);
+}
+static u32 lighten(u32 c,int amt){ return blend_color(0xFFFFFF,c,amt); }
+static u32 darken(u32 c,int amt){ return blend_color(0x000000,c,amt); }
+static void fill_rect_alpha(int x,int y,int w,int h,u32 c,int alpha){
+    int x0=x<clip_x0?clip_x0:x, y0=y<clip_y0?clip_y0:y;
+    int x1=x+w>clip_x1?clip_x1:x+w, y1=y+h>clip_y1?clip_y1:y+h;
+    for(int j=y0;j<y1;j++){
+        u32*row=&backbuffer[j*(int)scr_w];
+        for(int i=x0;i<x1;i++) row[i]=blend_color(c,row[i],alpha);
+    }
+}
+static int rounded_inset(int j,int h,int r){
+    int dy=j<r?r-1-j:(j>=h-r?j-(h-r):-1);
+    if(dy<0) return 0;
+    int v=r*r-dy*dy,root=0;
+    while((root+1)*(root+1)<=v) root++;
+    return r-root;
+}
+static void fill_rounded_alpha(int x,int y,int w,int h,int r,u32 c,int alpha){
+    if(w<=0||h<=0) return;
+    if(r>h/2) r=h/2;
+    if(r>w/2) r=w/2;
+    for(int j=0;j<h;j++){
+        int inset=rounded_inset(j,h,r);
+        fill_rect_alpha(x+inset,y+j,w-2*inset,1,c,alpha);
+    }
+}
+static void fill_rounded_grad(int x,int y,int w,int h,int r,u32 top,u32 bot){
+    if(w<=0||h<=0) return;
+    if(r>h/2) r=h/2;
+    if(r>w/2) r=w/2;
+    for(int j=0;j<h;j++){
+        int inset=rounded_inset(j,h,r);
+        fill_rect(x+inset,y+j,w-2*inset,1,lerp_color(top,bot,j,h));
+    }
+}
+static void border_rounded(int x,int y,int w,int h,int r,u32 c){
+    /* outline by overpainting: edge shape minus inset shape is costly;
+       draw 1px arcs/edges directly */
+    fill_rect(x+r,y,w-2*r,1,c);
+    fill_rect(x+r,y+h-1,w-2*r,1,c);
+    fill_rect(x,y+r,1,h-2*r,c);
+    fill_rect(x+w-1,y+r,1,h-2*r,c);
+    for(int j=0;j<r;j++){
+        int inset=rounded_inset(j,h,r);
+        px(x+inset,y+j,c); px(x+w-1-inset,y+j,c);
+        int inset_b=rounded_inset(h-1-j,h,r);
+        px(x+inset_b,y+h-1-j,c); px(x+w-1-inset_b,y+h-1-j,c);
+    }
+}
+static void draw_circle_thick(int cx,int cy,int r,u32 c,int thick){
+    if(r<1) r=1;
+    for(int t=0;t<thick;t++) draw_circle(cx,cy,r-t,c,0);
+}
+
 static void draw_glyph(int x,int y,char ch,u32 fg){
+    /* monospace 8x16: Terminal, Editor content, code only */
     if(ch<32||ch>126) ch='?';
     const unsigned char*g=font8x16[ch-32];
     for(int j=0;j<16;j++){
@@ -231,32 +413,190 @@ static void draw_glyph(int x,int y,char ch,u32 fg){
         for(int i=0;i<8;i++) if(bits&(0x80>>i)) px(x+i,y+j,fg);
     }
 }
-static int text_width(const char*s){ return (int)strlen(s)*8; }
-static void draw_text(int x,int y,const char*s,u32 fg){
-    for(;*s;s++,x+=8) draw_glyph(x,y,*s,fg);
-}
-static void draw_text_bold(int x,int y,const char*s,u32 fg){
-    draw_text(x,y,s,fg); draw_text(x+1,y,s,fg);
-}
-static void draw_text_clip(int x,int y,const char*s,u32 fg,int max_px){
-    int n=max_px/8;
-    for(int i=0;s[i]&&i<n;i++) draw_glyph(x+i*8,y,s[i],fg);
-}
-/* wrapped text; returns y after last line */
-static int draw_text_wrap(int x,int y,int w,const char*s,u32 fg,int max_lines){
-    int cols=w/8; if(cols<1) cols=1;
-    int col=0,lines=0;
-    for(int i=0;s[i];i++){
-        if(s[i]=='\n'||col>=cols){
-            col=0; y+=16; lines++;
-            if(lines>=max_lines) return y;
-            if(s[i]=='\n') continue;
-            if(s[i]==' ') continue;
+
+/* ---- proportional anti-aliased UI text (Liberation Sans atlases) ----
+ * y is the top of the ascent box; line heights are in the atlas.
+ * Caption 11 / body 13 / body-bold 13 / title 16 / large 20 /
+ * display 34. No faux-bold, no scaled pixel text anywhere in chrome. */
+/* Font/icon atlases ship packbits-RLE compressed and decode to BSS
+ * on first use; this keeps the kernel under the 450 KiB
+ * signed-update slot without dropping glyph quality. */
+static u8 font_buf_caption[UI_FONT_CAPTION_RAW_LEN];
+static u8 font_buf_body[UI_FONT_BODY_RAW_LEN];
+static u8 font_buf_bold[UI_FONT_BODY_BOLD_RAW_LEN];
+static u8 font_buf_title[UI_FONT_TITLE_RAW_LEN];
+static u8 font_buf_display[UI_FONT_DISPLAY_RAW_LEN];
+static struct ui_font ui_faces[5]={
+    {11,15,0,ui_font_caption_glyphs,font_buf_caption},
+    {13,18,0,ui_font_body_glyphs,font_buf_body},
+    {13,18,0,ui_font_body_bold_glyphs,font_buf_bold},
+    {16,21,0,ui_font_title_glyphs,font_buf_title},
+    {34,42,0,ui_font_display_glyphs,font_buf_display},
+};
+static u8 icon_raw32[ICON_ATLAS32_RAW];
+static u8 icon_raw20[ICON_ATLAS20_RAW];
+static int assets_ready;
+static void rle_decode(u8*dst,int cap,const u8*src,int src_len){
+    int o=0,i=0;
+    while(i<src_len&&o<cap){
+        int n=src[i++];
+        if(n<128){
+            int count=n+1;
+            if(count>cap-o) count=cap-o;
+            if(count>src_len-i) count=src_len-i;
+            memcpy(dst+o,src+i,count);
+            o+=count; i+=n+1;
+        } else {
+            int count=257-n;
+            if(i>=src_len) break;
+            u8 v=src[i++];
+            if(count>cap-o) count=cap-o;
+            memset(dst+o,v,count);
+            o+=count;
         }
-        draw_glyph(x+col*8,y,s[i],fg);
-        col++;
     }
-    return y+16;
+}
+static void ensure_assets(void){
+    if(assets_ready) return;
+    assets_ready=1;
+    ui_faces[0].ascent=ui_font_caption.ascent;
+    ui_faces[1].ascent=ui_font_body.ascent;
+    ui_faces[2].ascent=ui_font_body_bold.ascent;
+    ui_faces[3].ascent=ui_font_title.ascent;
+    ui_faces[4].ascent=ui_font_display.ascent;
+    rle_decode(font_buf_caption,sizeof font_buf_caption,
+               ui_font_caption_data_rle,sizeof ui_font_caption_data_rle);
+    rle_decode(font_buf_body,sizeof font_buf_body,
+               ui_font_body_data_rle,sizeof ui_font_body_data_rle);
+    rle_decode(font_buf_bold,sizeof font_buf_bold,
+               ui_font_body_bold_data_rle,sizeof ui_font_body_bold_data_rle);
+    rle_decode(font_buf_title,sizeof font_buf_title,
+               ui_font_title_data_rle,sizeof ui_font_title_data_rle);
+    rle_decode(font_buf_display,sizeof font_buf_display,
+               ui_font_display_data_rle,sizeof ui_font_display_data_rle);
+    rle_decode(icon_raw32,sizeof icon_raw32,
+               icon_atlas32_rle,sizeof icon_atlas32_rle);
+    rle_decode(icon_raw20,sizeof icon_raw20,
+               icon_atlas20_rle,sizeof icon_atlas20_rle);
+}
+#define F_CAP   (&ui_faces[0])
+#define F_BODY  (&ui_faces[1])
+#define F_BOLD  (&ui_faces[2])
+#define F_TITLE (&ui_faces[3])
+#define F_DISP  (&ui_faces[4])
+static int ui_text_width(const struct ui_font*f,const char*s){
+    int w=0;
+    for(;*s;s++){
+        unsigned char c=(unsigned char)*s;
+        if(c<32||c>126) c='?';
+        w+=f->glyphs[c-32].adv;
+    }
+    return w;
+}
+static void draw_ui_glyph(int x,int y,const struct ui_font*f,char ch,u32 fg){
+    unsigned char c=(unsigned char)ch;
+    if(c<32||c>126) c='?';
+    const struct ui_glyph*g=&f->glyphs[c-32];
+    const u8*data=f->data+g->off;
+    for(int j=0;j<g->h;j++){
+        int yy=y+g->top+j;
+        if(yy<clip_y0||yy>=clip_y1) continue;
+        u32*row=&backbuffer[yy*(int)scr_w];
+        for(int i=0;i<g->w;i++){
+            int xx=x+g->left+i;
+            if(xx<clip_x0||xx>=clip_x1) continue;
+            int idx=j*g->w+i;
+            int a=(idx&1)?(data[idx/2]&15):(data[idx/2]>>4);
+            if(a) row[xx]=blend_color(fg,row[xx],a*17);
+        }
+    }
+}
+static void draw_ui_text(int x,int y,const struct ui_font*f,
+                         const char*s,u32 fg){
+    ensure_assets();
+    for(;*s;s++){
+        unsigned char c=(unsigned char)*s;
+        if(c<32||c>126) c='?';
+        draw_ui_glyph(x,y,f,(char)c,fg);
+        x+=f->glyphs[c-32].adv;
+    }
+}
+static void draw_ui_text_clip(int x,int y,const struct ui_font*f,
+                              const char*s,u32 fg,int max_px){
+    if(ui_text_width(f,s)<=max_px){ draw_ui_text(x,y,f,s,fg); return; }
+    int ell=ui_text_width(f,"...");
+    int pen=x;
+    for(;*s;s++){
+        unsigned char c=(unsigned char)*s;
+        if(c<32||c>126) c='?';
+        int adv=f->glyphs[c-32].adv;
+        if(pen-x+adv+ell>max_px) break;
+        draw_ui_glyph(pen,y,f,(char)c,fg);
+        pen+=adv;
+    }
+    draw_ui_text(pen,y,f,"...",fg);
+}
+static int ui_wrap_lines(const struct ui_font*f,const char*s,int w){
+    if(w<8) w=8;
+    int lines=1,pen=0;
+    const char*p=s;
+    while(*p){
+        if(*p=='\n'){ lines++; pen=0; p++; continue; }
+        if(*p==' '){ pen+=f->glyphs[0].adv; p++; continue; }
+        const char*word=p;
+        while(*p&&*p!=' '&&*p!='\n') p++;
+        char buf[96];
+        int n=(int)(p-word); if(n>95) n=95;
+        memcpy(buf,word,n); buf[n]=0;
+        int ww=ui_text_width(f,buf);
+        if(pen>0&&pen+ww>w){ lines++; pen=0; }
+        if(ww>w){                      /* long word: char-break */
+            for(int i=0;buf[i];i++){
+                int adv=f->glyphs[(unsigned char)buf[i]-32].adv;
+                if(pen+adv>w){ lines++; pen=0; }
+                pen+=adv;
+            }
+        } else pen+=ww;
+    }
+    return lines;
+}
+/* word-wrapped proportional text; returns y after the last line */
+static int draw_ui_wrap(int x,int y,int w,const struct ui_font*f,
+                        const char*s,u32 fg,int max_lines){
+    if(w<8) w=8;
+    int lines=0,pen=0;
+    const char*p=s;
+    while(*p&&lines<max_lines){
+        if(*p=='\n'){ lines++; pen=0; p++; continue; }
+        if(*p==' '){
+            if(pen>0) pen+=f->glyphs[0].adv;
+            p++; continue;
+        }
+        const char*word=p;
+        while(*p&&*p!=' '&&*p!='\n') p++;
+        char buf[96];
+        int n=(int)(p-word); if(n>95) n=95;
+        memcpy(buf,word,n); buf[n]=0;
+        int ww=ui_text_width(f,buf);
+        if(pen>0&&pen+ww>w){ lines++; pen=0; if(lines>=max_lines) break; }
+        if(ww>w){
+            for(int i=0;buf[i]&&lines<max_lines;i++){
+                int adv=f->glyphs[(unsigned char)buf[i]-32].adv;
+                if(pen+adv>w){ lines++; pen=0; if(lines>=max_lines) break; }
+                char one[2]={buf[i],0};
+                draw_ui_text(x+pen,y+lines*f->line_h,f,one,fg);
+                pen+=adv;
+            }
+        } else {
+            draw_ui_text(x+pen,y+lines*f->line_h,f,buf,fg);
+            pen+=ww;
+        }
+    }
+    return y+(lines+1)*f->line_h;
+}
+/* legacy name now means proportional body text */
+static void draw_text(int x,int y,const char*s,u32 fg){
+    draw_ui_text(x,y,F_BODY,s,fg);
 }
 static void draw_image_rgb332(int x,int y,int w,int h,const u8*pixels){
     for(int j=0;j<h;j++) for(int i=0;i<w;i++){
@@ -266,67 +606,133 @@ static void draw_image_rgb332(int x,int y,int w,int h,const u8*pixels){
     }
 }
 static void draw_logo(int cx,int cy,int r){
-    draw_circle(cx,cy,r,accent_color,0);
-    draw_circle(cx,cy,r/3,COL_VIOLET,1);
-    fill_rect(cx+r-2,cy-r-2,4,4,COL_WHITE);
+    /* Noema mark: one orbit ring, nucleus, electron. Calm, no glow. */
+    draw_circle_thick(cx,cy,r,accent_color,r>=12?2:2);
+    draw_circle(cx,cy,r/3>2?r/3:2,COL_VIOLET,1);
+    draw_circle(cx+r-1,cy-r*3/5,2,COL_TEXT,1);
 }
-static void draw_app_icon(int type,int x,int y,int size){
-    fill_rounded(x,y,size,size,8,app_colors[type]);
-    border_rect(x+1,y+1,size-2,size-2,COL_EDGE);
-    int cx=x+size/2,cy=y+size/2;
-    switch(type){
-        case APP_TERMINAL:
-            draw_text(cx-12,cy-8,">_",COL_WHITE); break;
-        case APP_FILES:
-            fill_rect(cx-11,cy-4,22,13,0xF59E0B);
-            fill_rect(cx-11,cy-8,10,5,0xFBBF24); break;
-        case APP_MONITOR:
-            for(int i=0;i<4;i++)
-                fill_rect(cx-12+i*7,cy+8-(4+i*4),4,4+i*4,COL_GREEN);
-            break;
-        case APP_SETTINGS:
-            draw_circle(cx,cy,8,COL_WHITE,0);
-            draw_circle(cx,cy,3,COL_WHITE,1);
-            for(int i=0;i<8;i++){
-                int dx=(i%3-1)*10,dy=(i/3-1)*10;
-                if(dx||dy) px(cx+dx,cy+dy,COL_WHITE);
-            }
-            break;
-        case APP_EDITOR:
-            fill_rect(cx-8,cy-11,16,22,COL_WHITE);
-            for(int i=0;i<4;i++) fill_rect(cx-5,cy-7+i*5,10,2,COL_DIM);
-            break;
-        case APP_CALC:
-            for(int r=0;r<3;r++) for(int cix=0;cix<3;cix++)
-                fill_rect(cx-10+cix*8,cy-10+r*8,5,5,
-                          (r==2&&cix==2)?accent_color:COL_WHITE);
-            break;
-        case APP_AI:
-            draw_logo(cx,cy,11); break;
-        case APP_BROWSER:
-            draw_circle(cx,cy,11,COL_WHITE,0);
-            draw_line(cx-11,cy-4,cx+11,cy-4,COL_WHITE);
-            draw_line(cx-11,cy+5,cx+11,cy+5,COL_WHITE);
-            draw_circle(cx,cy,3,accent_color,1); break;
-        case APP_NETWORK:
-            draw_circle(cx,cy,11,COL_WHITE,0);
-            draw_line(cx-11,cy,cx+11,cy,COL_WHITE);
-            draw_line(cx,cy-11,cx,cy+11,COL_WHITE);
-            draw_circle(cx,cy,3,accent_color,1); break;
-        default:
-            draw_text(cx-4,cy-8,"W",COL_WHITE); break;
+/* ---------------- icon system (Lucide pack) ----------------
+ * Glyphs are Lucide (ISC; Feather-derived MIT) alpha masks from
+ * icon_atlas.h: 48px master + 20px symbolic, tintable, bilinear
+ * sampled. App tiles keep our gradient squircle with the white
+ * glyph at ~58% of the tile; tile colours shift subtly per theme
+ * family. Symbolic UI icons use the same pack tinted text/dim/
+ * accent, so the whole shell speaks one icon language. */
+static int icon_alpha(const u8*data,int src,int sx,int sy){
+    if(sx<0) sx=0;
+    if(sy<0) sy=0;
+    if(sx>=src) sx=src-1;
+    if(sy>=src) sy=src-1;
+    int idx=sy*src+sx;
+    int a=(idx&1)?(data[idx/2]&15):(data[idx/2]>>4);
+    return a*17;
+}
+static void draw_icon(int id,int x,int y,int size,u32 color){
+    if(id<0||id>=ICON_COUNT||size<=0) return;
+    ensure_assets();
+    int src=size>20?32:20;
+    const u8*data=(src==32?icon_raw32:icon_raw20)+
+                   id*(src*src/2);
+    for(int j=0;j<size;j++){
+        int yy=y+j;
+        if(yy<clip_y0||yy>=clip_y1) continue;
+        /* bilinear sample in 8.8 fixed point */
+        int fy=((j*2+1)*src*128)/size-128;
+        int y0=fy>>8, ty=fy&255;
+        u32*row=&backbuffer[yy*(int)scr_w];
+        for(int i=0;i<size;i++){
+            int xx=x+i;
+            if(xx<clip_x0||xx>=clip_x1) continue;
+            int fx=((i*2+1)*src*128)/size-128;
+            int x0=fx>>8, tx=fx&255;
+            int a00=icon_alpha(data,src,x0,y0);
+            int a10=icon_alpha(data,src,x0+1,y0);
+            int a01=icon_alpha(data,src,x0,y0+1);
+            int a11=icon_alpha(data,src,x0+1,y0+1);
+            int a=((a00*(256-tx)+a10*tx)*(256-ty)+
+                   (a01*(256-tx)+a11*tx)*ty)>>16;
+            if(a) row[xx]=blend_color(color,row[xx],a);
+        }
     }
 }
-static void draw_button(int x,int y,int w,int h,const char*label,int primary){
-    fill_rounded(x,y,w,h,6,primary?accent_color:COL_PANEL2);
-    border_rect(x,y,w,h,primary?accent_color:COL_EDGE);
-    int tx=x+(w-text_width(label))/2;
-    draw_text_clip(tx,y+(h-16)/2,label,primary?0x06202B:COL_TEXT,w-6);
+static const int app_icon_ids[APP_COUNT]={
+    ICON_TERMINAL,ICON_FILES,ICON_MONITOR,ICON_SETTINGS,ICON_EDITOR,
+    ICON_CALC,ICON_AI,ICON_NETWORK,ICON_BROWSER,ICON_WASM
+};
+static void draw_app_icon(int type,int x,int y,int size){
+    if(type<0||type>=APP_COUNT) type=APP_WASM;
+    u32 base=app_colors[type];
+    if(type==APP_FILES&&!strcmp(TH->name,"papirus"))
+        base=0x4A90D9;                  /* blue folder family */
+    if(TH->tile_amt)
+        base=blend_color(TH->tile_tint,base,TH->tile_amt);
+    int r=size/4; if(r<3) r=3;
+    fill_rounded(x,y,size,size,r,darken(base,45));
+    fill_rounded_grad(x+1,y+1,size-2,size-2,r-1,
+                      lighten(base,26),darken(base,16));
+    fill_rect_alpha(x+r,y+2,size-2*r,1,0xFFFFFF,42);
+    int g=size*58/100;
+    if(g<14) g=14;
+    draw_icon(app_icon_ids[type],x+(size-g)/2,y+(size-g)/2,g,ICON_FG);
 }
 static int point_in(int x,int y,int rx,int ry,int rw,int rh){
     return x>=rx&&y>=ry&&x<rx+rw&&y<ry+rh;
 }
-
+/* style: 0 secondary (neutral + border), 1 primary (solid accent,
+ * one per view), 2 danger (neutral surface, danger text). 32px
+ * standard height, radius 6, hover + pressed states. */
+static void draw_button_style(int x,int y,int w,int h,const char*label,
+                              int style){
+    int hover=point_in(mouse_x,mouse_y,x,y,w,h);
+    int pressed=hover&&(mouse_buttons&1);
+    u32 bg,fg,border;
+    if(style==1){
+        bg=pressed?darken(accent_color,36):
+           hover?lighten(accent_color,22):accent_color;
+        fg=accent_on(); border=bg;
+    } else if(style==2){
+        bg=hover?blend_color(COL_RED,COL_PANEL,TH->light?14:22):COL_PANEL2;
+        fg=COL_RED; border=COL_EDGE;
+    } else {
+        bg=pressed?surf_selected():hover?surf_hover():COL_PANEL2;
+        fg=COL_TEXT; border=COL_EDGE;
+    }
+    fill_rounded(x,y,w,h,6,bg);
+    border_rounded(x,y,w,h,6,border);
+    int tw=ui_text_width(F_BODY,label);
+    draw_ui_text_clip(x+(w-tw)/2,y+(h-13)/2-1,F_BODY,label,fg,w-12);
+}
+static void draw_button(int x,int y,int w,int h,const char*label,int primary){
+    draw_button_style(x,y,w,h,label,primary?1:0);
+}
+static void draw_button_icon(int x,int y,int w,int h,const char*label,
+                             int style,int icon){
+    draw_button_style(x,y,w,h,"",style);
+    int tw=ui_text_width(F_BODY,label);
+    int total=tw+24;
+    int ix=x+(w-total)/2;
+    draw_icon(icon,ix,y+(h-16)/2,16,
+              style==1?accent_on():style==2?COL_RED:COL_DIM);
+    draw_ui_text(ix+24,y+(h-13)/2-1,F_BODY,label,
+                 style==1?accent_on():style==2?COL_RED:COL_TEXT);
+}
+static void draw_scrollbar(int x,int y,int h,int total,int visible,
+                           int start){
+    if(total<=visible||h<24) return;
+    fill_rounded_alpha(x,y,4,h,2,COL_EDGE,90);
+    int th=h*visible/total;
+    if(th<24) th=24;
+    int ty=y+(h-th)*start/(total-visible>0?total-visible:1);
+    fill_rounded(x,ty,4,th,2,COL_DIM);
+}
+/* real switch toggle, 44x24 */
+static void draw_switch(int x,int y,int on){
+    fill_rounded(x,y,44,24,12,on?accent_color:
+                 blend_color(COL_DIM,COL_PANEL,TH->light?45:55));
+    int kx=on?x+32:x+12;
+    draw_circle(kx,y+12,9,0xFFFFFF,1);
+    draw_circle_thick(kx,y+12,9,blend_color(0x000000,COL_EDGE,60),1);
+}
 /* ---------------- RTC clock ---------------- */
 static u8 cmos_read(u8 reg){
     outb(0x70,reg);
@@ -388,14 +794,14 @@ static struct window*create_window(int type,const char*title,int x,int y,
         win->used=1;
         win->id=next_win_id++;
         win->type=type;
-        if(w<220) w=220;
-        if(h<150) h=150;
-        if(w>(int)scr_w-DOCK_W-8) w=(int)scr_w-DOCK_W-8;
-        if(h>(int)scr_h-TOP_H-TASKBAR_H-8) h=(int)scr_h-TOP_H-TASKBAR_H-8;
-        if(x<DOCK_W+4) x=DOCK_W+4;
-        if(y<TOP_H+4) y=TOP_H+4;
-        if(x+w>(int)scr_w-4) x=(int)scr_w-4-w;
-        if(y+h>(int)scr_h-TASKBAR_H-4) y=(int)scr_h-TASKBAR_H-4-h;
+        if(w<280) w=280;
+        if(h<200) h=200;
+        if(w>(int)scr_w-16) w=(int)scr_w-16;
+        if(h>WORK_BOT-TOP_H-16) h=WORK_BOT-TOP_H-16;
+        if(x<8) x=8;
+        if(y<TOP_H+8) y=TOP_H+8;
+        if(x+w>(int)scr_w-8) x=(int)scr_w-8-w;
+        if(y+h>WORK_BOT-8) y=WORK_BOT-8-h;
         win->x=x; win->y=y; win->w=w; win->h=h;
         win->owner_pid=owner_pid;
         strncpy(win->title,title,sizeof win->title-1);
@@ -410,40 +816,38 @@ static struct window*create_window(int type,const char*title,int x,int y,
         }
         if(type==APP_AI){
             strcpy(win->ai_text,
-                "Ask me anything.\nTry: open calculator\n"
-                "search security\nsystem info\n");
+                "Noema: Ask me anything, or state an intention - "
+                "open an app, search your objects, or check the "
+                "system. Sensitive actions always ask first.\n");
         }
         focus_window(win->id);
         return win;
     }
-    gui_notify("window limit reached");
+    gui_notify("Window limit reached");
     return NULL;
 }
 static struct window*launch_app(int type){
     if(type<0||type>=APP_WASM) return NULL;
     struct window*existing=win_by_type(type);
     if(existing){ focus_window(existing->id); return existing; }
-    int cascade=(window_count()%5)*28;
-    int x=DOCK_W+24+cascade,y=TOP_H+24+cascade,w=520,h=380;
+    int w=600,h=460;
     switch(type){
-        case APP_TERMINAL: x=DOCK_W+20; y=TOP_H+20; w=560; h=440; break;
-        case APP_AI: x=(int)scr_w-356; y=TOP_H+20; w=336; h=440; break;
-        case APP_CALC: w=300; h=400; break;
-        case APP_SETTINGS: w=560; h=430; break;
-        case APP_FILES: w=620; h=430; break;
-        case APP_MONITOR: w=520; h=400; break;
-        case APP_EDITOR: w=560; h=430; break;
-        case APP_NETWORK: w=540; h=430; break;
-        case APP_BROWSER: w=680; h=500; break;
+        case APP_TERMINAL: w=640; h=460; break;
+        case APP_AI:       w=440; h=540; break;
+        case APP_CALC:     w=320; h=480; break;
+        case APP_SETTINGS: w=760; h=560; break;
+        case APP_FILES:    w=720; h=500; break;
+        case APP_MONITOR:  w=620; h=480; break;
+        case APP_EDITOR:   w=640; h=500; break;
+        case APP_NETWORK:  w=620; h=480; break;
+        case APP_BROWSER:  w=780; h=560; break;
         default: break;
     }
-    struct window*win=create_window(type,app_titles[type],x,y,w,h,-1);
-    if(win){
-        char msg[64];
-        snprintf(msg,sizeof msg,"%s opened",app_titles[type]);
-        gui_notify(msg);
-    }
-    return win;
+    /* centred in the work area with a small cascade */
+    int cascade=(window_count()%4)*24;
+    int x=((int)scr_w-w)/2+cascade-36;
+    int y=TOP_H+((WORK_BOT-TOP_H-h)/2)+cascade-24;
+    return create_window(type,app_titles[type],x,y,w,h,-1);
 }
 int gui_open_app(const char*name){
     if(!gui_active) return -1;
@@ -461,16 +865,21 @@ static void toggle_maximize(struct window*w){
     } else {
         w->restore_x=w->x; w->restore_y=w->y;
         w->restore_w=w->w; w->restore_h=w->h;
-        w->x=DOCK_W+4; w->y=TOP_H+4;
-        w->w=(int)scr_w-DOCK_W-8;
-        w->h=(int)scr_h-TOP_H-TASKBAR_H-8;
+        w->x=8; w->y=TOP_H+8;
+        w->w=(int)scr_w-16;
+        w->h=WORK_BOT-TOP_H-16;
         w->maximized=1;
     }
     dirty=1;
 }
 static void content_rect(struct window*w,int*x,int*y,int*cw,int*ch){
-    *x=w->x+8; *y=w->y+TITLE_H+6;
-    *cw=w->w-16; *ch=w->h-TITLE_H-14;
+    if(w->type==APP_WASM){          /* ABI surface: exact window box */
+        *x=w->x; *y=w->y+TITLE_H;
+        *cw=w->w; *ch=w->h-TITLE_H;
+        return;
+    }
+    *x=w->x+20; *y=w->y+TITLE_H+16;     /* 20px content margins */
+    *cw=w->w-40; *ch=w->h-TITLE_H-36;
 }
 static struct window*top_window_at(int x,int y){
     struct window*best=NULL;
@@ -492,18 +901,43 @@ static void wasm_event_push(struct window*w,int type,int x,int y,int button,int 
 }
 
 /* ---------------- native applications ---------------- */
-static const u32 console_palette[8]={
-    0xE6E9F5,0x8A93B2,0x6EE7FF,0xA78BFA,0x7EE2A8,0xFFC978,0xFF7A90,0xFFFFFF
-};
-static void input_box(int x,int y,int w,const char*text,const char*placeholder,int focused){
-    fill_rounded(x,y,w,30,6,0x0A0F22);
-    border_rect(x,y,w,30,focused?accent_color:COL_EDGE);
-    if(text[0]) draw_text_clip(x+8,y+7,text,COL_TEXT,w-24);
-    else draw_text_clip(x+8,y+7,placeholder,COL_DIM,w-24);
-    if(focused&&(ticks/50)%2==0){
-        int cx=x+8+text_width(text);
-        if(cx<x+w-10) fill_rect(cx,y+6,2,18,accent_color);
+static u32 console_palette_color(int i){
+    /* index order matches console.c COL_*; values follow the theme so
+       terminal text stays readable on the light theme too */
+    switch(i&7){
+        case 0: return COL_TEXT;
+        case 1: return COL_DIM;
+        case 2: return accent_color;
+        case 3: return COL_VIOLET;
+        case 4: return COL_GREEN;
+        case 5: return COL_AMBER;
+        case 6: return COL_RED;
+        default: return COL_TEXT;
     }
+}
+static void input_box_icon(int x,int y,int w,const char*text,
+                           const char*placeholder,int focused,int icon){
+    int h=32;
+    if(focused) fill_rounded_alpha(x-2,y-2,w+4,h+4,(h+4)/2,accent_color,56);
+    fill_rounded(x,y,w,h,h/2,COL_SUNKEN);
+    border_rounded(x,y,w,h,h/2,focused?accent_color:COL_EDGE);
+    int tx=x+16;
+    if(icon>=0){
+        draw_icon(icon,x+12,y+8,16,COL_DIM);
+        tx=x+36;
+    }
+    if(text[0])
+        draw_ui_text_clip(tx,y+8,F_BODY,text,COL_TEXT,x+w-tx-14);
+    else
+        draw_ui_text_clip(tx,y+8,F_BODY,placeholder,COL_DIM,x+w-tx-14);
+    if(focused&&(ticks/50)%2==0){
+        int cx=tx+ui_text_width(F_BODY,text);
+        if(cx<x+w-12) fill_rect(cx,y+8,1,16,accent_color);
+    }
+}
+static void input_box(int x,int y,int w,const char*text,
+                      const char*placeholder,int focused){
+    input_box_icon(x,y,w,text,placeholder,focused,-1);
 }
 static void text_input_key(char*buf,int*len,int max,int ch,int code){
     if(ch=='\b'||ch==0x7F||code==0x109){
@@ -517,8 +951,11 @@ static void text_input_key(char*buf,int*len,int max,int ch,int code){
 
 static void draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
     (void)w;
-    fill_rounded(cx-4,cy-4,cw+8,ch+8,8,0x070B18);
-    int cols=cw/8,rows=ch/16;
+    int surf_h=ch-28;
+    fill_rounded(cx,cy,cw,surf_h,8,COL_SUNKEN);
+    border_rounded(cx,cy,cw,surf_h,8,COL_EDGE);
+    int pad=12;
+    int cols=(cw-2*pad-10)/8,rows=(surf_h-2*pad)/16;
     int total_cols=console_cols(),total_rows=console_rows();
     int start_col=console_cursor_x()>=cols?
                   console_cursor_x()-cols+1:0;
@@ -529,6 +966,7 @@ static void draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
     if(start_row<0) start_row=0;
     if(start_row+rows>total_rows) start_row=total_rows-rows;
     if(start_row<0) start_row=0;
+    clip_set(cx+pad,cy+pad,cols*8,rows*16);
     for(int r=0;r<rows;r++){
         int gy=start_row+r;
         if(gy>=total_rows) break;
@@ -537,699 +975,929 @@ static void draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
             if(gx>=total_cols) break;
             char ch=console_grid_char(gx,gy);
             if(ch!=' ')
-                draw_glyph(cx+cix*8,cy+r*16,ch,
-                           console_palette[console_grid_color(gx,gy)&7]);
+                draw_glyph(cx+pad+cix*8,cy+pad+r*16,ch,
+                           console_palette_color(console_grid_color(gx,gy)));
         }
     }
+    clip_reset();
     int cur_x=console_cursor_x()-start_col;
     int cur_y=console_cursor_y()-start_row;
     if(cur_x>=0&&cur_x<cols&&cur_y>=0&&cur_y<rows&&(ticks/50)%2==0)
-        fill_rect(cx+cur_x*8,cy+cur_y*16+14,8,2,accent_color);
+        fill_rect(cx+pad+cur_x*8,cy+pad+cur_y*16+14,8,2,accent_color);
+    draw_scrollbar(cx+cw-10,cy+8,surf_h-16,total_rows,rows,start_row);
+    draw_ui_text(cx,cy+ch-18,F_CAP,"Session: intent console",COL_DIM);
+    draw_ui_text(cx+cw-ui_text_width(F_CAP,"Shared with serial"),
+                 cy+ch-18,F_CAP,"Shared with serial",COL_DIM);
 }
 
+/* Files layout (content-local, shared by draw + click) */
+#define FILES_SIDE_W 148
+#define FILES_MAIN_X 168
+#define FILES_LIST_Y 68
+static int files_list_w(int cw){ return (cw-FILES_MAIN_X-12)*54/100; }
 static int file_list_indices(struct window*w,int*idx,int max){
     if(w->input_len>0) return obj_search(w->input,idx,max);
+    int cat=w->settings_page;           /* 0 all, 1 notes, 2 system */
     int n=0;
-    for(int i=0;i<MAX_OBJECTS&&n<max;i++)
-        if(objects[i].used) idx[n++]=i;
+    for(int i=0;i<MAX_OBJECTS&&n<max;i++){
+        if(!objects[i].used) continue;
+        if(cat==1&&!strcasestr(objects[i].tags,"note")) continue;
+        if(cat==2&&!strcmp(objects[i].owner,"user")) continue;
+        idx[n++]=i;
+    }
     return n;
 }
 static void draw_files(struct window*w,int cx,int cy,int cw,int ch){
-    input_box(cx,cy,cw-8,w->input,"search objects by meaning...",w->field_focus==0);
-    int list_w=cw*45/100;
-    int list_y=cy+40,list_h=ch-92;
-    fill_rounded(cx,list_y,list_w,list_h,8,0x0A0F22);
+    input_box(cx,cy,cw,w->input,"Search objects by meaning",
+              w->field_focus==0);
+    int idx0[MAX_OBJECTS];
+    int total_n=file_list_indices(w,idx0,MAX_OBJECTS);
+    static const char*cat_names[3]={"All objects","Notes","System"};
+    draw_ui_text(cx,cy+44,F_BOLD,"Objects",COL_TEXT);
+    draw_icon(ICON_CHEVRON_RIGHT,
+              cx+ui_text_width(F_BOLD,"Objects")+4,cy+44,14,COL_DIM);
+    draw_ui_text(cx+ui_text_width(F_BOLD,"Objects")+22,cy+44,F_BODY,
+                 w->input_len?"Search results":cat_names[w->settings_page],
+                 COL_DIM);
+    char countbuf[48];
+    snprintf(countbuf,sizeof countbuf,"%d objects",total_n);
+    draw_ui_text(cx+cw-ui_text_width(F_CAP,countbuf),cy+46,F_CAP,
+                 countbuf,COL_DIM);
+    int body_y=cy+FILES_LIST_Y;
+    int body_h=ch-FILES_LIST_Y-48;
+    /* sidebar */
+    fill_rounded(cx,body_y,FILES_SIDE_W,body_h,12,COL_PANEL2);
+    border_rounded(cx,body_y,FILES_SIDE_W,body_h,12,COL_EDGE);
+    static const char*cats[3]={"All objects","Notes","System"};
+    for(int i=0;i<3;i++){
+        int iy=body_y+12+i*44;
+        int sel=(w->settings_page==i&&w->input_len==0);
+        int hover=point_in(mouse_x,mouse_y,cx+8,iy,FILES_SIDE_W-16,36);
+        if(sel) fill_rounded(cx+8,iy,FILES_SIDE_W-16,36,8,surf_selected());
+        else if(hover) fill_rounded(cx+8,iy,FILES_SIDE_W-16,36,8,surf_hover());
+        if(sel) fill_rounded(cx+8,iy+8,3,20,1,accent_color);
+        draw_ui_text(cx+24,iy+10,F_BODY,cats[i],sel?COL_TEXT:COL_DIM);
+    }
+    /* list */
+    int lx=cx+FILES_MAIN_X,list_w=files_list_w(cw);
     int idx[MAX_OBJECTS];
     int n=file_list_indices(w,idx,MAX_OBJECTS);
-    int rows=list_h/24;
+    int rows=body_h/44;
     for(int r=0;r<rows;r++){
         int i=w->scroll+r;
         if(i>=n) break;
         struct object*o=&objects[idx[i]];
-        int ry=list_y+4+r*24;
-        if(idx[i]==w->selected)
-            fill_rounded(cx+4,ry,list_w-8,22,5,COL_PANEL2);
-        draw_app_icon(APP_FILES,cx+8,ry+2,18);
-        draw_text_clip(cx+32,ry+3,o->name,
-                       idx[i]==w->selected?COL_WHITE:COL_TEXT,list_w-40);
+        int ry=body_y+r*44;
+        int sel=(idx[i]==w->selected);
+        int hover=point_in(mouse_x,mouse_y,lx,ry,list_w,40);
+        if(sel) fill_rounded(lx,ry,list_w,40,8,surf_selected());
+        else if(hover) fill_rounded(lx,ry,list_w,40,8,surf_hover());
+        draw_icon(ICON_FILE,lx+12,ry+10,20,
+                  sel?accent_color:COL_DIM);
+        draw_ui_text_clip(lx+46,ry+4,F_BODY,o->name,COL_TEXT,list_w-56);
+        char meta[80];
+        snprintf(meta,sizeof meta,"%u bytes  -  %s",o->len,o->owner);
+        draw_ui_text_clip(lx+46,ry+22,F_CAP,meta,COL_DIM,list_w-56);
     }
-    if(n==0) draw_text(cx+12,list_y+12,"no objects match",COL_DIM);
-    int px=cx+list_w+12,pw=cw-list_w-20;
-    fill_rounded(px,list_y,pw,list_h,8,0x0A0F22);
+    if(n==0){
+        draw_icon(ICON_FOLDER_OPEN,lx+16,body_y+16,28,COL_DIM);
+        draw_ui_text(lx+16,body_y+56,F_BODY,"No objects match",COL_DIM);
+        draw_ui_wrap(lx+16,body_y+78,list_w-32,F_CAP,
+                     "Try a different search, or create a new note.",
+                     COL_DIM,3);
+    }
+    draw_scrollbar(lx+list_w-8,body_y+4,body_h-8,n,rows,w->scroll);
+    /* preview */
+    int px=lx+list_w+12,pw=cx+cw-px;
+    fill_rounded(px,body_y,pw,body_h,12,COL_PANEL2);
+    border_rounded(px,body_y,pw,body_h,12,COL_EDGE);
     struct object*sel=(w->selected>=0&&w->selected<MAX_OBJECTS&&
                        objects[w->selected].used)?&objects[w->selected]:NULL;
     if(sel){
-        draw_text_bold(px+10,list_y+8,sel->name,COL_WHITE);
+        draw_ui_text_clip(px+16,body_y+14,F_TITLE,sel->name,COL_TEXT,pw-32);
         char meta[96];
-        snprintf(meta,sizeof meta,"%u B  owner %s",sel->len,sel->owner);
-        draw_text_clip(px+10,list_y+28,meta,COL_DIM,pw-20);
-        draw_text_clip(px+10,list_y+46,sel->tags,accent_color,pw-20);
-        draw_text_wrap(px+10,list_y+70,pw-20,sel->content,COL_TEXT,
-                       (list_h-80)/16);
+        snprintf(meta,sizeof meta,"%u bytes  -  owner %s",sel->len,sel->owner);
+        draw_ui_text_clip(px+16,body_y+40,F_CAP,meta,COL_DIM,pw-32);
+        draw_ui_text_clip(px+16,body_y+56,F_CAP,sel->tags,COL_DIM,pw-32);
+        fill_rect(px+16,body_y+76,pw-32,1,COL_EDGE);
+        draw_ui_wrap(px+16,body_y+88,pw-32,F_BODY,sel->content,COL_TEXT,
+                     (body_h-104)/18);
     } else {
-        draw_text(px+10,list_y+12,"select an object",COL_DIM);
+        draw_ui_text(px+16,body_y+16,F_BODY,"Select an object",COL_DIM);
+        draw_ui_wrap(px+16,body_y+40,pw-32,F_CAP,
+                     "Objects are Noema's unit of storage: named, "
+                     "tagged, owned, and searchable by meaning.",
+                     COL_DIM,4);
     }
-    int by=cy+ch-42;
-    draw_button(cx,by,118,32,"Open Editor",1);
-    draw_button(cx+126,by,82,32,"Delete",0);
-    draw_button(cx+216,by,96,32,"New Note",0);
-    draw_button(cx+320,by,82,32,"Sync",0);
+    draw_ui_text_clip(cx,cy+ch-30,F_CAP,
+                      sel?sel->name:"Nothing selected",COL_DIM,
+                      FILES_SIDE_W);
+    char footbuf[64];
+    snprintf(footbuf,sizeof footbuf,"%d of %d shown",n,obj_count());
+    draw_ui_text(cx,cy+ch-14,F_CAP,footbuf,COL_DIM);
+    int by=cy+ch-36;
+    draw_button(cx+FILES_MAIN_X,by,148,32,"Open in Editor",1);
+    draw_button_icon(cx+FILES_MAIN_X+156,by,104,32,"New Note",0,ICON_PLUS);
+    draw_button_icon(cx+FILES_MAIN_X+268,by,88,32,"Delete",2,ICON_TRASH);
+    draw_button(cx+FILES_MAIN_X+364,by,80,32,"Sync",0);
 }
 static void files_click(struct window*w,int lx,int ly,int cw,int ch){
-    if(ly<34){ w->field_focus=0; return; }
-    int list_w=cw*45/100;
-    int list_y=40,list_h=ch-92;
-    if(point_in(lx,ly,0,list_y,list_w,list_h)){
+    if(ly<36){ w->field_focus=0; dirty=1; return; }
+    int body_y=FILES_LIST_Y,body_h=ch-FILES_LIST_Y-48;
+    if(point_in(lx,ly,0,body_y,FILES_SIDE_W,body_h)){
+        for(int i=0;i<3;i++)
+            if(point_in(lx,ly,8,body_y+12+i*44,FILES_SIDE_W-16,36)){
+                w->settings_page=i;
+                w->input[0]=0; w->input_len=0; w->scroll=0;
+                dirty=1; return;
+            }
+        return;
+    }
+    int list_w=files_list_w(cw);
+    if(point_in(lx,ly,FILES_MAIN_X,body_y,list_w,body_h)){
         int idx[MAX_OBJECTS];
         int n=file_list_indices(w,idx,MAX_OBJECTS);
-        int i=w->scroll+(ly-list_y-4)/24;
+        int i=w->scroll+(ly-body_y)/44;
         if(i>=0&&i<n){ w->selected=idx[i]; dirty=1; }
         return;
     }
-    int by=ch-42;
+    int by=ch-36;
     struct object*sel=(w->selected>=0&&w->selected<MAX_OBJECTS&&
                        objects[w->selected].used)?&objects[w->selected]:NULL;
-    if(point_in(lx,ly,0,by,118,32)&&sel){
+    if(point_in(lx,ly,FILES_MAIN_X,by,148,32)&&sel){
         struct window*ed=launch_app(APP_EDITOR);
         if(ed){
             strncpy(ed->editor_name,sel->name,sizeof ed->editor_name-1);
             strncpy(ed->editor,sel->content,sizeof ed->editor-1);
             ed->editor_len=strlen(ed->editor);
             ed->editor_cursor=ed->editor_len;
-            gui_notify("object opened in editor");
         }
-    } else if(point_in(lx,ly,126,by,82,32)&&sel){
-        char msg[80];
-        snprintf(msg,sizeof msg,"deleted object %s",sel->name);
-        obj_delete(PR_USER,sel->name);
-        w->selected=-1;
-        gui_notify(msg);
-    } else if(point_in(lx,ly,216,by,96,32)){
+    } else if(point_in(lx,ly,FILES_MAIN_X+364,by,80,32)){
+        gui_notify(obj_sync()==0?"Object store synced":"Sync failed");
+    } else if(point_in(lx,ly,FILES_MAIN_X+156,by,104,32)){
         for(int i=1;i<100;i++){
             char name[32];
             snprintf(name,sizeof name,"note-%d",i);
             if(!obj_find(name)){
                 obj_create(PR_USER,name,"user note","new note\n");
                 w->selected=(int)(obj_find(name)-objects);
-                gui_notify("new object created");
+                gui_notify("New note created");
                 break;
             }
         }
-    } else if(point_in(lx,ly,320,by,82,32)){
-        gui_notify(obj_sync()==0?"object store synced":"sync failed");
+    } else if(point_in(lx,ly,FILES_MAIN_X+268,by,88,32)&&sel){
+        char msg[80];
+        snprintf(msg,sizeof msg,"Deleted object %s",sel->name);
+        obj_delete(PR_USER,sel->name);
+        w->selected=-1;
+        gui_notify(msg);
     }
     dirty=1;
 }
 
-static void draw_bar(int x,int y,int w,int pct,u32 color,const char*label,
+static void draw_bar(int x,int y,int w,int pct,const char*label,
                      const char*value){
-    draw_text(x,y,label,COL_DIM);
-    draw_text_clip(x+w-text_width(value),y,value,COL_TEXT,w);
-    fill_rounded(x,y+18,w,10,5,0x0A0F22);
+    draw_ui_text(x,y,F_BODY,label,COL_DIM);
+    draw_ui_text(x+w-ui_text_width(F_BODY,value),y,F_BODY,value,accent_color);
+    fill_rounded(x,y+22,w,6,3,COL_SUNKEN);
     if(pct<0) pct=0;
     if(pct>100) pct=100;
-    if(pct) fill_rounded(x,y+18,w*pct/100,10,5,color);
+    if(pct) fill_rounded(x,y+22,w*pct/100,6,3,COL_DIM);
+}
+static void stat_card(int x,int y,int w,const char*label,
+                      const char*value,const char*sub,int icon){
+    fill_rounded(x,y,w,76,8,COL_PANEL2);
+    border_rounded(x,y,w,76,8,COL_EDGE);
+    draw_ui_text(x+16,y+12,F_CAP,label,COL_DIM);
+    draw_icon(icon,x+w-36,y+12,20,COL_DIM);
+    draw_ui_text_clip(x+16,y+28,F_TITLE,value,COL_TEXT,w-32);
+    draw_ui_text_clip(x+16,y+56,F_CAP,sub,COL_DIM,w-32);
 }
 static void draw_monitor(struct window*w,int cx,int cy,int cw,int ch){
     (void)w;
     u32 total_kb,used_kb,ht,hu,fb;
     pmm_stats(&total_kb,&used_kb);
     heap_stats(&ht,&hu,&fb);
-    char buf[96];
-    snprintf(buf,sizeof buf,"%u / %u MiB",used_kb/1024,total_kb/1024);
-    draw_bar(cx,cy,cw-8,total_kb?used_kb*100/total_kb:0,accent_color,
-             "physical memory",buf);
-    snprintf(buf,sizeof buf,"%u / %u KiB",hu/1024,ht/1024);
-    draw_bar(cx,cy+44,cw-8,ht?hu*100/ht:0,COL_VIOLET,"kernel heap",buf);
-    int y=cy+92;
-    snprintf(buf,sizeof buf,"uptime %u:%02u:%02u   cells %d   objects %d",
-             ticks/360000,(ticks/6000)%60,(ticks/100)%60,
-             task_count_active(),obj_count());
-    draw_text_clip(cx,y,buf,COL_TEXT,cw); y+=22;
-    snprintf(buf,sizeof buf,"desktop %ux%u  %d fps  mouse %d,%d  windows %d",
-             scr_w,scr_h,fps_value,mouse_x,mouse_y,window_count());
-    draw_text_clip(cx,y,buf,COL_DIM,cw); y+=22;
-    snprintf(buf,sizeof buf,"AI cell %d   net service cell %d   audit %u entries",
-             ai_service_pid(),net_service_pid(),audit_count());
-    draw_text_clip(cx,y,buf,COL_DIM,cw); y+=28;
-    draw_text_bold(cx,y,"cells",COL_WHITE); y+=20;
-    for(int i=0;i<MAX_TASKS&&y<cy+ch-16;i++){
+    char v1[48],v2[48],v3[48],s1[64],buf[128];
+    int card_w=(cw-16)/3;
+    snprintf(v1,sizeof v1,"%u MiB",used_kb/1024);
+    snprintf(s1,sizeof s1,"of %u MiB physical",total_kb/1024);
+    stat_card(cx,cy,card_w,"Memory",v1,s1,ICON_CPU);
+    snprintf(v2,sizeof v2,"%u KiB",hu/1024);
+    snprintf(s1,sizeof s1,"of %u KiB kernel heap",ht/1024);
+    stat_card(cx+card_w+8,cy,card_w,"Kernel heap",v2,s1,ICON_FILE);
+    snprintf(v3,sizeof v3,"%d cells",task_count_active());
+    snprintf(s1,sizeof s1,"up %u min  -  %d objects  -  %u audit",
+             ticks/6000,obj_count(),audit_count());
+    stat_card(cx+2*(card_w+8),cy,card_w,"System",v3,s1,ICON_CLOCK);
+    int y=cy+96;
+    snprintf(buf,sizeof buf,"%d%%",total_kb?used_kb*100/total_kb:0);
+    draw_bar(cx,y,cw,total_kb?used_kb*100/total_kb:0,"Physical memory",buf);
+    y+=44;
+    snprintf(buf,sizeof buf,"%d%%",ht?hu*100/ht:0);
+    draw_bar(cx,y,cw,ht?hu*100/ht:0,"Kernel heap",buf);
+    y+=52;
+    snprintf(buf,sizeof buf,"Uptime %u:%02u:%02u    Desktop %ux%u",
+             ticks/360000,(ticks/6000)%60,(ticks/100)%60,scr_w,scr_h);
+    draw_ui_text_clip(cx,y,F_CAP,buf,COL_DIM,cw);
+    y+=28;
+    draw_ui_text(cx,y,F_BOLD,"Cells",COL_TEXT);
+    y+=24;
+    draw_ui_text(cx,y,F_CAP,"#",COL_DIM);
+    draw_ui_text(cx+36,y,F_CAP,"Name",COL_DIM);
+    draw_ui_text(cx+240,y,F_CAP,"State",COL_DIM);
+    draw_ui_text(cx+340,y,F_CAP,"Type",COL_DIM);
+    draw_ui_text(cx+cw-ui_text_width(F_CAP,"Ticks"),y,F_CAP,"Ticks",COL_DIM);
+    y+=8;
+    fill_rect(cx,y,cw,1,COL_EDGE);
+    y+=8;
+    for(int i=0;i<MAX_TASKS&&y<cy+ch-20;i++){
         struct task*t=&tasks[i];
         if(t->state==TASK_UNUSED) continue;
-        snprintf(buf,sizeof buf,"%-3d %-16s %-8s %s ticks %u",t->id,t->name,
-                 t->state==TASK_DEAD?"dead":t->state==TASK_SLEEPING?"sleeping":
-                 t->state==TASK_WAITING?"waiting":"ready",
-                 t->is_user?"ring3":"kernel",t->ticks_used);
-        draw_text_clip(cx,y,buf,t->state==TASK_DEAD?COL_DIM:COL_TEXT,cw);
-        y+=17;
+        const char*state=t->state==TASK_DEAD?"Dead":
+            t->state==TASK_SLEEPING?"Sleeping":
+            t->state==TASK_WAITING?"Waiting":"Ready";
+        u32 dot=t->state==TASK_DEAD?COL_RED:
+                t->state==TASK_SLEEPING||t->state==TASK_WAITING?
+                COL_AMBER:COL_GREEN;
+        snprintf(buf,sizeof buf,"%d",t->id);
+        draw_ui_text(cx,y,F_BODY,buf,COL_DIM);
+        draw_ui_text_clip(cx+36,y,F_BODY,t->name,COL_TEXT,196);
+        draw_circle(cx+246,y+7,4,dot,1);
+        draw_ui_text(cx+258,y,F_BODY,state,COL_TEXT);
+        draw_ui_text(cx+340,y,F_BODY,t->is_user?"Ring 3":"Kernel",COL_DIM);
+        snprintf(buf,sizeof buf,"%u",t->ticks_used);
+        draw_ui_text(cx+cw-ui_text_width(F_BODY,buf),y,F_BODY,buf,COL_DIM);
+        y+=24;
     }
 }
 
 static void settings_save(void){
-    char buf[160];
-    snprintf(buf,sizeof buf,"accent=%d\nwallpaper=%d\nmouse_speed=%d\nicons=%d\nseconds=%d\n",
-             accent_idx,wallpaper_style,mouse_speed,icons_visible,seconds_visible);
+    char buf[192];
+    snprintf(buf,sizeof buf,
+             "theme=%s\naccent=%d\nwallpaper=%d\nmouse_speed=%d\n"
+             "icons=%d\nseconds=%d\n",
+             TH->name,accent_idx,wallpaper_style,mouse_speed,
+             icons_visible,seconds_visible);
     obj_replace(PR_USER,"desktop-settings","desktop settings",buf);
     obj_sync();
 }
-static void settings_load(void){
-    struct object*o=obj_find("desktop-settings");
-    if(!o) return;
+/* Bounded, validating parser. Unknown theme names are ignored (current
+ * theme kept); every numeric value is clamped to its legal range.
+ * Pre-1.2 files (accent=/wallpaper= only) load as Aurora + accent
+ * override, exactly as they looked before themes existed. */
+static void settings_parse(const char*content){
     const char*p;
-    if((p=strcasestr(o->content,"accent="))) accent_idx=atoi(p+7)%4;
-    if(accent_idx<0) accent_idx=0;
-    accent_color=accent_choices[accent_idx];
-    if((p=strcasestr(o->content,"wallpaper="))) wallpaper_style=atoi(p+10)%3;
-    if((p=strcasestr(o->content,"mouse_speed="))){
+    if((p=strcasestr(content,"theme="))){
+        char name[24]; int n=0;
+        p+=6;
+        while(p[n]&&p[n]!='\n'&&p[n]!='\r'&&p[n]!=' '&&n<23){
+            name[n]=p[n]; n++;
+        }
+        name[n]=0;
+        int idx=theme_from_name(name);
+        if(idx>=0) apply_theme(idx);
+    }
+    if((p=strcasestr(content,"accent="))){
+        int v=atoi(p+7);
+        if(v>=0&&v<4){ accent_idx=v; accent_color=accent_choices[v]; }
+        else { accent_idx=4; accent_color=TH->accent; }
+    }
+    if((p=strcasestr(content,"wallpaper="))){
+        int v=atoi(p+10);
+        wallpaper_style=(v>=0&&v<3)?v:0;
+    }
+    if((p=strcasestr(content,"mouse_speed="))){
         mouse_speed=atoi(p+12);
         if(mouse_speed<1)mouse_speed=1;
         if(mouse_speed>4)mouse_speed=4;
     }
-    if((p=strcasestr(o->content,"icons="))) icons_visible=atoi(p+6)!=0;
-    if((p=strcasestr(o->content,"seconds="))) seconds_visible=atoi(p+8)!=0;
+    if((p=strcasestr(content,"icons="))) icons_visible=atoi(p+6)!=0;
+    if((p=strcasestr(content,"seconds="))) seconds_visible=atoi(p+8)!=0;
 }
+static void settings_load(void){
+    struct object*o=obj_find("desktop-settings");
+    if(o) settings_parse(o->content);
+}
+/* Settings layout (content-local coords, shared by draw + click).
+ * Sidebar navigation: Appearance / Desktop / System / Permissions.
+ * Appearance cards are miniature windows in each theme's own colours;
+ * accent appears only on the selected card and the switches. */
+#define SET_SIDE_W 168
+#define SET_MAIN_X 192
+#define SET_CARD_Y 64
+#define SET_CARD_H 104
+#define SET_ACCENT_Y (SET_CARD_Y+2*(SET_CARD_H+8)+16)
+#define SET_WP_Y (SET_ACCENT_Y+52)
+static int settings_card_w(int cw){
+    return (cw-SET_MAIN_X-24)/4;
+}
+static void settings_card_rect(int i,int cw,int*x,int*y){
+    int w=settings_card_w(cw);
+    *x=SET_MAIN_X+(i%4)*(w+8);
+    *y=SET_CARD_Y+(i/4)*(SET_CARD_H+8);
+}
+static void draw_theme_card(int i,int x,int y,int w,int h){
+    const struct theme*t=&themes[i];
+    int selected=(i==theme_idx);
+    int ph=h-32;                        /* preview height */
+    /* miniature window: wallpaper, title bar, sidebar, text lines */
+    fill_rounded_grad(x,y,w,ph,8,t->bg_top,t->bg_bot);
+    int mx=x+12,my=y+10,mw=w-24,mh=ph-20;
+    fill_rounded(mx+2,my+3,mw,mh,6,t->shadow);
+    fill_rounded(mx,my,mw,mh,6,t->panel);
+    border_rounded(mx,my,mw,mh,6,t->edge);
+    fill_rect(mx,my+14,mw,1,t->edge);   /* title divider */
+    draw_circle(mx+9,my+7,3,t->accent,1);
+    fill_rect(mx+16,my+5,mw/4,4,t->dim);
+    fill_rounded(mx+6,my+20,mw/4,mh-26,4,t->panel2);
+    fill_rect(mx+mw/4+14,my+23,mw*2/5,4,t->text);
+    fill_rect(mx+mw/4+14,my+32,mw/3,3,t->dim);
+    fill_rect(mx+mw/4+14,my+39,mw/4,3,t->dim);
+    fill_rounded(mx+mw/4+14,my+mh-15,30,9,4,t->accent);
+    border_rounded(x,y,w,ph,8,selected?accent_color:COL_EDGE);
+    if(selected){
+        border_rounded(x+1,y+1,w-2,ph-2,7,accent_color);
+        draw_circle(x+w-14,y+14,9,accent_color,1);
+        draw_icon(ICON_CHECK,x+w-20,y+8,12,accent_on());
+    }
+    draw_ui_text(x+2,y+ph+8,F_BOLD,t->label,COL_TEXT);
+    const char*kind=t->light?"Light":"Dark";
+    draw_ui_text(x+w-ui_text_width(F_CAP,kind)-2,y+ph+10,F_CAP,kind,COL_DIM);
+}
+static void settings_heading(int cx,int cy,const char*title,
+                             const char*desc){
+    draw_ui_text(cx,cy,F_TITLE,title,COL_TEXT);
+    draw_ui_text(cx,cy+28,F_CAP,desc,COL_DIM);
+}
+static void setting_row(int x,int y,int w,const char*label,
+                        const char*desc,int on){
+    draw_ui_text(x,y,F_BODY,label,COL_TEXT);
+    draw_ui_text(x,y+20,F_CAP,desc,COL_DIM);
+    draw_switch(x+w-44,y+4,on);
+}
+static const char*set_pages[4]={"Appearance","Desktop","System","Permissions"};
+static const int set_page_icons[4]={ICON_PALETTE,ICON_MONITOR_UI,
+                                    ICON_CPU,ICON_SHIELD};
 static void draw_settings(struct window*w,int cx,int cy,int cw,int ch){
-    (void)w; (void)ch;
-    int y=cy;
-    char buf[128];
-    draw_text_bold(cx,y,"Display",COL_WHITE); y+=22;
-    snprintf(buf,sizeof buf,"VESA framebuffer %ux%u x32, double-buffered, %d fps",
-             scr_w,scr_h,fps_value);
-    draw_text_clip(cx,y,buf,COL_DIM,cw); y+=26;
-    draw_text(cx,y,"Accent",COL_TEXT);
+    char buf[160];
+    int main_x=cx+SET_MAIN_X,main_w=cw-SET_MAIN_X;
+    /* sidebar */
+    fill_rounded(cx,cy,SET_SIDE_W,ch,12,COL_PANEL2);
+    border_rounded(cx,cy,SET_SIDE_W,ch,12,COL_EDGE);
     for(int i=0;i<4;i++){
-        int x=cx+110+i*44;
-        fill_rounded(x,y-4,34,24,6,accent_choices[i]);
-        if(i==accent_idx) border_rect(x-2,y-6,38,28,COL_WHITE);
+        int iy=cy+12+i*48;
+        int sel=(w->settings_page==i);
+        int hover=point_in(mouse_x,mouse_y,cx+8,iy,SET_SIDE_W-16,40);
+        if(sel) fill_rounded(cx+8,iy,SET_SIDE_W-16,40,8,surf_selected());
+        else if(hover) fill_rounded(cx+8,iy,SET_SIDE_W-16,40,8,surf_hover());
+        if(sel) fill_rounded(cx+8,iy+10,3,20,1,accent_color);
+        draw_icon(set_page_icons[i],cx+20,iy+10,20,
+                  sel?accent_color:COL_DIM);
+        draw_ui_text(cx+50,iy+12,F_BODY,set_pages[i],
+                     sel?COL_TEXT:COL_DIM);
     }
-    draw_text(cx+292,y,accent_names[accent_idx],COL_DIM); y+=34;
-    draw_text(cx,y,"Wallpaper",COL_TEXT);
-    const char*wp[3]={"Orbit","Grid","Plain"};
-    for(int i=0;i<3;i++)
-        draw_button(cx+110+i*92,y-6,84,28,wp[i],wallpaper_style==i);
-    y+=38;
-    draw_text_bold(cx,y,"Input",COL_WHITE); y+=24;
-    draw_text(cx,y,"Mouse speed",COL_TEXT);
-    draw_button(cx+110,y-6,34,28,"-",0);
-    snprintf(buf,sizeof buf,"%d",mouse_speed);
-    draw_text(cx+158,y,buf,COL_WHITE);
-    draw_button(cx+182,y-6,34,28,"+",0);
-    snprintf(buf,sizeof buf,"PS/2 mouse %s, keyboard IRQ1",
-             mouse_present()?"present":"not detected");
-    draw_text_clip(cx+232,y,buf,COL_DIM,cw-232); y+=36;
-    draw_button(cx,y,190,30,icons_visible?"Desktop icons: on":"Desktop icons: off",0);
-    draw_button(cx+200,y,190,30,seconds_visible?"Clock seconds: on":"Clock seconds: off",0);
-    y+=44;
-    draw_text_bold(cx,y,"App permissions (app-sandbox)",COL_WHITE); y+=24;
-    struct { const char*name; u32 right; } perms[4]={
-        {"GUI",RIGHT_GUI},{"AI",RIGHT_AI},{"INPUT",RIGHT_INPUT},{"IPC",RIGHT_IPC}
-    };
-    for(int i=0;i<4;i++){
-        int on=(cap_rights_of(PR_APP)&perms[i].right)!=0;
-        char label[48];
-        snprintf(label,sizeof label,"%s: %s",perms[i].name,on?"granted":"withheld");
-        draw_button(cx+(i%2)*200,y+(i/2)*38,190,30,label,on);
+    draw_ui_text(cx+20,cy+ch-44,F_BOLD,"Noema 1.4",COL_DIM);
+    draw_ui_text(cx+20,cy+ch-26,F_CAP,"Open Mind",COL_DIM);
+    if(w->settings_page==0){
+        settings_heading(main_x,cy,"Appearance",
+                         "Themes apply instantly and re-skin every app");
+        for(int i=0;i<THEME_COUNT;i++){
+            int x,y;
+            settings_card_rect(i,cw,&x,&y);
+            draw_theme_card(i,cx+x,cy+y,settings_card_w(cw),SET_CARD_H);
+        }
+        int y=cy+SET_ACCENT_Y;
+        draw_ui_text(main_x,y+8,F_BOLD,"Accent",COL_TEXT);
+        for(int i=0;i<4;i++){
+            int ccx=main_x+104+i*44;
+            draw_circle(ccx,y+16,13,accent_choices[i],1);
+            if(i==accent_idx)
+                draw_circle_thick(ccx,y+16,16,accent_color,2);
+            else
+                draw_circle_thick(ccx,y+16,13,COL_EDGE,1);
+        }
+        if(accent_idx<4)
+            draw_button(main_x+292,y,148,32,"Use theme accent",0);
+        else
+            draw_ui_text(main_x+292,y+8,F_CAP,"Using theme accent",COL_DIM);
+        y=cy+SET_WP_Y;
+        draw_ui_text(main_x,y+16,F_BOLD,"Wallpaper",COL_TEXT);
+        static const char*wp[3]={"Orbit","Grid","Plain"};
+        for(int i=0;i<3;i++){
+            int tx=main_x+104+i*116;
+            fill_rounded_grad(tx,y,104,52,8,COL_BG_TOP,COL_BG_BOT);
+            if(i==0)
+                draw_circle_thick(tx+72,y+26,17,
+                                  blend_color(COL_VIOLET,COL_BG_BOT,90),1);
+            else if(i==1){
+                for(int gx=tx+13;gx<tx+104;gx+=13)
+                    fill_rect(gx,y+4,1,44,blend_color(COL_EDGE,COL_BG_BOT,110));
+                for(int gy=y+13;gy<y+52;gy+=13)
+                    fill_rect(tx+4,gy,96,1,blend_color(COL_EDGE,COL_BG_BOT,110));
+            }
+            border_rounded(tx,y,104,52,8,
+                           wallpaper_style==i?accent_color:COL_EDGE);
+            if(wallpaper_style==i)
+                border_rounded(tx+1,y+1,102,50,7,accent_color);
+            draw_ui_text(tx+2,y+56,F_CAP,wp[i],
+                         wallpaper_style==i?COL_TEXT:COL_DIM);
+        }
+        return;
     }
-    y+=84;
-    draw_text_bold(cx,y,"Network & system",COL_WHITE); y+=22;
-    {
+    if(w->settings_page==1){
+        settings_heading(main_x,cy,"Desktop","Shell behaviour and input");
+        int y=cy+72;
+        setting_row(main_x,y,main_w,"Desktop icons",
+                    "Show Files, Browser, AI and Settings on the desktop",
+                    icons_visible);
+        y+=64;
+        setting_row(main_x,y,main_w,"Clock seconds",
+                    "Show seconds in the top bar clock",seconds_visible);
+        y+=72;
+        draw_ui_text(main_x,y,F_BODY,"Mouse speed",COL_TEXT);
+        draw_ui_text(main_x,y+20,F_CAP,"Pointer acceleration step",COL_DIM);
+        int sx=main_x+main_w-176;
+        fill_rounded(sx,y+2,176,32,8,COL_PANEL2);
+        border_rounded(sx,y+2,176,32,8,COL_EDGE);
+        for(int i=0;i<4;i++){
+            int bx=sx+4+i*43;
+            if(mouse_speed==i+1){
+                fill_rounded(bx,y+6,40,24,6,surf_selected());
+                border_rounded(bx,y+6,40,24,6,accent_color);
+            }
+            snprintf(buf,sizeof buf,"%d",i+1);
+            draw_ui_text(bx+(40-ui_text_width(F_BODY,buf))/2,y+10,
+                         F_BODY,buf,mouse_speed==i+1?COL_TEXT:COL_DIM);
+        }
+        return;
+    }
+    if(w->settings_page==2){
+        settings_heading(main_x,cy,"System","Display, network and about");
+        int y=cy+72;
+        struct { const char*label; char value[96]; } rows[7];
+        rows[0].label="Display";
+        snprintf(rows[0].value,sizeof rows[0].value,
+                 "%u x %u, double-buffered",scr_w,scr_h);
+        rows[1].label="Input";
+        snprintf(rows[1].value,sizeof rows[1].value,
+                 "PS/2 mouse %s, keyboard IRQ1, USB HID, virtio-tablet",
+                 mouse_present()?"present":"not detected");
+        rows[2].label="Network";
         struct net_status nst;
         if(net_status_cached(&nst)==0)
-            snprintf(buf,sizeof buf,"%s %u.%u.%u.%u via %u.%u.%u.%u (DHCP %s)",
+            snprintf(rows[2].value,sizeof rows[2].value,
+                     "%s %u.%u.%u.%u via %u.%u.%u.%u, DHCP %s",
                      virtio_present()?"virtio-net":"e1000",
                      nst.ip>>24,(nst.ip>>16)&255,(nst.ip>>8)&255,nst.ip&255,
                      nst.gateway>>24,(nst.gateway>>16)&255,
                      (nst.gateway>>8)&255,nst.gateway&255,
                      nst.dhcp_state==2?"bound":"pending");
         else
-            snprintf(buf,sizeof buf,"network service not answering");
+            snprintf(rows[2].value,sizeof rows[2].value,
+                     "Network service not answering");
+        rows[3].label="Storage";
+        snprintf(rows[3].value,sizeof rows[3].value,
+                 "%d objects in the capability-gated object store",
+                 obj_count());
+        rows[4].label="Memory";
+        {
+            u32 tk,uk;
+            pmm_stats(&tk,&uk);
+            snprintf(rows[4].value,sizeof rows[4].value,
+                     "%u of %u MiB physical in use",uk/1024,tk/1024);
+        }
+        rows[5].label="Uptime";
+        snprintf(rows[5].value,sizeof rows[5].value,"%u:%02u:%02u",
+                 ticks/360000,(ticks/6000)%60,(ticks/100)%60);
+        rows[6].label="About";
+        snprintf(rows[6].value,sizeof rows[6].value,
+                 "Noema 1.4 Open Mind - theme %s, AI cell %d, %u audit entries",
+                 TH->label,ai_service_pid(),audit_count());
+        for(int i=0;i<7;i++){
+            draw_ui_text(main_x,y,F_BODY,rows[i].label,COL_TEXT);
+            draw_ui_text_clip(main_x+120,y,F_BODY,rows[i].value,COL_DIM,
+                              main_w-120);
+            y+=34;
+            if(i<6) fill_rect(main_x,y-11,main_w,1,COL_EDGE);
+        }
+        draw_button(main_x,y+8,140,32,"Ping gateway",0);
+        return;
     }
-    draw_text_clip(cx,y,buf,COL_DIM,cw-110);
-    draw_button(cx+cw-104,y-6,96,28,"Ping",0);
-    y+=30;
-    snprintf(buf,sizeof buf,"Noema 1.1, %d objects, AI cell %d, audit %u",
-             obj_count(),ai_service_pid(),audit_count());
-    draw_text_clip(cx,y,buf,COL_DIM,cw);
+    /* Permissions */
+    settings_heading(main_x,cy,"Permissions",
+                     "What sandboxed apps may do. Changes are audited");
+    struct { const char*name; const char*desc; u32 right; } perms[4]={
+        {"Graphical windows","Apps may open capability-gated windows",RIGHT_GUI},
+        {"AI requests","Apps may ask the local model",RIGHT_AI},
+        {"Input events","Apps may receive keyboard and mouse input",RIGHT_INPUT},
+        {"Inter-process messages","Apps may exchange IPC messages",RIGHT_IPC},
+    };
+    int y=cy+72;
+    for(int i=0;i<4;i++){
+        int on=(cap_rights_of(PR_APP)&perms[i].right)!=0;
+        setting_row(main_x,y,main_w,perms[i].name,perms[i].desc,on);
+        y+=64;
+    }
+    draw_ui_wrap(main_x,y+8,main_w,F_CAP,
+                 "The AI assistant can never change these silently: "
+                 "grants it proposes wait for your confirmation.",
+                 COL_DIM,3);
 }
 static void settings_click(struct window*w,int lx,int ly,int cw,int ch){
-    (void)w;(void)cw;(void)ch;
-    int y=22+26;                        /* accent row */
-    if(ly>=y-4&&ly<y+20){
-        for(int i=0;i<4;i++) if(point_in(lx,ly,110+i*44,y-4,34,24)){
-            accent_idx=i; accent_color=accent_choices[i];
-            settings_save(); gui_notify("accent changed"); dirty=1; return;
+    (void)ch;
+    if(point_in(lx,ly,0,0,SET_SIDE_W,ch)){
+        for(int i=0;i<4;i++)
+            if(point_in(lx,ly,8,12+i*48,SET_SIDE_W-16,40)){
+                w->settings_page=i; dirty=1; return;
+            }
+        return;
+    }
+    int main_w=cw-SET_MAIN_X;
+    if(w->settings_page==0){
+        for(int i=0;i<THEME_COUNT;i++){
+            int x,y;
+            settings_card_rect(i,cw,&x,&y);
+            if(point_in(lx,ly,x,y,settings_card_w(cw),SET_CARD_H)){
+                apply_theme(i);
+                settings_save();
+                dirty=1; return;
+            }
         }
-    }
-    y+=34;                              /* wallpaper row */
-    if(ly>=y-6&&ly<y+22){
-        for(int i=0;i<3;i++) if(point_in(lx,ly,110+i*92,y-6,84,28)){
-            wallpaper_style=i; settings_save();
-            gui_notify("wallpaper changed"); dirty=1; return;
+        int y=SET_ACCENT_Y;
+        for(int i=0;i<4;i++){
+            int ccx=SET_MAIN_X+104+i*44;
+            if(point_in(lx,ly,ccx-16,y,32,32)){
+                accent_idx=i; accent_color=accent_choices[i];
+                settings_save(); dirty=1; return;
+            }
         }
+        if(accent_idx<4&&point_in(lx,ly,SET_MAIN_X+292,y,148,32)){
+            accent_idx=4; accent_color=TH->accent;
+            settings_save(); dirty=1; return;
+        }
+        y=SET_WP_Y;
+        for(int i=0;i<3;i++)
+            if(point_in(lx,ly,SET_MAIN_X+104+i*116,y,104,52)){
+                wallpaper_style=i; settings_save(); dirty=1; return;
+            }
+        return;
     }
-    y+=38+24;                           /* mouse speed row */
-    if(point_in(lx,ly,110,y-6,34,28)&&mouse_speed>1){
-        mouse_speed--; settings_save(); dirty=1; return;
+    if(w->settings_page==1){
+        int y=72;
+        if(point_in(lx,ly,SET_MAIN_X+main_w-48,y,48,36)){
+            icons_visible=!icons_visible; settings_save(); dirty=1; return;
+        }
+        y+=64;
+        if(point_in(lx,ly,SET_MAIN_X+main_w-48,y,48,36)){
+            seconds_visible=!seconds_visible; settings_save(); dirty=1;
+            return;
+        }
+        y+=72;
+        int sx=SET_MAIN_X+main_w-176;
+        for(int i=0;i<4;i++)
+            if(point_in(lx,ly,sx+4+i*43,y+2,40,32)){
+                mouse_speed=i+1; settings_save(); dirty=1; return;
+            }
+        return;
     }
-    if(point_in(lx,ly,182,y-6,34,28)&&mouse_speed<4){
-        mouse_speed++; settings_save(); dirty=1; return;
+    if(w->settings_page==2){
+        int y=72+7*34+8;
+        if(point_in(lx,ly,SET_MAIN_X,y,140,32)){
+            gui_notify(net_ping_as(PR_USER)==0?
+                       "Gateway ping succeeded":"Gateway ping failed");
+            dirty=1;
+        }
+        return;
     }
-    y+=36;                              /* toggles */
-    if(point_in(lx,ly,0,y,190,30)){
-        icons_visible=!icons_visible; settings_save(); dirty=1; return;
-    }
-    if(point_in(lx,ly,200,y,190,30)){
-        seconds_visible=!seconds_visible; settings_save(); dirty=1; return;
-    }
-    y+=44+24;                           /* permissions */
     struct { const char*name; u32 right; } perms[4]={
-        {"GUI",RIGHT_GUI},{"AI",RIGHT_AI},{"INPUT",RIGHT_INPUT},{"IPC",RIGHT_IPC}
+        {"GUI",RIGHT_GUI},{"AI",RIGHT_AI},
+        {"INPUT",RIGHT_INPUT},{"IPC",RIGHT_IPC},
     };
+    int y=72;
     for(int i=0;i<4;i++){
-        if(point_in(lx,ly,(i%2)*200,y+(i/2)*38,190,30)){
-            if(cap_rights_of(PR_APP)&perms[i].right)
-                cap_revoke(PR_APP,perms[i].right);
-            else
-                cap_grant(PR_APP,perms[i].right,0);
-            char msg[64];
-            snprintf(msg,sizeof msg,"app %s permission toggled",perms[i].name);
+        if(point_in(lx,ly,SET_MAIN_X+main_w-48,y,48,36)){
+            int on=(cap_rights_of(PR_APP)&perms[i].right)!=0;
+            if(on) cap_revoke(PR_APP,perms[i].right);
+            else cap_grant(PR_APP,perms[i].right,0);
+            char msg[72];
+            snprintf(msg,sizeof msg,"App %s permission %s",
+                     perms[i].name,on?"revoked":"granted");
             gui_notify(msg);
             audit_log(PR_USER,"desktop permission toggle",1);
             dirty=1; return;
         }
-    }
-    y+=84+22;                           /* network ping */
-    if(point_in(lx,ly,cw-104,y-6,96,28)){
-        gui_notify(net_ping_as(PR_USER)==0?"gateway ping ok":"gateway ping failed");
-        dirty=1;
+        y+=64;
     }
 }
 
 static void fmt_ip(char*buf,int cap,u32 ip){
     snprintf(buf,cap,"%u.%u.%u.%u",ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255);
 }
-/* ---------------- Browser (HTTP/HTTPS, HTML subset, no JS) ---------- */
-#define BROWSER_MAX_LINES 220
-struct browser_line { char text[104]; char url[160]; int is_link,heading; };
-static struct browser_line browser_lines[BROWSER_MAX_LINES];
-static int browser_line_count;
-static char browser_status[192]="Enter an http:// or https:// address";
-static char browser_current_url[256];
-static char browser_history[8][256];
-static int browser_history_count;
-static char browser_trust_fp[65];
-static char browser_trust_host[128];
-static u8 browser_response[24576];
-
-static void browser_add_line(const char*text,int heading){
-    if(browser_line_count>=BROWSER_MAX_LINES) return;
-    struct browser_line*l=&browser_lines[browser_line_count++];
-    memset(l,0,sizeof *l);
-    strncpy(l->text,text,sizeof l->text-1);
-    l->heading=heading;
-}
-static char browser_cur[104];
-static int browser_cur_len,browser_cur_heading;
-static char browser_link_url[160];
-static int browser_link_line;
-static void browser_flush_line(void){
-    while(browser_cur_len>0&&browser_cur[browser_cur_len-1]==' ')
-        browser_cur[--browser_cur_len]=0;
-    if(browser_cur_len>0){
-        browser_add_line(browser_cur,browser_cur_heading);
-        if(browser_link_url[0]&&browser_link_line<0)
-            browser_link_line=browser_line_count-1;
-    }
-    browser_cur_len=0;
-    browser_cur[0]=0;
-}
-static void browser_putc(char c){
-    if(c=='\n'){ browser_flush_line(); return; }
-    if(c=='\t') c=' ';
-    if(c==' '&&(browser_cur_len==0||browser_cur[browser_cur_len-1]==' '))
-        return;
-    if(browser_cur_len>=100){
-        /* wrap at last space if possible */
-        int cut=browser_cur_len;
-        for(int i=browser_cur_len-1;i>40;i--)
-            if(browser_cur[i]==' '){ cut=i; break; }
-        char rest[104];
-        strncpy(rest,browser_cur+cut+(browser_cur[cut]==' '?1:0),
-                sizeof rest-1);
-        rest[sizeof rest-1]=0;
-        browser_cur[cut]=0;
-        browser_cur_len=cut;
-        browser_flush_line();
-        strncpy(browser_cur,rest,sizeof browser_cur-1);
-        browser_cur_len=strlen(browser_cur);
-        if(c==' ') return;
-    }
-    if(browser_cur_len<103){
-        browser_cur[browser_cur_len++]=c;
-        browser_cur[browser_cur_len]=0;
+/* ---------------- Browser v1.5 "Real Web" (kernel/browser.c) ----- */
+static int br_address_focus=1;
+static void browser_sync_input(struct window*w){
+    const char*url=browser_current_url();
+    if(url[0]&&strcmp(w->input,url)!=0){
+        strncpy(w->input,url,sizeof w->input-1);
+        w->input[sizeof w->input-1]=0;
+        w->input_len=strlen(w->input);
     }
 }
-static void browser_puts(const char*s){
-    while(*s) browser_putc(*s++);
+#define BR_TAB_H 28
+#define BR_TOOL_Y 32
+#define BR_PAGE_Y 88
+static int br_sidebar_w(int cw){
+    return (browser_sidebar_open()&&cw>640)?264:0;
 }
-static int tag_is(const char*tag,const char*name){
-    int n=strlen(name);
-    return !strncasecmp(tag,name,n)&&
-           (tag[n]==0||tag[n]==' '||tag[n]=='/'||tag[n]=='>');
+static int br_pending_bar(void){
+    char host[128],fp[65];
+    return browser_agent_pending()||browser_download_pending()||
+           browser_trust_pending(host,sizeof host,fp,sizeof fp);
 }
-static void browser_render_html(const char*html,int len){
-    browser_line_count=0;
-    browser_cur_len=0; browser_cur[0]=0; browser_cur_heading=0;
-    browser_link_url[0]=0; browser_link_line=-1;
-    int i=0,in_script=0,in_style=0,in_title=0;
-    char title[96]={0};
-    while(i<len){
-        if(html[i]=='<'){
-            int j=i+1;
-            while(j<len&&html[j]!='>'&&j-i<512) j++;
-            char tag[512];
-            int taglen=j-i-1;
-            if(taglen>511) taglen=511;
-            memcpy(tag,html+i+1,taglen);
-            tag[taglen]=0;
-            int closing=tag[0]=='/';
-            const char*t=closing?tag+1:tag;
-            if(tag_is(t,"script")) in_script=!closing;
-            else if(tag_is(t,"style")) in_style=!closing;
-            else if(tag_is(t,"title")){
-                in_title=!closing;
-                if(closing&&title[0]){
-                    browser_flush_line();
-                    browser_cur_heading=1;
-                    browser_puts(title);
-                    browser_flush_line();
-                    browser_cur_heading=0;
-                    browser_flush_line();
-                }
-            }
-            else if(!in_script&&!in_style){
-                if(tag_is(t,"h1")||tag_is(t,"h2")||tag_is(t,"h3")){
-                    browser_flush_line();
-                    browser_cur_heading=closing?0:1;
-                    if(closing) browser_flush_line();
-                } else if(tag_is(t,"p")||tag_is(t,"div")||tag_is(t,"br")||
-                          tag_is(t,"tr")||tag_is(t,"li")||
-                          tag_is(t,"ul")||tag_is(t,"ol")||
-                          tag_is(t,"blockquote")||tag_is(t,"pre")){
-                    browser_flush_line();
-                    if(tag_is(t,"li")&&!closing) browser_puts("- ");
-                } else if(tag_is(t,"a")){
-                    if(!closing){
-                        const char*href=strcasestr(tag,"href=");
-                        browser_link_url[0]=0;
-                        browser_link_line=-1;
-                        if(href){
-                            href+=5;
-                            char quote=0;
-                            if(*href=='"'||*href=='\'') quote=*href++;
-                            int k=0;
-                            while(*href&&k<159&&
-                                  (quote?*href!=quote:
-                                         (*href!=' '&&*href!='>')))
-                                browser_link_url[k++]=*href++;
-                            browser_link_url[k]=0;
-                        }
-                        browser_puts(" [");
-                    } else {
-                        browser_puts("] ");
-                        if(browser_link_url[0]){
-                            browser_flush_line();
-                            if(browser_link_line>=0){
-                                struct browser_line*l=
-                                    &browser_lines[browser_link_line];
-                                strncpy(l->url,browser_link_url,
-                                        sizeof l->url-1);
-                                l->is_link=1;
-                            }
-                            browser_link_url[0]=0;
-                            browser_link_line=-1;
-                        }
+static void draw_browser(struct window*w,int cx,int cy,int cw,int ch){
+    browser_init();
+    browser_pump();
+    browser_sync_input(w);
+    int sidebar_w=br_sidebar_w(cw);
+    int page_w=cw-sidebar_w-(sidebar_w?12:0);
+    browser_set_viewport(page_w-16);
+    /* tab strip */
+    int tx=cx;
+    for(int i=0;i<BR_MAX_TABS;i++){
+        const char*title=browser_tab_title(i);
+        if(!title[0]&&browser_tab_count()<=i) continue;
+        if(!browser_tab_url(i)[0]&&i>=browser_tab_count()&&
+           i!=browser_tab_active()) continue;
+        int tw=148;
+        if(tx+tw>cx+cw-76) break;
+        int active=i==browser_tab_active();
+        fill_rounded(tx,cy,tw,BR_TAB_H,8,
+                     active?COL_PANEL2:COL_SUNKEN);
+        if(active) border_rounded(tx,cy,tw,BR_TAB_H,8,accent_color);
+        char label[64];
+        snprintf(label,sizeof label,"%s%s",browser_tab_private(i)?
+                 "Private: ":"",title[0]?title:"New tab");
+        draw_ui_text_clip(tx+10,cy+7,F_CAP,label,
+                          active?COL_TEXT:COL_DIM,tw-20);
+        tx+=tw+6;
+    }
+    draw_button(cx+cw-70,cy,32,BR_TAB_H,"+",0);
+    draw_button(cx+cw-34,cy,34,BR_TAB_H,"Priv",0);
+    /* toolbar: back / reload / intention bar / Go / AI */
+    int ty=cy+BR_TOOL_Y;
+    draw_button_style(cx,ty,36,32,"",0);
+    draw_icon(ICON_ARROW_LEFT,cx+10,ty+8,16,COL_TEXT);
+    draw_button_style(cx+40,ty,36,32,"",0);
+    draw_icon(ICON_ROTATE_CW,cx+50,ty+8,16,COL_TEXT);
+    input_box_icon(cx+84,ty,cw-84-132,w->input,
+                   "URL, search, question or task",br_address_focus,
+                   !strncmp(w->input,"https://",8)?ICON_LOCK:ICON_AI);
+    draw_button(cx+cw-124,ty,56,32,"Go",1);
+    draw_button_icon(cx+cw-64,ty,64,32,"AI",
+                     browser_sidebar_open()?1:0,ICON_AI);
+    if(browser_loading()){
+        int seg=140;
+        int sx=cx+((ticks*6)%(cw+seg))-seg;
+        clip_set(cx,ty+34,cw,3);
+        fill_rounded(sx,ty+34,seg,3,1,accent_color);
+        clip_reset();
+    }
+    draw_ui_text_clip(cx,cy+70,F_CAP,browser_status(),COL_DIM,cw);
+    /* page viewport */
+    int page_y=cy+BR_PAGE_Y;
+    int pending=br_pending_bar();
+    int page_h=ch-BR_PAGE_Y-(pending?44:0);
+    fill_rounded(cx,page_y,page_w,page_h,8,0xFFFFFF);
+    border_rounded(cx,page_y,page_w,page_h,8,COL_EDGE);
+    int count=0,total_h=0;
+    const struct br_ditem*items=browser_items(&count,&total_h);
+    int scroll=browser_scroll();
+    clip_set(cx+2,page_y+2,page_w-4,page_h-4);
+    for(int i=0;i<count;i++){
+        const struct br_ditem*d=&items[i];
+        int x=cx+8+d->x,y=page_y+8+d->y-scroll;
+        if(y+d->h<page_y||y>page_y+page_h) continue;
+        if(d->kind==BR_DI_RECT){
+            fill_rounded(x,y,d->w,d->h,6,d->bg);
+            if(d->checked) border_rounded(x,y,d->w,d->h,6,d->color);
+        } else if(d->kind==BR_DI_TEXT){
+            const struct ui_font*f=d->heading==0?F_CAP:
+                d->heading>=2?F_TITLE:(d->bold?F_BOLD:F_BODY);
+            draw_ui_text_clip(x,y,f,d->text,d->color,page_w-16-d->x);
+        } else if(d->kind==BR_DI_IMAGE){
+            int iw=0,ih=0;
+            const u8*pixels=browser_image_pixels(d->img,&iw,&ih);
+            if(pixels&&iw>0&&ih>0){
+                for(int yy=0;yy<d->h;yy++){
+                    int sy=yy*ih/d->h;
+                    for(int xx=0;xx<d->w;xx++){
+                        int sx=xx*iw/d->w;
+                        const u8*p=pixels+(sy*iw+sx)*3;
+                        px(x+xx,y+yy,((u32)p[0]<<16)|((u32)p[1]<<8)|p[2]);
                     }
                 }
             }
-            i=j+1;
-            continue;
-        }
-        if(in_script||in_style){ i++; continue; }
-        if(html[i]=='&'){
-            int semi=i;
-            while(semi<len&&html[semi]!=';'&&semi-i<10) semi++;
-            if(semi<len&&html[semi]==';'){
-                char ent[12];
-                int elen=semi-i-1;
-                if(elen>11) elen=11;
-                memcpy(ent,html+i+1,elen); ent[elen]=0;
-                char c=0;
-                if(!strcmp(ent,"amp")) c='&';
-                else if(!strcmp(ent,"lt")) c='<';
-                else if(!strcmp(ent,"gt")) c='>';
-                else if(!strcmp(ent,"quot")) c='"';
-                else if(!strcmp(ent,"apos")||!strcmp(ent,"#39")) c='\'';
-                else if(!strcmp(ent,"nbsp")) c=' ';
-                else if(ent[0]=='#'){
-                    int v=atoi(ent+1);
-                    if(v>=32&&v<127) c=(char)v;
-                }
-                if(c){
-                    if(in_title){
-                        int tl=strlen(title);
-                        if(tl<94){ title[tl]=c; title[tl+1]=0; }
-                    } else browser_putc(c);
-                    i=semi+1;
-                    continue;
-                }
+        } else if(d->kind==BR_DI_FIELD){
+            if(d->w<=24&&d->h<=24){
+                fill_rounded(x,y,18,18,4,0xFFFFFF);
+                border_rounded(x,y,18,18,4,0x94A3B8);
+                if(d->checked)
+                    fill_rounded(x+4,y+4,10,10,2,accent_color);
+            } else {
+                int focused=d->node==browser_focused_field()&&
+                            !br_address_focus;
+                fill_rounded(x,y,d->w,d->h,6,0xFFFFFF);
+                border_rounded(x,y,d->w,d->h,6,
+                               focused?accent_color:0xCBD5E1);
+                draw_ui_text_clip(x+10,y+(d->h-13)/2,F_BODY,d->text,
+                                  d->color==0x94A3B8?0x94A3B8:0x17202E,
+                                  d->w-20);
             }
+        } else if(d->kind==BR_DI_BUTTON){
+            fill_rounded(x,y,d->w,d->h,6,d->bg);
+            int tw=ui_text_width(F_BOLD,d->text);
+            draw_ui_text_clip(x+(d->w-tw)/2,y+(d->h-13)/2,F_BOLD,
+                              d->text,d->color,d->w-12);
         }
-        char c=html[i++];
-        if(c=='\r') continue;
-        if(in_title){
-            int tl=strlen(title);
-            if(tl<94&&c!='\n'){ title[tl]=c; title[tl+1]=0; }
-            continue;
+    }
+    clip_reset();
+    if(count==0){
+        draw_icon(ICON_BROWSER,cx+24,page_y+24,28,COL_DIM);
+        draw_ui_wrap(cx+68,page_y+24,page_w-96,F_BODY,
+                     "Real Web: CSS layout, images, forms, cookies, "
+                     "tabs, JavaScript in an isolated renderer cell, "
+                     "and a local AI sidebar. Type a URL, a search, "
+                     "a question, or a task above.",0x475569,4);
+    }
+    draw_scrollbar(cx+page_w-10,page_y+8,page_h-16,total_h,page_h,
+                   scroll);
+    /* AI sidebar */
+    if(sidebar_w){
+        int sx=cx+page_w+12;
+        fill_rounded(sx,page_y,sidebar_w,page_h,8,COL_PANEL2);
+        border_rounded(sx,page_y,sidebar_w,page_h,8,COL_EDGE);
+        draw_icon(ICON_AI,sx+12,page_y+10,16,accent_color);
+        draw_ui_text(sx+34,page_y+10,F_BOLD,"AI sidebar",COL_TEXT);
+        draw_ui_text(sx+34,page_y+28,F_CAP,"local model - cited",
+                     COL_DIM);
+        const char*btns[4]={"Summary","Extract","Keys","Compare"};
+        for(int i=0;i<4;i++)
+            draw_button(sx+10+i*62,page_y+48,58,26,btns[i],0);
+        clip_set(sx+12,page_y+84,sidebar_w-24,page_h-96);
+        draw_ui_wrap(sx+12,page_y+84,sidebar_w-24,F_CAP,
+                     browser_sidebar_text(),COL_TEXT,60);
+        clip_reset();
+    }
+    /* approval bar: agent / download / certificate trust */
+    if(pending){
+        int by=cy+ch-38;
+        char host[128],fp[65];
+        const char*label;
+        if(browser_agent_pending()) label=browser_agent_status();
+        else if(browser_download_pending())
+            label="Download ready - approve to store (hash shown "
+                  "in status)";
+        else {
+            browser_trust_pending(host,sizeof host,fp,sizeof fp);
+            label="Untrusted certificate - trust explicitly to pin it";
         }
-        browser_putc(c=='\n'?' ':c);
-    }
-    browser_flush_line();
-    if(browser_line_count==0)
-        browser_add_line("(empty page)",0);
-}
-static int browser_chunked_decode(char*body,int len){
-    char*readp=body,*writep=body,*end=body+len;
-    while(readp<end){
-        char*line_end=(char*)strstr(readp,"\r\n");
-        if(!line_end) break;
-        int chunk=0;
-        for(char*p=readp;p<line_end;p++){
-            int v;
-            if(*p>='0'&&*p<='9') v=*p-'0';
-            else if(*p>='a'&&*p<='f') v=*p-'a'+10;
-            else if(*p>='A'&&*p<='F') v=*p-'A'+10;
-            else break;
-            chunk=chunk*16+v;
-        }
-        readp=line_end+2;
-        if(chunk==0) break;
-        if(readp+chunk>end) chunk=(int)(end-readp);
-        memmove(writep,readp,chunk);
-        writep+=chunk;
-        readp+=chunk+2;
-    }
-    *writep=0;
-    return (int)(writep-body);
-}
-static void browser_resolve_url(const char*base,const char*link,
-                                char*out,int max){
-    if(!strncmp(link,"http://",7)||!strncmp(link,"https://",8)){
-        strncpy(out,link,max-1); out[max-1]=0; return;
-    }
-    /* split base into scheme://authority + path */
-    const char*auth=strstr(base,"://");
-    if(!auth){ strncpy(out,link,max-1); out[max-1]=0; return; }
-    auth+=3;
-    const char*path=strchr(auth,'/');
-    int prefix_len=path?(int)(path-base):(int)strlen(base);
-    if(link[0]=='/'&&link[1]=='/'){
-        const char*colon=strchr(base,':');
-        snprintf(out,max,"%.*s:%s",(int)(colon-base),base,link);
-    } else if(link[0]=='/'){
-        snprintf(out,max,"%.*s%s",prefix_len,base,link);
-    } else if(link[0]=='#'){
-        strncpy(out,base,max-1); out[max-1]=0;
-    } else {
-        const char*last=path?strrchr(path,'/'):NULL;
-        int dir_len=last?(int)(last-base)+1:prefix_len+1;
-        if(!path)
-            snprintf(out,max,"%s/%s",base,link);
-        else
-            snprintf(out,max,"%.*s%s",dir_len,base,link);
-    }
-}
-static void browser_navigate(struct window*w,const char*url,int push){
-    char full[256];
-    if(!strncmp(url,"http://",7)||!strncmp(url,"https://",8))
-        strncpy(full,url,sizeof full-1);
-    else
-        snprintf(full,sizeof full,"https://%s",url);
-    full[sizeof full-1]=0;
-    if(push&&browser_current_url[0]&&
-       strcmp(browser_current_url,full)!=0&&
-       browser_history_count<8){
-        strncpy(browser_history[browser_history_count++],
-                browser_current_url,255);
-    }
-    strncpy(browser_current_url,full,sizeof browser_current_url-1);
-    strncpy(w->input,full,sizeof w->input-1);
-    w->input_len=strlen(w->input);
-    w->scroll=0;
-    browser_trust_fp[0]=0;
-    snprintf(browser_status,sizeof browser_status,"Loading %s ...",full);
-    dirty=1;
-    char err[128]={0},fingerprint[65]={0};
-    int owner=current_task?current_task->id:0;
-    int total=web_fetch(owner,full,browser_response,
-                        sizeof browser_response,err,sizeof err,fingerprint);
-    if(total<0){
-        browser_line_count=0;
-        browser_add_line("Could not load page",1);
-        browser_add_line(err,0);
-        if(fingerprint[0]){
-            browser_add_line("Leaf certificate fingerprint:",0);
-            browser_add_line(fingerprint,0);
-            browser_add_line("Trust it explicitly to continue. "
-                             "The pin is stored as an object you can "
-                             "inspect and delete.",0);
-            strncpy(browser_trust_fp,fingerprint,
-                    sizeof browser_trust_fp-1);
-            const char*auth=strstr(full,"://");
-            auth=auth?auth+3:full;
-            int hlen=0;
-            while(auth[hlen]&&auth[hlen]!='/'&&auth[hlen]!=':'&&
-                  hlen<127)
-                hlen++;
-            memcpy(browser_trust_host,auth,hlen);
-            browser_trust_host[hlen]=0;
-        }
-        snprintf(browser_status,sizeof browser_status,"Error: %s",err);
-        dirty=1;
-        return;
-    }
-    char*resp=(char*)browser_response;
-    char*headers_end=(char*)strstr(resp,"\r\n\r\n");
-    char*body=headers_end?headers_end+4:resp;
-    int body_len=total-(int)(body-resp);
-    int status=0;
-    if(!strncmp(resp,"HTTP/",5)){
-        const char*sp=strchr(resp,' ');
-        if(sp) status=atoi(sp+1);
-    }
-    if(headers_end&&strcasestr(resp,"transfer-encoding: chunked")&&
-       strcasestr(resp,"transfer-encoding: chunked")<headers_end)
-        body_len=browser_chunked_decode(body,body_len);
-    browser_render_html(body,body_len);
-    snprintf(browser_status,sizeof browser_status,
-             "HTTP %d - %d bytes - %s",status,total,
-             !strncmp(full,"https://",8)?"TLS 1.3 validated":"plain HTTP");
-    dirty=1;
-}
-static void draw_browser(struct window*w,int cx,int cy,int cw,int ch){
-    draw_button(cx,cy,44,30,"<",0);
-    draw_button(cx+50,cy,44,30,"R",0);
-    input_box(cx+100,cy,cw-176,w->input,"https://example.com/",1);
-    draw_button(cx+cw-70,cy,62,30,"Go",1);
-    int sy=cy+38;
-    draw_text_clip(cx,sy,browser_status,
-                   browser_trust_fp[0]?COL_AMBER:COL_DIM,cw);
-    int page_y=sy+22;
-    int page_h=ch-(page_y-cy)-(browser_trust_fp[0]?42:8);
-    fill_rounded(cx,page_y,cw,page_h,8,0x0A0F22);
-    border_rect(cx,page_y,cw,page_h,COL_EDGE);
-    int rows=(page_h-16)/16;
-    for(int r=0;r<rows;r++){
-        int idx=w->scroll+r;
-        if(idx>=browser_line_count) break;
-        struct browser_line*l=&browser_lines[idx];
-        u32 color=l->heading?COL_WHITE:l->is_link?accent_color:COL_TEXT;
-        if(l->heading)
-            draw_text_bold(cx+10,page_y+8+r*16,l->text,color);
-        else
-            draw_text_clip(cx+10,page_y+8+r*16,l->text,color,cw-20);
-    }
-    if(browser_trust_fp[0]){
-        int by=cy+ch-36;
-        draw_button(cx,by,190,32,"Trust certificate",1);
-        draw_text_clip(cx+202,by+8,"pin stored as tls-pin object",
-                       COL_DIM,cw-202);
+        fill_rounded(cx,by,cw,36,8,COL_SUNKEN);
+        border_rounded(cx,by,cw,36,8,COL_AMBER);
+        draw_icon(ICON_SHIELD,cx+10,by+10,16,COL_AMBER);
+        draw_ui_text_clip(cx+34,by+11,F_CAP,label,COL_TEXT,cw-220);
+        draw_button(cx+cw-176,by+3,84,30,"Approve",1);
+        draw_button(cx+cw-86,by+3,80,30,"Deny",2);
     }
 }
 static void browser_click(struct window*w,int lx,int ly,int cw,int ch){
-    if(point_in(lx,ly,0,0,44,30)){
-        if(browser_history_count>0){
-            char url[256];
-            strncpy(url,browser_history[--browser_history_count],
-                    sizeof url-1);
-            url[sizeof url-1]=0;
-            browser_current_url[0]=0;
-            browser_navigate(w,url,0);
+    int sidebar_w=br_sidebar_w(cw);
+    int page_w=cw-sidebar_w-(sidebar_w?12:0);
+    /* tab strip */
+    if(ly<BR_TAB_H){
+        if(point_in(lx,ly,cw-70,0,32,BR_TAB_H)){
+            browser_tab_new(0); br_address_focus=1;
+            w->input[0]=0; w->input_len=0; dirty=1; return;
+        }
+        if(point_in(lx,ly,cw-34,0,34,BR_TAB_H)){
+            browser_tab_new(1); br_address_focus=1;
+            w->input[0]=0; w->input_len=0; dirty=1; return;
+        }
+        int tx=0;
+        for(int i=0;i<BR_MAX_TABS;i++){
+            if(!browser_tab_title(i)[0]&&i>=browser_tab_count()&&
+               i!=browser_tab_active()) continue;
+            if(point_in(lx,ly,tx,0,148,BR_TAB_H)){
+                browser_tab_switch(i);
+                browser_sync_input(w);
+                dirty=1; return;
+            }
+            tx+=154;
+            if(tx>cw-76) break;
         }
         return;
     }
-    if(point_in(lx,ly,50,0,44,30)){
-        if(browser_current_url[0])
-            browser_navigate(w,browser_current_url,0);
-        return;
-    }
-    if(point_in(lx,ly,cw-70,0,62,30)){
-        if(w->input[0]) browser_navigate(w,w->input,1);
-        return;
-    }
-    if(browser_trust_fp[0]&&point_in(lx,ly,0,ch-36,190,32)){
-        if(tls_trust_store(browser_trust_host,browser_trust_fp)==0){
-            gui_notify("certificate pinned");
-            browser_navigate(w,browser_current_url,0);
+    /* toolbar */
+    if(ly>=BR_TOOL_Y&&ly<BR_TOOL_Y+32){
+        if(point_in(lx,ly,0,BR_TOOL_Y,36,32)){
+            browser_back(); browser_sync_input(w);
+        } else if(point_in(lx,ly,40,BR_TOOL_Y,36,32)){
+            browser_reload(); browser_sync_input(w);
+        } else if(point_in(lx,ly,cw-124,BR_TOOL_Y,56,32)){
+            if(w->input[0]) browser_navigate(w->input);
+            browser_sync_input(w);
+        } else if(point_in(lx,ly,cw-64,BR_TOOL_Y,64,32)){
+            browser_sidebar_toggle();
+        } else {
+            br_address_focus=1;
         }
+        dirty=1;
         return;
     }
-    int page_y=38+22;
-    if(ly>=page_y){
-        int row=(ly-page_y-8)/16;
-        int idx=w->scroll+row;
-        if(idx>=0&&idx<browser_line_count&&browser_lines[idx].is_link){
-            char resolved[256];
-            browser_resolve_url(browser_current_url,
-                                browser_lines[idx].url,
-                                resolved,sizeof resolved);
-            browser_navigate(w,resolved,1);
+    /* approval bar */
+    if(br_pending_bar()&&ly>=ch-38){
+        char host[128],fp[65];
+        int trust=browser_trust_pending(host,sizeof host,fp,sizeof fp);
+        if(point_in(lx,ly,cw-176,ch-38,84,36)){
+            if(browser_agent_pending()) browser_agent_approve();
+            else if(browser_download_pending()){
+                char cmd[]="download approve";
+                browser_command(cmd);
+            } else if(trust) browser_trust_accept();
+            browser_sync_input(w);
+        } else if(point_in(lx,ly,cw-86,ch-38,80,36)){
+            if(browser_agent_pending()) browser_agent_deny();
+            else if(browser_download_pending()){
+                char cmd[]="download deny";
+                browser_command(cmd);
+            }
         }
+        dirty=1;
+        return;
     }
-    dirty=1;
+    /* sidebar buttons */
+    if(sidebar_w&&lx>page_w){
+        int sx=page_w+12;
+        int by=BR_PAGE_Y+48;
+        if(ly>=by&&ly<by+26){
+            int idx=(lx-sx-10)/62;
+            if(idx==0) browser_ai_summarize();
+            else if(idx==1) browser_ai_extract();
+            else if(idx==2) browser_ai_keypoints();
+            else if(idx==3){
+                char cmd[]="ai compare";
+                browser_command(cmd);
+            }
+        }
+        dirty=1;
+        return;
+    }
+    /* page */
+    if(ly>=BR_PAGE_Y&&lx<page_w){
+        br_address_focus=0;
+        browser_click_page(lx-8,ly-BR_PAGE_Y-8+browser_scroll());
+        if(browser_focused_field()<0) br_address_focus=1;
+        browser_sync_input(w);
+        dirty=1;
+    }
 }
 static void browser_key(struct window*w,int ch,int code){
+    if(code==0x101){ browser_scroll_by(-3); dirty=1; return; }
+    if(code==0x102){ browser_scroll_by(3); dirty=1; return; }
+    if(code==0x107){ browser_scroll_by(-18); dirty=1; return; }
+    if(code==0x108){ browser_scroll_by(18); dirty=1; return; }
+    if(!br_address_focus&&browser_focused_field()>=0){
+        browser_field_type(ch,code);
+        browser_sync_input(w);
+        dirty=1;
+        return;
+    }
     if(ch=='\n'){
-        if(w->input[0]) browser_navigate(w,w->input,1);
-    } else if(code==0x101){             /* up */
-        if(w->scroll>0) w->scroll--;
-        dirty=1;
-    } else if(code==0x102){             /* down */
-        if(w->scroll<browser_line_count-1) w->scroll++;
-        dirty=1;
-    } else if(code==0x107){             /* PgUp */
-        w->scroll-=12; if(w->scroll<0) w->scroll=0;
-        dirty=1;
-    } else if(code==0x108){             /* PgDn */
-        w->scroll+=12;
-        if(w->scroll>browser_line_count-1)
-            w->scroll=browser_line_count>0?browser_line_count-1:0;
+        if(w->input[0]){
+            /* intention bar: question/task routing */
+            if(strcasestr(w->input,"summarize")||
+               strcasestr(w->input,"summary")){
+                browser_ai_summarize();
+            } else if(!strchr(w->input,'.')&&strchr(w->input,' ')&&
+                      (strcasestr(w->input,"cheap")||
+                       strcasestr(w->input,"buy")||
+                       strcasestr(w->input,"extract")||
+                       strcasestr(w->input,"compare"))){
+                char cmd[160];
+                snprintf(cmd,sizeof cmd,"agent %.140s",w->input);
+                browser_command(cmd);
+            } else {
+                browser_navigate(w->input);
+            }
+            browser_sync_input(w);
+        }
         dirty=1;
     } else {
         text_input_key(w->input,&w->input_len,sizeof w->input,ch,code);
     }
 }
 
+#define NET_BTN_Y 332
 static void draw_network(struct window*w,int cx,int cy,int cw,int ch){
     (void)ch;
     struct net_link_info info;
@@ -1237,91 +1905,114 @@ static void draw_network(struct window*w,int cx,int cy,int cw,int ch){
     struct net_status st;
     int have=net_status_cached(&st)==0;
     char buf[160],ipb[24];
-    int y=cy;
-    draw_text_bold(cx,y,info.virtio?"virtio0 - virtio-net":
-                   info.present?"e1000 - intel fallback":"no network device",
-                   COL_WHITE);
-    y+=24;
-    snprintf(buf,sizeof buf,"MAC %02x:%02x:%02x:%02x:%02x:%02x   link %s   queue %u   irq %u (%u)",
+    draw_ui_text(cx,cy,F_TITLE,"Connection",COL_TEXT);
+    int up=have&&st.dhcp_state>=2;
+    draw_circle(cx+cw-118,cy+12,5,up?COL_GREEN:COL_AMBER,1);
+    draw_ui_text(cx+cw-106,cy+5,F_BODY,up?"Connected":"Connecting",COL_DIM);
+    int y=cy+44;
+    fill_rounded(cx,y,cw,64,12,COL_PANEL2);
+    border_rounded(cx,y,cw,64,12,COL_EDGE);
+    draw_app_icon(APP_NETWORK,cx+16,y+12,40);
+    draw_ui_text(cx+72,y+12,F_BOLD,
+                 info.virtio?"virtio-net":
+                 info.present?"e1000 (fallback)":"No network device",
+                 COL_TEXT);
+    snprintf(buf,sizeof buf,"MAC %02x:%02x:%02x:%02x:%02x:%02x  -  link %s"
+             "  -  queue %u  -  IRQ %u (%u)",
              info.mac[0],info.mac[1],info.mac[2],info.mac[3],info.mac[4],
              info.mac[5],info.link_up?"up":"down",info.queue_size,
              info.irq,info.irq_count);
-    draw_text_clip(cx,y,buf,COL_DIM,cw); y+=26;
+    draw_ui_text_clip(cx+72,y+34,F_CAP,buf,COL_DIM,cw-88);
+    y+=84;
     if(have){
+        struct { const char*label; char value[96]; } rows[7];
+        rows[0].label="IPv4 address";
         fmt_ip(ipb,sizeof ipb,st.ip);
-        snprintf(buf,sizeof buf,"IPv4        %s",ipb);
-        draw_text(cx,y,buf,COL_TEXT); y+=20;
+        snprintf(rows[0].value,sizeof rows[0].value,"%s",ipb);
+        rows[1].label="Subnet mask";
         fmt_ip(ipb,sizeof ipb,st.mask);
-        snprintf(buf,sizeof buf,"Subnet      %s",ipb);
-        draw_text(cx,y,buf,COL_TEXT); y+=20;
+        snprintf(rows[1].value,sizeof rows[1].value,"%s",ipb);
+        rows[2].label="Gateway";
         fmt_ip(ipb,sizeof ipb,st.gateway);
-        snprintf(buf,sizeof buf,"Gateway     %s",ipb);
-        draw_text(cx,y,buf,COL_TEXT); y+=20;
+        snprintf(rows[2].value,sizeof rows[2].value,"%s",ipb);
+        rows[3].label="DNS server";
         fmt_ip(ipb,sizeof ipb,st.dns);
-        snprintf(buf,sizeof buf,"DNS         %s",ipb);
-        draw_text(cx,y,buf,COL_TEXT); y+=20;
-        snprintf(buf,sizeof buf,"DHCP        %s%s",
-                 st.dhcp_state==2?"bound":st.dhcp_state==3?"static fallback":
-                 st.dhcp_state==1?"discovering":"init",
-                 st.dhcp_state==2?" (lease active)":"");
-        draw_text(cx,y,buf,st.dhcp_state>=2?COL_GREEN:COL_AMBER); y+=20;
-        snprintf(buf,sizeof buf,"Service     cell %d, stack in ring 3",
-                 net_service_pid());
-        draw_text(cx,y,buf,COL_TEXT); y+=20;
-        snprintf(buf,sizeof buf,"Frames      tx %u (%u B)  rx %u (%u B)  dropped %u",
-                 st.tx_frames,st.tx_bytes,st.rx_frames,st.rx_bytes,st.dropped);
-        draw_text_clip(cx,y,buf,COL_DIM,cw); y+=20;
-        snprintf(buf,sizeof buf,"Sockets     %u open, %u TCP established, %u ARP entries",
-                 st.sockets_open,st.tcp_conns,st.arp_entries);
-        draw_text_clip(cx,y,buf,COL_DIM,cw); y+=28;
+        snprintf(rows[3].value,sizeof rows[3].value,"%s",ipb);
+        rows[4].label="DHCP";
+        snprintf(rows[4].value,sizeof rows[4].value,"%s",
+                 st.dhcp_state==2?"Bound, lease active":
+                 st.dhcp_state==3?"Static fallback":
+                 st.dhcp_state==1?"Discovering":"Initialising");
+        rows[5].label="Service";
+        snprintf(rows[5].value,sizeof rows[5].value,
+                 "Cell %d, full stack in ring 3",net_service_pid());
+        rows[6].label="Traffic";
+        snprintf(rows[6].value,sizeof rows[6].value,
+                 "TX %u frames  -  RX %u  -  %u dropped  -  %u sockets",
+                 st.tx_frames,st.rx_frames,st.dropped,st.sockets_open);
+        for(int i=0;i<7;i++){
+            draw_ui_text(cx,y,F_BODY,rows[i].label,COL_DIM);
+            draw_ui_text_clip(cx+160,y,F_BODY,rows[i].value,COL_TEXT,
+                              cw-160);
+            y+=26;
+            if(i<6) fill_rect(cx,y-8,cw,1,COL_EDGE);
+        }
     } else {
-        draw_text(cx,y,"Network service not answering yet.",COL_AMBER);
-        y+=28;
+        draw_ui_text(cx,y,F_BODY,"Network service is not answering yet.",
+                     COL_AMBER);
     }
-    draw_button(cx,y,150,30,"Renew DHCP",0);
-    draw_button(cx+162,y,150,30,"Ping Gateway",0);
-    draw_button(cx+324,y,150,30,"DNS Test",0);
-    y+=42;
-    if(w->input[0]) draw_text_clip(cx,y,w->input,accent_color,cw);
-    y+=24;
-    draw_text_clip(cx,y,"Apps need NET capability: grant app network 60",
-                   COL_DIM,cw);
+    int by=cy+NET_BTN_Y;
+    draw_button(cx,by,132,32,"Renew DHCP",0);
+    draw_button(cx+140,by,132,32,"Ping gateway",0);
+    draw_button(cx+280,by,110,32,"DNS test",0);
+    draw_button_icon(cx+398,by,150,32,"Diagnostics",0,ICON_MONITOR);
+    if(w->input[0])
+        draw_ui_text_clip(cx,by+42,F_CAP,w->input,COL_DIM,cw);
+    else
+        draw_ui_text_clip(cx,by+42,F_CAP,
+                          "Apps need the NET capability: grant app network 60",
+                          COL_DIM,cw);
 }
 static void network_click(struct window*w,int lx,int ly,int cw,int ch){
     (void)cw;(void)ch;
-    int y=24+26;
-    struct net_status st;
-    if(net_status_cached(&st)==0) y+=20*6+28;
-    else y+=28;
-    if(point_in(lx,ly,0,y,150,30)){
+    int y=NET_BTN_Y;
+    if(point_in(lx,ly,0,y,132,32)){
         char cmd[]="dhcp";
         net_command(cmd);
         snprintf(w->input,sizeof w->input,"DHCP renewal requested");
-        gui_notify("DHCP renewal requested");
-    } else if(point_in(lx,ly,162,y,150,30)){
+    } else if(point_in(lx,ly,398,y,150,32)){
+        char cmd[]="diag";
+        net_command(cmd);
+        snprintf(w->input,sizeof w->input,
+                 "Diagnostics written to the Terminal");
+    } else if(point_in(lx,ly,140,y,132,32)){
         int ok=net_ping_as(PR_USER)==0;
-        snprintf(w->input,sizeof w->input,"gateway ping %s",
-                 ok?"ok - network path works":"failed");
-        gui_notify(w->input);
-    } else if(point_in(lx,ly,324,y,150,30)){
+        snprintf(w->input,sizeof w->input,"Gateway ping %s",
+                 ok?"succeeded - network path works":"failed");
+    } else if(point_in(lx,ly,280,y,110,32)){
         u32 ip=0;
         if(net_dns_resolve("example.com",0,0,&ip)==0)
-            snprintf(w->input,sizeof w->input,"example.com -> %u.%u.%u.%u",
-                     ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255);
+            snprintf(w->input,sizeof w->input,"example.com resolves to "
+                     "%u.%u.%u.%u",ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255);
         else
             snprintf(w->input,sizeof w->input,
-                     "DNS test failed (resolver unreachable?)");
-        gui_notify(w->input);
+                     "DNS test failed - resolver unreachable");
     }
     dirty=1;
 }
+
 static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
-    draw_text(cx,cy+7,"Object",COL_DIM);
-    input_box(cx+64,cy,cw-72,w->editor_name,"object name",w->field_focus==1);
-    int ey=cy+42,eh=ch-96;
-    fill_rounded(cx,ey,cw-8,eh,8,0x0A0F22);
-    border_rect(cx,ey,cw-8,eh,w->field_focus==0?accent_color:COL_EDGE);
-    int cols=(cw-28)/8,rows=(eh-16)/16;
+    input_box(cx,cy,cw-356,w->editor_name,"Object name",
+              w->field_focus==1);
+    draw_button_icon(cx+cw-344,cy,80,32,"New",0,ICON_FILE);
+    draw_button(cx+cw-256,cy,80,32,"Load",0);
+    draw_button_icon(cx+cw-168,cy,80,32,"Save",1,ICON_SAVE);
+    draw_button(cx+cw-80,cy,80,32,"Clear",0);
+    int ey=cy+48,eh=ch-48-28;
+    fill_rounded(cx,ey,cw,eh,8,COL_SUNKEN);
+    border_rounded(cx,ey,cw,eh,8,w->field_focus==0?accent_color:COL_EDGE);
+    int pad=14,gutter=44;
+    int cols=(cw-gutter-pad-12)/8,rows=(eh-2*pad)/16;
     int line=0,col=0,cur_line=0,cur_col=0;
     for(int i=0;i<w->editor_cursor&&i<w->editor_len;i++){
         if(w->editor[i]=='\n'){ cur_line++; cur_col=0; }
@@ -1329,49 +2020,83 @@ static void draw_editor(struct window*w,int cx,int cy,int cw,int ch){
     }
     int start_line=cur_line-rows+1;
     if(start_line<0) start_line=0;
+    /* current-line highlight + gutter */
+    if(cur_line>=start_line&&cur_line<start_line+rows)
+        fill_rect_alpha(cx+gutter+2,ey+pad+(cur_line-start_line)*16-2,
+                        cw-gutter-14,18,COL_PANEL2,130);
+    fill_rect(cx+gutter,ey+8,1,eh-16,COL_EDGE);
+    int total_lines=1;
+    { int l=0,c=0;
+      for(int i=0;i<w->editor_len;i++){
+          if(w->editor[i]=='\n'){ l++; c=0; }
+          else if(++c>=cols){ l++; c=0; }
+      }
+      total_lines=l+1; }
+    for(int r=0;r<rows&&start_line+r<total_lines;r++){
+        char nb[12];
+        snprintf(nb,sizeof nb,"%d",start_line+r+1);
+        draw_ui_text(cx+gutter-8-ui_text_width(F_CAP,nb),
+                     ey+pad+r*16+1,F_CAP,nb,
+                     start_line+r==cur_line?COL_TEXT:COL_DIM);
+    }
+    clip_set(cx+gutter+pad,ey+pad,cols*8,rows*16);
     line=0; col=0;
     for(int i=0;i<w->editor_len;i++){
         char c=w->editor[i];
         if(c=='\n'){ line++; col=0; continue; }
         if(line>=start_line&&line<start_line+rows)
-            draw_glyph(cx+10+col*8,ey+8+(line-start_line)*16,c,COL_TEXT);
+            draw_glyph(cx+gutter+pad+col*8,
+                       ey+pad+(line-start_line)*16,c,COL_TEXT);
         if(++col>=cols){ line++; col=0; }
     }
+    clip_reset();
     if(w->field_focus==0&&(ticks/50)%2==0&&cur_line>=start_line)
-        fill_rect(cx+10+cur_col*8,ey+8+(cur_line-start_line)*16+14,8,2,accent_color);
-    int by=cy+ch-42;
-    draw_button(cx,by,92,32,"Load",0);
-    draw_button(cx+100,by,92,32,"Save",1);
-    draw_button(cx+200,by,92,32,"Clear",0);
-    char buf[64];
-    snprintf(buf,sizeof buf,"%d chars",w->editor_len);
-    draw_text(cx+308,by+8,buf,COL_DIM);
+        fill_rect(cx+gutter+pad+cur_col*8,
+                  ey+pad+(cur_line-start_line)*16+14,8,2,accent_color);
+    draw_scrollbar(cx+cw-10,ey+8,eh-16,
+                   cur_line+8>rows?cur_line+8:rows,rows,start_line);
+    char buf[96];
+    snprintf(buf,sizeof buf,"%s%s",w->editor_name[0]?w->editor_name:"Untitled",
+             w->editor_dirty?" - unsaved changes":" - saved");
+    draw_ui_text_clip(cx,cy+ch-18,F_CAP,buf,
+                      w->editor_dirty?COL_AMBER:COL_DIM,cw/2);
+    snprintf(buf,sizeof buf,"Ln %d, Col %d  -  %d characters  -  Ctrl+S",
+             cur_line+1,cur_col+1,w->editor_len);
+    draw_ui_text(cx+cw-ui_text_width(F_CAP,buf),cy+ch-18,F_CAP,buf,COL_DIM);
 }
 static void editor_load(struct window*w){
     struct object*o=obj_find(w->editor_name);
-    if(!o){ gui_notify("object not found"); return; }
+    if(!o){ gui_notify("Object not found"); return; }
     strncpy(w->editor,o->content,sizeof w->editor-1);
     w->editor[sizeof w->editor-1]=0;
     w->editor_len=strlen(w->editor);
     w->editor_cursor=w->editor_len;
-    gui_notify("object loaded");
+    w->editor_dirty=0;
+    gui_notify("Object loaded");
     dirty=1;
 }
 static void editor_save(struct window*w){
-    if(!w->editor_name[0]){ gui_notify("name the object first"); return; }
+    if(!w->editor_name[0]){ gui_notify("Name the object first"); return; }
     int rc=obj_replace(PR_USER,w->editor_name,"editor note",w->editor);
     if(rc==0) obj_sync();
-    gui_notify(rc==0?"saved and synced":"save failed");
+    if(rc==0) w->editor_dirty=0;
+    gui_notify(rc==0?"Saved and synced":"Save failed");
     dirty=1;
 }
 static void editor_click(struct window*w,int lx,int ly,int cw,int ch){
-    if(point_in(lx,ly,64,0,cw-72,30)){ w->field_focus=1; dirty=1; return; }
-    int by=ch-42;
-    if(point_in(lx,ly,0,by,92,32)) editor_load(w);
-    else if(point_in(lx,ly,100,by,92,32)) editor_save(w);
-    else if(point_in(lx,ly,200,by,92,32)){
-        w->editor_len=0; w->editor_cursor=0; w->editor[0]=0; dirty=1;
-    } else if(ly>=42&&ly<by-8){
+    (void)ch;
+    if(point_in(lx,ly,0,0,cw-356,32)){ w->field_focus=1; dirty=1; return; }
+    if(point_in(lx,ly,cw-344,0,80,32)){
+        w->editor_name[0]=0;
+        w->editor_len=0; w->editor_cursor=0; w->editor[0]=0;
+        w->editor_dirty=0; w->field_focus=1; dirty=1;
+    }
+    else if(point_in(lx,ly,cw-256,0,80,32)) editor_load(w);
+    else if(point_in(lx,ly,cw-168,0,80,32)) editor_save(w);
+    else if(point_in(lx,ly,cw-80,0,80,32)){
+        w->editor_len=0; w->editor_cursor=0; w->editor[0]=0;
+        w->editor_dirty=1; dirty=1;
+    } else if(ly>=48){
         w->field_focus=0; dirty=1;
     }
 }
@@ -1388,6 +2113,7 @@ static void editor_key(struct window*w,int ch,int code,int mods){
             memmove(w->editor+w->editor_cursor-1,w->editor+w->editor_cursor,
                     w->editor_len-w->editor_cursor+1);
             w->editor_cursor--; w->editor_len--;
+            w->editor_dirty=1;
         }
     } else if(code==0x109){             /* delete */
         if(w->editor_cursor<w->editor_len){
@@ -1405,6 +2131,7 @@ static void editor_key(struct window*w,int ch,int code,int mods){
                 w->editor_len-w->editor_cursor+1);
         w->editor[w->editor_cursor++]=(char)(ch=='\t'?' ':ch);
         w->editor_len++;
+        w->editor_dirty=1;
     }
     dirty=1;
 }
@@ -1456,15 +2183,35 @@ static const char*calc_keys[20]={
     "1","2","3","=","0","%","(",")"
 };
 static void draw_calc(struct window*w,int cx,int cy,int cw,int ch){
-    fill_rounded(cx,cy,cw-8,74,8,0x0A0F22);
-    border_rect(cx,cy,cw-8,74,COL_EDGE);
-    draw_text_clip(cx+12,cy+10,w->calc_expr[0]?w->calc_expr:"0",COL_WHITE,cw-32);
-    draw_text_clip(cx+12,cy+40,w->calc_result,accent_color,cw-32);
-    int bw=(cw-8-18)/4,bh=(ch-96-24)/5;
+    fill_rounded(cx,cy,cw,96,12,COL_SUNKEN);
+    border_rounded(cx,cy,cw,96,12,COL_EDGE);
+    if(w->calc_expr[0])
+        draw_ui_text_clip(cx+cw-20-ui_text_width(F_BODY,w->calc_expr),
+                          cy+16,F_BODY,w->calc_expr,COL_DIM,cw-40);
+    const char*res=w->calc_result;
+    if(res[0]=='='&&res[1]==' ') res+=2;
+    if(!res[0]) res="0";
+    draw_ui_text_clip(cx+cw-20-ui_text_width(F_TITLE,res),cy+48,
+                      F_TITLE,res,COL_TEXT,cw-40);
+    int bw=(cw-24)/4,bh=(ch-112-32)/5;
     for(int i=0;i<20;i++){
-        int x=cx+(i%4)*(bw+6),y=cy+86+(i/4)*(bh+6);
-        draw_button(x,y,bw,bh,calc_keys[i],
-                    calc_keys[i][0]=='='||calc_keys[i][0]=='C');
+        int x=cx+(i%4)*(bw+8),y=cy+112+(i/4)*(bh+8);
+        char k=calc_keys[i][0];
+        int hover=point_in(mouse_x,mouse_y,x,y,bw,bh);
+        if(k=='='){
+            draw_button_style(x,y,bw,bh,calc_keys[i],1);
+            continue;
+        }
+        u32 bg,fg=COL_TEXT;
+        if(k=='C'){ bg=COL_PANEL2; fg=COL_RED; }
+        else if(k=='/'||k=='*'||k=='-'||k=='+'||k=='%'||k=='('||k==')')
+            bg=blend_color(accent_color,COL_PANEL,hover?34:22);
+        else bg=hover?(mouse_buttons&1)?surf_selected():surf_hover()
+                      :COL_PANEL2;
+        fill_rounded(x,y,bw,bh,8,bg);
+        border_rounded(x,y,bw,bh,8,COL_EDGE);
+        int tw=ui_text_width(F_TITLE,calc_keys[i]);
+        draw_ui_text(x+(bw-tw)/2,y+(bh-16)/2,F_TITLE,calc_keys[i],fg);
     }
 }
 static void calc_press(struct window*w,const char*key){
@@ -1479,9 +2226,9 @@ static void calc_press(struct window*w,const char*key){
     dirty=1;
 }
 static void calc_click(struct window*w,int lx,int ly,int cw,int ch){
-    int bw=(cw-8-18)/4,bh=(ch-96-24)/5;
+    int bw=(cw-24)/4,bh=(ch-112-32)/5;
     for(int i=0;i<20;i++){
-        int x=(i%4)*(bw+6),y=86+(i/4)*(bh+6);
+        int x=(i%4)*(bw+8),y=112+(i/4)*(bh+8);
         if(point_in(lx,ly,x,y,bw,bh)){ calc_press(w,calc_keys[i]); return; }
     }
 }
@@ -1573,12 +2320,15 @@ static void ai_handle_prompt(struct window*w,const char*prompt){
         return;
     }
     char full[160];
-    snprintf(full,sizeof full,"User: %.100s\nNoema:",prompt);
-    int req=ai_kernel_ask(PR_USER,gui_pid,full,strlen(full),160,70,1);
+    int pack=ai_service_is_pack();
+    if(pack) snprintf(full,sizeof full,"%.120s",prompt);
+    else snprintf(full,sizeof full,"User: %.100s\nNoema:",prompt);
+    int req=ai_kernel_ask(PR_USER,gui_pid,full,strlen(full),
+                          pack?64:160,70,1);
     if(req<0){
         snprintf(line,sizeof line,
                  "Noema: local model unavailable (rc=%d). "
-                 "Try 'ai load noema-tiny' in Terminal.\n",req);
+                 "Try 'ai load auto' in Terminal.\n",req);
         ai_append(w,line);
         return;
     }
@@ -1607,41 +2357,137 @@ static void ai_confirm(struct window*w,int yes){
     w->ai_pending_action=0;
     dirty=1;
 }
-static void draw_ai(struct window*w,int cx,int cy,int cw,int ch){
-    int transcript_h=ch-118;
-    fill_rounded(cx,cy,cw-8,transcript_h,8,0x0A0F22);
-    /* show tail of transcript */
-    int cols=(cw-28)/8,rows=(transcript_h-16)/16;
-    int total_lines=1,col=0;
-    for(int i=0;w->ai_text[i];i++){
-        if(w->ai_text[i]=='\n'){ total_lines++; col=0; }
-        else if(++col>=cols){ total_lines++; col=0; }
-    }
-    int skip=total_lines-rows;
-    if(skip<0) skip=0;
+/* AI transcript as chat bubbles. Segments are split on the
+ * "You: " / "Noema: " speaker markers ai_handle_prompt writes;
+ * unmarked continuation text (model streaming) joins the last
+ * segment. Only the tail that fits is drawn. */
+struct ai_segment { int user; const char*text; int len; };
+static int ai_segments(struct window*w,struct ai_segment*segs,int max){
     const char*p=w->ai_text;
-    int line=0;
-    col=0;
-    while(*p&&line<skip){
-        if(*p=='\n'){ line++; col=0; }
-        else if(++col>=cols){ line++; col=0; }
-        p++;
+    int n=0;
+    while(*p&&n<max){
+        int user=-1,skip=0;
+        if(!strncmp(p,"You: ",5)){ user=1; skip=5; }
+        else if(!strncmp(p,"Noema: ",7)){ user=0; skip=7; }
+        if(user<0){                     /* continuation of previous */
+            if(n==0){ user=0; }
+            else { segs[n-1].len+=(int)strlen(p); break; }
+        }
+        p+=skip;
+        const char*next=p;
+        int len=0;
+        while(next[len]){
+            if(next[len]=='\n'&&
+               (!strncmp(next+len+1,"You: ",5)||
+                !strncmp(next+len+1,"Noema: ",7)))
+                break;
+            len++;
+        }
+        while(len>0&&(p[len-1]=='\n'||p[len-1]==' ')) len--;
+        if(len>0||n==0){
+            segs[n].user=user; segs[n].text=p; segs[n].len=len; n++;
+        }
+        p+=len;
+        while(*p=='\n') p++;
     }
-    draw_text_wrap(cx+10,cy+8,cw-28,p,COL_TEXT,rows);
+    return n;
+}
+static const char*ai_chips[3]={"Open Calculator","System info",
+                               "Search security"};
+static int ai_chip_w(int i){ return ui_text_width(F_CAP,ai_chips[i])+28; }
+static void draw_ai(struct window*w,int cx,int cy,int cw,int ch){
+    int area_h=ch-112;
+    struct ai_segment segs[24];
+    int n=ai_segments(w,segs,24);
+    int bubble_max=cw*78/100;
+    int heights[24];
+    char buf[640];
+    for(int i=0;i<n;i++){
+        int len=segs[i].len<639?segs[i].len:639;
+        memcpy(buf,segs[i].text,len); buf[len]=0;
+        int lines=ui_wrap_lines(F_BODY,buf,bubble_max-28);
+        heights[i]=16+lines*18+16+12;   /* label + bubble + gap */
+    }
+    int total=0,start=n;
+    while(start>0&&total+heights[start-1]<=area_h){
+        total+=heights[start-1]; start--;
+    }
+    int y=cy+area_h-total;
+    for(int i=start;i<n;i++){
+        int len=segs[i].len<639?segs[i].len:639;
+        memcpy(buf,segs[i].text,len); buf[len]=0;
+        int lines=ui_wrap_lines(F_BODY,buf,bubble_max-28);
+        int bw=bubble_max;
+        /* shrink short bubbles to their longest line */
+        if(lines==1){
+            bw=ui_text_width(F_BODY,buf)+28;
+            if(bw<72) bw=72;
+            if(bw>bubble_max) bw=bubble_max;
+        }
+        int bh=lines*18+16;
+        int bx=segs[i].user?cx+cw-bw:cx;
+        draw_ui_text(segs[i].user?cx+cw-ui_text_width(F_CAP,"You"):cx,
+                     y,F_CAP,segs[i].user?"You":"Noema",COL_DIM);
+        if(segs[i].user)
+            fill_rounded(bx,y+16,bw,bh,12,surf_selected());
+        else{
+            fill_rounded(bx,y+16,bw,bh,12,COL_PANEL2);
+            border_rounded(bx,y+16,bw,bh,12,COL_EDGE);
+        }
+        draw_ui_wrap(bx+14,y+24,bw-28,F_BODY,buf,COL_TEXT,lines);
+        y+=heights[i];
+    }
     if(w->ai_busy)
-        draw_text(cx+10,cy+transcript_h-20,"streaming from local model...",
-                  accent_color);
-    int chip_y=cy+transcript_h+8;
-    draw_button(cx,chip_y,132,28,"Open Calculator",0);
-    draw_button(cx+140,chip_y,112,28,"System info",0);
-    draw_button(cx+260,chip_y,132,28,"Search security",0);
-    int input_y=cy+ch-42;
+        draw_ui_text(cx,cy+area_h-2,F_CAP,"Thinking on-device...",COL_DIM);
+    int chip_y=cy+ch-100;
+    int chip_x=cx;
+    for(int i=0;i<3&&!w->ai_pending_action;i++){
+        int chw=ai_chip_w(i);
+        int hover=point_in(mouse_x,mouse_y,chip_x,chip_y,chw,28);
+        fill_rounded(chip_x,chip_y,chw,28,14,
+                     hover?surf_hover():COL_PANEL2);
+        border_rounded(chip_x,chip_y,chw,28,14,COL_EDGE);
+        draw_ui_text(chip_x+14,chip_y+7,F_CAP,ai_chips[i],COL_TEXT);
+        chip_x+=chw+8;
+    }
+    int input_y=cy+ch-56;
     if(w->ai_pending_action){
-        draw_button(cx,input_y,130,32,"Confirm",1);
-        draw_button(cx+138,input_y,130,32,"Cancel",0);
+        int card_y=cy+ch-120;
+        fill_rounded(cx,card_y,cw,104,12,COL_PANEL2);
+        border_rounded(cx,card_y,cw,104,12,COL_AMBER);
+        draw_icon(ICON_SHIELD,cx+16,card_y+14,20,COL_AMBER);
+        draw_ui_text(cx+46,card_y+14,F_BOLD,
+                     "Confirm sensitive action",COL_TEXT);
+        draw_ui_wrap(cx+46,card_y+36,cw-62,F_CAP,
+                     "Noema never changes permissions or deletes "
+                     "objects silently. Review the request above.",
+                     COL_DIM,2);
+        draw_button(cx+cw-300,card_y+62,140,32,"Cancel",0);
+        draw_button(cx+cw-148,card_y+62,132,32,"Confirm",1);
     } else {
-        input_box(cx,input_y,cw-104,w->input,"ask Noema...",w->field_focus==0);
-        draw_button(cx+cw-96,input_y,88,32,w->ai_busy?"...":"Ask",1);
+        int iw=cw-92;
+        if(w->field_focus==0)
+            fill_rounded_alpha(cx-2,input_y-2,iw+4,44,22,accent_color,48);
+        fill_rounded(cx,input_y,iw,40,20,COL_SUNKEN);
+        border_rounded(cx,input_y,iw,40,20,
+                       w->field_focus==0?accent_color:COL_EDGE);
+        if(w->input[0])
+            draw_ui_text_clip(cx+18,input_y+12,F_BODY,w->input,
+                              COL_TEXT,iw-34);
+        else
+            draw_ui_text_clip(cx+18,input_y+12,F_BODY,
+                              "State an intention...",COL_DIM,iw-34);
+        if(w->field_focus==0&&(ticks/50)%2==0){
+            int cur=cx+18+ui_text_width(F_BODY,w->input);
+            if(cur<cx+iw-14) fill_rect(cur,input_y+12,1,16,accent_color);
+        }
+        int ax=cx+cw-80;
+        int hover=point_in(mouse_x,mouse_y,ax,input_y,80,40);
+        fill_rounded(ax,input_y,80,40,20,
+                     hover?lighten(accent_color,22):accent_color);
+        const char*label=w->ai_busy?"...":"Ask";
+        draw_ui_text(ax+(80-ui_text_width(F_BOLD,label))/2,input_y+12,
+                     F_BOLD,label,accent_on());
     }
 }
 static void ai_submit(struct window*w){
@@ -1653,15 +2499,23 @@ static void ai_submit(struct window*w){
     ai_handle_prompt(w,prompt);
 }
 static void ai_click(struct window*w,int lx,int ly,int cw,int ch){
-    int transcript_h=ch-118;
-    int chip_y=transcript_h+8;
-    if(point_in(lx,ly,0,chip_y,132,28)) ai_handle_prompt(w,"open calculator");
-    else if(point_in(lx,ly,140,chip_y,112,28)) ai_handle_prompt(w,"system info");
-    else if(point_in(lx,ly,260,chip_y,132,28)) ai_handle_prompt(w,"search security");
-    else if(w->ai_pending_action&&point_in(lx,ly,0,ch-42,130,32)) ai_confirm(w,1);
-    else if(w->ai_pending_action&&point_in(lx,ly,138,ch-42,130,32)) ai_confirm(w,0);
-    else if(point_in(lx,ly,cw-96,ch-42,88,32)) ai_submit(w);
-    else if(ly>=ch-42) w->field_focus=0;
+    int chip_y=ch-100,chip_x=0;
+    static const char*chip_cmds[3]={"open calculator","system info",
+                                    "search security"};
+    for(int i=0;i<3;i++){
+        int chw=ai_chip_w(i);
+        if(point_in(lx,ly,chip_x,chip_y,chw,28)){
+            ai_handle_prompt(w,chip_cmds[i]);
+            dirty=1; return;
+        }
+        chip_x+=chw+8;
+    }
+    if(w->ai_pending_action&&point_in(lx,ly,cw-148,ch-58,132,32))
+        ai_confirm(w,1);
+    else if(w->ai_pending_action&&point_in(lx,ly,cw-300,ch-58,140,32))
+        ai_confirm(w,0);
+    else if(point_in(lx,ly,cw-80,ch-56,80,40)) ai_submit(w);
+    else if(ly>=ch-56) w->field_focus=0;
     dirty=1;
 }
 static void ai_poll(struct window*w){
@@ -1675,7 +2529,7 @@ static void ai_poll(struct window*w){
     } else if(n==-1){
         ai_append(w,"\n");
         w->ai_busy=0;
-        gui_notify("AI response complete");
+        /* completion is visible in the transcript; no toast */
     } else if(n==-2){
         ai_append(w,"\n[service died; monitor will restart it]\n");
         w->ai_busy=0;
@@ -1683,7 +2537,7 @@ static void ai_poll(struct window*w){
 }
 
 static void draw_wasm(struct window*w,int cx,int cy,int cw,int ch){
-    fill_rect(cx-4,cy-4,cw+8,ch+8,0x0A0F22);
+    fill_rect(cx,cy,cw,ch,COL_SUNKEN);
     clip_set(cx,cy,cw,ch);
     for(int i=0;i<w->cmd_count;i++){
         struct draw_cmd*c=&w->cmds[i];
@@ -1697,7 +2551,7 @@ static void draw_wasm(struct window*w,int cx,int cy,int cw,int ch){
                           w->image_w,w->image_h,w->image);
     clip_reset();
     if(w->cmd_count==0&&!w->image_used)
-        draw_text(cx+12,cy+12,"WASM window (no draw commands yet)",COL_DIM);
+        draw_ui_text(cx+16,cy+16,F_BODY,"WASM window - no draw commands yet",COL_DIM);
 }
 
 static void draw_app_content(struct window*w,int cx,int cy,int cw,int ch){
@@ -1769,126 +2623,259 @@ static void app_key(struct window*w,int ch,int code,int mods){
     }
 }
 
-/* ---------------- desktop chrome ---------------- */
-static void dock_icon_rect(int i,int*x,int*y){
-    *x=10; *y=TOP_H+64+i*58;
+/* ---------------- desktop chrome ----------------
+ * Slim top bar, ONE floating bottom-centre glass dock, four desktop
+ * icons, and a calm centred clock + Ask pill when no windows are
+ * open. No left dock, no taskbar pills, no debug text. */
+static void dock_rect(int*x,int*y,int*w){
+    *w=10+DOCK_ICON+12+1+12+9*DOCK_ICON+8*DOCK_GAP+10;
+    *x=((int)scr_w-*w)/2;
+    *y=(int)scr_h-12-DOCK_H;
 }
+static void dock_launcher_rect(int*x,int*y){
+    int dx,dy,dw; dock_rect(&dx,&dy,&dw);
+    *x=dx+10; *y=dy+10;
+}
+static void dock_icon_rect(int i,int*x,int*y){
+    int dx,dy,dw; dock_rect(&dx,&dy,&dw);
+    *x=dx+10+DOCK_ICON+25+i*(DOCK_ICON+DOCK_GAP);
+    *y=dy+10;
+}
+static const int desktop_icon_types[4]={
+    APP_FILES,APP_BROWSER,APP_AI,APP_SETTINGS
+};
 static void desktop_icon_rect(int i,int*x,int*y){
-    *x=(int)scr_w-88; *y=TOP_H+14+i*72;
+    *x=24; *y=TOP_H+24+i*92;
+}
+static void ask_pill_rect(int*x,int*y,int*w,int*h){
+    *w=440; *h=48;
+    *x=((int)scr_w-*w)/2;
+    *y=(int)scr_h*30/100+104;
+}
+static int weekday_of(int y,int m,int d){
+    /* days since 1970-01-01 (Thursday) via civil calendar math */
+    y-=m<=2;
+    int era=(y>=0?y:y-399)/400;
+    int yoe=y-era*400;
+    int mp=(m+(m>2?-3:9));
+    int doy=(153*mp+2)/5+d-1;
+    int doe=yoe*365+yoe/4-yoe/100+doy;
+    int days=era*146097+doe-719468;
+    int wd=(days+4)%7;                 /* 0=Sunday */
+    return wd<0?wd+7:wd;
 }
 static void draw_window_frame(struct window*w){
     int focused=(w->id==focus_id);
-    fill_rounded(w->x+4,w->y+6,w->w,w->h,12,0x02040A);       /* shadow */
-    fill_rounded(w->x,w->y,w->w,w->h,12,focused?accent_color:COL_EDGE);
-    fill_rounded(w->x+1,w->y+1,w->w-2,w->h-2,11,COL_PANEL);
-    fill_rounded(w->x+1,w->y+1,w->w-2,TITLE_H,11,
-                 focused?COL_PANEL2:0x111830);
-    fill_rect(w->x+1,w->y+TITLE_H-8,w->w-2,8,
-               focused?COL_PANEL2:0x111830);
-    draw_app_icon(w->type,w->x+8,w->y+5,20);
-    draw_text_clip(w->x+36,w->y+7,w->title,
-                   focused?COL_WHITE:COL_DIM,w->w-150);
+    /* one soft elevation shadow, weaker when unfocused; clipped to
+     * the visible fringe below the window (full-rect alpha fills
+     * were the compositor's hottest path) */
+    clip_set(w->x-2,w->y+w->h-8,w->w+4,26);
+    fill_rounded_alpha(w->x,w->y+14,w->w,w->h,12,TH->shadow,
+                       focused?(TH->light?44:64):(TH->light?26:38));
+    fill_rounded_alpha(w->x,w->y+6,w->w,w->h,12,TH->shadow,
+                       focused?30:18);
+    clip_reset();
+    fill_rounded(w->x,w->y,w->w,w->h,12,COL_PANEL);
+    border_rounded(w->x,w->y,w->w,w->h,12,COL_EDGE);
+    /* title bar: icon + title left, controls right, hairline divider */
+    draw_app_icon(w->type,w->x+16,w->y+10,20);
+    int title_max=w->w-190;
+    draw_ui_text_clip(w->x+46,w->y+13,F_BOLD,w->title,
+                      focused?COL_TEXT:COL_DIM,title_max);
     if(w->type==APP_WASM){
         char buf[32];
         snprintf(buf,sizeof buf,"cell %d",w->owner_pid);
-        draw_text(w->x+w->w-150,w->y+7,buf,COL_DIM);
+        int tw2=ui_text_width(F_BOLD,w->title);
+        int tx=w->x+46+tw2+12;
+        if(tw2<title_max&&tx<w->x+w->w-170)
+            draw_ui_text_clip(tx,w->y+14,F_CAP,buf,COL_DIM,
+                              w->x+w->w-130-tx);
     }
-    const char*glyphs[3]={"x","[]","_"}; /* close,max,min right-to-left */
-    for(int i=0;i<3;i++){
-        int bx=w->x+w->w-34-i*34,by=w->y+5;
-        fill_rounded(bx,by,28,20,5,i==0?0x3A1620:COL_PANEL);
-        draw_text(bx+(28-text_width(glyphs[i]))/2,by+2,glyphs[i],
-                  i==0?COL_RED:COL_TEXT);
+    fill_rect(w->x+1,w->y+TITLE_H-1,w->w-2,1,COL_EDGE);
+    for(int i=0;i<3;i++){               /* minimize, maximize, close */
+        int bx=w->x+w->w-120+i*36,by=w->y+4;
+        int hover=point_in(mouse_x,mouse_y,bx,by,32,32);
+        if(hover)
+            fill_rounded(bx,by,32,32,6,
+                         i==2?COL_RED:surf_hover());
+        u32 fg=i==2&&hover?0xFFFFFF:COL_DIM;
+        int icon=i==0?ICON_MINUS:
+                 i==1?(w->maximized?ICON_MAXIMIZE:ICON_SQUARE):ICON_X;
+        draw_icon(icon,bx+9,by+9,14,fg);
     }
     int cx,cy,cw,ch;
     content_rect(w,&cx,&cy,&cw,&ch);
-    clip_set(cx,cy,cw,ch);
+    clip_set(w->x+1,w->y+TITLE_H,w->w-2,w->h-TITLE_H-1);
     draw_app_content(w,cx,cy,cw,ch);
     clip_reset();
-    /* resize grip */
-    for(int i=0;i<3;i++)
-        draw_line(w->x+w->w-6-i*5,w->y+w->h-2,
-                  w->x+w->w-2,w->y+w->h-6-i*5,COL_DIM);
+    if(!w->maximized)                   /* resize grip: three dots */
+        for(int i=0;i<3;i++)
+            draw_circle(w->x+w->w-8-i*6,w->y+w->h-8-(2-i)*0,1,COL_DIM,1);
 }
+static void launcher_geometry(int*x,int*y,int*pw,int*ph){
+    *pw=640; *ph=528;
+    if(*pw>(int)scr_w-48) *pw=(int)scr_w-48;
+    if(*ph>WORK_BOT-TOP_H-24) *ph=WORK_BOT-TOP_H-24;
+    *x=((int)scr_w-*pw)/2;
+    *y=TOP_H+44;
+}
+#define LAUNCH_GRID_Y 116
+#define LAUNCH_CELL_H 104
+static int launcher_cell_w(int pw){ return (pw-48)/5; }
 static void draw_launcher(void){
-    int pw=600,ph=500;
-    if(pw>(int)scr_w-80) pw=(int)scr_w-80;
-    if(ph>(int)scr_h-90) ph=(int)scr_h-90;
-    int x=((int)scr_w-pw)/2,y=TOP_H+18;
-    fill_rounded(x+4,y+6,pw,ph,16,0x02040A);
-    fill_rounded(x,y,pw,ph,16,accent_color);
-    fill_rounded(x+1,y+1,pw-2,ph-2,15,0x0D1430);
-    draw_logo(x+30,y+28,13);
-    draw_text_bold(x+52,y+20,"Launch",COL_WHITE);
-    draw_text(x+52,y+38,"native apps and WASM apps, capability-gated",COL_DIM);
-    input_box(x+20,y+64,pw-40,launcher_query,"search applications...",1);
-    int shown=0;
+    int x,y,pw,ph;
+    launcher_geometry(&x,&y,&pw,&ph);
+    fill_rect_alpha(0,0,scr_w,scr_h,0x000000,TH->light?64:104);
+    fill_rounded_alpha(x,y+12,pw,ph,16,TH->shadow,TH->light?52:72);
+    fill_rounded_alpha(x,y,pw,ph,16,COL_PANEL,250);
+    border_rounded(x,y,pw,ph,16,COL_EDGE);
+    draw_logo(x+40,y+36,13);
+    draw_ui_text(x+64,y+22,F_TITLE,"Applications",COL_TEXT);
+    draw_ui_text(x+64,y+48,F_CAP,"Native and WASM apps, capability-gated",
+                 COL_DIM);
+    input_box_icon(x+24,y+72,pw-48,launcher_query,"Search applications",1,ICON_SEARCH);
+    int shown=0,first_match=-1;
     for(int i=0;i<APP_WASM;i++){
         if(launcher_query_len&&!strcasestr(app_titles[i],launcher_query)&&
            !strcasestr(app_names[i],launcher_query))
             continue;
-        int gx=x+24+(shown%4)*((pw-48)/4);
-        int gy=y+112+(shown/4)*96;
-        draw_app_icon(i,gx+((pw-48)/4-52)/2,gy,52);
-        int tw=text_width(app_titles[i]);
-        draw_text_clip(gx+((pw-48)/4-tw)/2,gy+58,app_titles[i],COL_TEXT,
-                       (pw-48)/4);
+        if(first_match<0) first_match=i;
+        int cell=launcher_cell_w(pw);
+        int gx=x+24+(shown%5)*cell;
+        int gy=y+LAUNCH_GRID_Y+(shown/5)*LAUNCH_CELL_H;
+        int hover=point_in(mouse_x,mouse_y,gx,gy,cell,LAUNCH_CELL_H-8);
+        int selected=(i==first_match&&launcher_query_len>0);
+        int ksel=(shown==launcher_sel);
+        if(selected){
+            fill_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,surf_selected());
+            border_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,accent_color);
+        } else if(hover||ksel){
+            fill_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,surf_hover());
+            if(ksel) border_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,
+                                    COL_EDGE);
+        }
+        draw_app_icon(i,gx+(cell-52)/2,gy+12,52);
+        if(win_by_type(i)){             /* running badge */
+            draw_circle(gx+cell/2+24,gy+14,5,COL_PANEL,1);
+            draw_circle(gx+cell/2+24,gy+14,3,accent_color,1);
+        }
+        int tw=ui_text_width(F_CAP,app_titles[i]);
+        draw_ui_text_clip(gx+(cell-tw)/2,gy+72,F_CAP,app_titles[i],
+                          hover||selected?COL_TEXT:COL_DIM,cell-8);
         shown++;
     }
-    int wy=y+112+((shown+3)/4)*96+8;
-    draw_text_bold(x+20,wy,"WASM applications",COL_WHITE);
-    wy+=24;
+    int wy=y+LAUNCH_GRID_Y+2*LAUNCH_CELL_H+8;
+    fill_rect(x+24,wy,pw-48,1,COL_EDGE);
+    draw_ui_text(x+24,wy+12,F_BOLD,"WASM applications",COL_TEXT);
+    wy+=40;
     int wshown=0;
+    int bw=(pw-48-24)/4;
     for(int i=0;i<wasm_app_count&&wshown<12;i++){
         if(launcher_query_len&&!strcasestr(wasm_apps[i].name,launcher_query))
             continue;
-        int bx=x+20+(wshown%3)*((pw-40)/3);
-        int by=wy+(wshown/3)*38;
-        if(by+32>y+ph-12) break;
-        draw_button(bx,by,(pw-40)/3-8,32,wasm_apps[i].name,0);
+        int bx=x+24+(wshown%4)*(bw+8);
+        int by=wy+(wshown/4)*40;
+        if(by+32>y+ph-40) break;
+        draw_button(bx,by,bw,32,wasm_apps[i].name,0);
         wshown++;
     }
     if(!shown&&!wshown)
-        draw_text(x+20,y+130,"nothing matches that search",COL_DIM);
+        draw_ui_text(x+24,y+LAUNCH_GRID_Y+16,F_BODY,
+                     "Nothing matches that search",COL_DIM);
+    draw_ui_text(x+24,y+ph-28,F_CAP,
+                 "Esc closes. WASM apps run in isolated cells.",
+                 COL_DIM);
 }
-static void launcher_geometry(int*x,int*y,int*pw,int*ph){
-    *pw=600; *ph=500;
-    if(*pw>(int)scr_w-80) *pw=(int)scr_w-80;
-    if(*ph>(int)scr_h-90) *ph=(int)scr_h-90;
-    *x=((int)scr_w-*pw)/2; *y=TOP_H+18;
-}
-static void draw_desktop_gui(void){
-    clip_reset();
+static void draw_wallpaper(void){
     for(u32 yy=0;yy<scr_h;yy++){
         u32 c=lerp_color(COL_BG_TOP,COL_BG_BOT,(int)yy,(int)scr_h);
         u32*row=&backbuffer[yy*scr_w];
         for(u32 xx=0;xx<scr_w;xx++) row[xx]=c;
     }
-    if(wallpaper_style==0){
-        int cx=(int)scr_w*68/100,cy=(int)scr_h*42/100;
-        for(int r=70;r<=300;r+=46)
-            draw_circle(cx,cy,r,lerp_color(COL_EDGE,accent_color,r,420),0);
-        draw_circle(cx,cy,26,COL_VIOLET,1);
-        draw_circle(cx,cy,13,accent_color,1);
-        fill_rect(cx+196,cy-150,7,7,COL_WHITE);
-        fill_rect(cx-238,cy+96,5,5,accent_color);
-    } else if(wallpaper_style==1){
-        for(int x=DOCK_W;x<(int)scr_w;x+=36)
-            fill_rect(x,TOP_H,1,scr_h-TOP_H-TASKBAR_H,0x141C3A);
-        for(int y=TOP_H;y<(int)scr_h-TASKBAR_H;y+=36)
-            fill_rect(DOCK_W,y,scr_w-DOCK_W,1,0x141C3A);
+    if(wallpaper_style==2) return;      /* plain: gradient only */
+    if(wallpaper_style==1){             /* grid, recoloured by theme */
+        u32 line=blend_color(COL_EDGE,COL_BG_BOT,TH->light?48:56);
+        for(int x=40;x<(int)scr_w;x+=40)
+            fill_rect(x,TOP_H,1,scr_h-TOP_H,line);
+        for(int y=TOP_H+40;y<(int)scr_h;y+=40)
+            fill_rect(0,y,scr_w,1,line);
+        return;
+    }
+    /* orbit: one faint ring, offset right. Nothing else. */
+    int cx=(int)scr_w*88/100,cy=(int)scr_h*50/100;
+    u32 ring=blend_color(COL_VIOLET,
+                         lerp_color(COL_BG_TOP,COL_BG_BOT,2,5),
+                         TH->light?30:36);
+    draw_circle(cx,cy,160,ring,0);
+    draw_circle(cx,cy,159,ring,0);
+    draw_circle(cx-113,cy-113,3,ring,1);
+}
+static void draw_tooltip(int cx,int top_y,const char*label){
+    int tw=ui_text_width(F_CAP,label)+20;
+    int x=cx-tw/2,y=top_y-36;
+    if(x<8) x=8;
+    if(x+tw>(int)scr_w-8) x=scr_w-8-tw;
+    fill_rounded_alpha(x,y,tw,28,8,COL_PANEL,246);
+    border_rounded(x,y,tw,28,8,COL_EDGE);
+    draw_ui_text(x+10,y+7,F_CAP,label,COL_TEXT);
+}
+static void draw_desktop_gui(void){
+    clip_reset();
+    draw_wallpaper();
+    int hh,mm,ss,dd,mo,yy;
+    rtc_now(&hh,&mm,&ss,&dd,&mo,&yy);
+    /* calm centrepiece on the empty desktop */
+    if(window_count()==0&&!launcher_open){
+        char clockbuf[16],datebuf[64];
+        snprintf(clockbuf,sizeof clockbuf,"%02d:%02d",hh,mm);
+        static const char*wdays[7]={"Sunday","Monday","Tuesday",
+            "Wednesday","Thursday","Friday","Saturday"};
+        static const char*months[12]={"January","February","March",
+            "April","May","June","July","August","September",
+            "October","November","December"};
+        snprintf(datebuf,sizeof datebuf,"%s, %d %s %d",
+                 wdays[weekday_of(yy,mo,dd)],dd,
+                 months[(mo>=1&&mo<=12)?mo-1:0],yy);
+        int cy=(int)scr_h*30/100;
+        int tw=ui_text_width(F_DISP,clockbuf);
+        draw_ui_text(((int)scr_w-tw)/2+1,cy+2,F_DISP,clockbuf,
+                     blend_color(TH->shadow,COL_BG_BOT,120));
+        draw_ui_text(((int)scr_w-tw)/2,cy,F_DISP,clockbuf,COL_TEXT);
+        tw=ui_text_width(F_BODY,datebuf);
+        draw_ui_text(((int)scr_w-tw)/2,cy+52,F_BODY,datebuf,
+                     blend_color(COL_TEXT,COL_BG_BOT,92));
+        int px,py,pw2,ph2;
+        ask_pill_rect(&px,&py,&pw2,&ph2);
+        int hover=point_in(mouse_x,mouse_y,px,py,pw2,ph2);
+        fill_rounded_alpha(px,py+6,pw2,ph2,24,TH->shadow,
+                           TH->light?36:52);
+        fill_rounded_alpha(px,py,pw2,ph2,24,COL_PANEL,hover?244:228);
+        border_rounded(px,py,pw2,ph2,24,hover?accent_color:COL_EDGE);
+        draw_icon(ICON_AI,px+18,py+14,20,accent_color);
+        draw_ui_text(px+52,py+16,F_BODY,
+                     "Ask Noema - state an intention",
+                     blend_color(COL_TEXT,COL_DIM,45));
+        draw_ui_text(px+pw2-40,py+16,F_BODY,">",
+                     hover?accent_color:COL_DIM);
     }
     if(icons_visible){
-        for(int i=0;i<APP_WASM;i++){
+        for(int i=0;i<4;i++){
             int x,y;
             desktop_icon_rect(i,&x,&y);
-            if(y+78>(int)scr_h-TASKBAR_H) break;
-            draw_app_icon(i,x+12,y,48);
-            static const char*short_names[APP_WASM]={
-                "Terminal","Files","Monitor","Settings","Editor","Calc","AI","Network","Browser"
-            };
-            int tw=text_width(short_names[i]);
-            draw_text_clip(x+(72-tw)/2,y+54,short_names[i],COL_TEXT,72);
+            int type=desktop_icon_types[i];
+            int hover=point_in(mouse_x,mouse_y,x,y,76,84);
+            if(hover||selected_desktop_icon==i){
+                fill_rounded_alpha(x,y-4,76,88,12,COL_PANEL,
+                                   selected_desktop_icon==i?150:96);
+                border_rounded(x,y-4,76,88,12,COL_EDGE);
+            }
+            draw_app_icon(type,x+14,y,48);
+            const char*label=app_titles[type];
+            int tw=ui_text_width(F_CAP,label);
+            int pill_w=tw+16;
+            fill_rounded_alpha(x+(76-pill_w)/2,y+56,pill_w,20,10,
+                               COL_PANEL,TH->light?200:176);
+            draw_ui_text(x+(76-tw)/2,y+59,F_CAP,label,COL_TEXT);
         }
     }
     /* windows in z order */
@@ -1906,87 +2893,92 @@ static void draw_desktop_gui(void){
         }
         if(best) draw_window_frame(best);
     }
-    /* top bar */
-    fill_rect(0,0,scr_w,TOP_H,0x0A0F22);
+    /* slim top bar */
+    fill_rect_alpha(0,0,scr_w,TOP_H,COL_PANEL,TH->light?240:234);
     fill_rect(0,TOP_H-1,scr_w,1,COL_EDGE);
-    draw_logo(22,TOP_H/2,11);
-    draw_text_bold(48,10,"NOEMA",COL_WHITE);
+    draw_logo(24,TOP_H/2,9);
+    draw_ui_text(42,9,F_BOLD,"Noema",COL_TEXT);
+    int div_x=42+ui_text_width(F_BOLD,"Noema")+14;
+    fill_rect(div_x,8,1,16,COL_EDGE);
     struct window*fw=win_by_id(focus_id);
-    draw_text_clip(128,10,fw?fw->title:"Desktop",COL_DIM,300);
-    int hh,mm,ss,dd,mo,yy;
-    rtc_now(&hh,&mm,&ss,&dd,&mo,&yy);
+    draw_ui_text_clip(div_x+14,9,F_BODY,fw?fw->title:"Desktop",
+                      COL_DIM,320);
     char clockbuf[64];
+    static const char*wd3[7]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static const char*mo3[12]={"Jan","Feb","Mar","Apr","May","Jun",
+                               "Jul","Aug","Sep","Oct","Nov","Dec"};
     if(seconds_visible)
-        snprintf(clockbuf,sizeof clockbuf,"%04d-%02d-%02d  %02d:%02d:%02d",
-                 yy,mo,dd,hh,mm,ss);
+        snprintf(clockbuf,sizeof clockbuf,"%s %d %s   %02d:%02d:%02d",
+                 wd3[weekday_of(yy,mo,dd)],dd,
+                 mo3[(mo>=1&&mo<=12)?mo-1:0],hh,mm,ss);
     else
-        snprintf(clockbuf,sizeof clockbuf,"%04d-%02d-%02d  %02d:%02d",
-                 yy,mo,dd,hh,mm);
-    draw_text((int)scr_w-text_width(clockbuf)-14,10,clockbuf,COL_TEXT);
-    int tray_x=(int)scr_w-text_width(clockbuf)-150;
-    draw_circle(tray_x,18,5,ai_service_pid()>=0?COL_GREEN:COL_RED,1);
-    draw_text(tray_x+10,10,"AI",COL_DIM);
+        snprintf(clockbuf,sizeof clockbuf,"%s %d %s   %02d:%02d",
+                 wd3[weekday_of(yy,mo,dd)],dd,
+                 mo3[(mo>=1&&mo<=12)?mo-1:0],hh,mm);
+    int clock_x=(int)scr_w-16-ui_text_width(F_BODY,clockbuf);
+    draw_ui_text(clock_x,9,F_BODY,clockbuf,COL_TEXT);
+    /* status dots only; labels appear as tooltips on hover */
+    struct net_status nst;
+    int net_ok=net_status_cached(&nst)==0&&nst.dhcp_state>=2;
+    int ai_ok=ai_service_pid()>=0;
+    int dot2_x=clock_x-34,dot1_x=clock_x-62;
+    draw_icon(ICON_AI,dot1_x-8,TOP_H/2-8,16,
+              ai_ok?COL_DIM:COL_RED);
+    draw_icon(ICON_WIFI,dot2_x-8,TOP_H/2-8,16,
+              net_ok?COL_DIM:COL_AMBER);
+    if(point_in(mouse_x,mouse_y,dot1_x-12,0,24,TOP_H))
+        draw_tooltip(dot1_x,TOP_H+44,
+                     ai_ok?"AI service ready":"AI service unavailable");
+    else if(point_in(mouse_x,mouse_y,dot2_x-12,0,24,TOP_H))
+        draw_tooltip(dot2_x,TOP_H+44,
+                     net_ok?"Network connected":"Network connecting");
+    /* floating glass dock */
+    int dx,dy,dw;
+    dock_rect(&dx,&dy,&dw);
+    fill_rounded_alpha(dx,dy+8,dw,DOCK_H,18,TH->shadow,
+                       TH->light?48:68);
+    fill_rounded_alpha(dx,dy,dw,DOCK_H,18,COL_PANEL,TH->light?238:230);
+    border_rounded(dx,dy,dw,DOCK_H,18,COL_EDGE);
     {
-        struct net_status nst;
-        u32 net_col=COL_RED;
-        if(net_status_cached(&nst)==0)
-            net_col=nst.dhcp_state>=2?COL_GREEN:COL_AMBER;
-        draw_circle(tray_x+44,18,5,net_col,1);
+        int lx,ly;
+        dock_launcher_rect(&lx,&ly);
+        int hover=point_in(mouse_x,mouse_y,lx,ly,DOCK_ICON,DOCK_ICON);
+        fill_rounded(lx,ly-(hover?4:0),DOCK_ICON,DOCK_ICON,12,
+                     launcher_open?surf_selected():COL_PANEL2);
+        border_rounded(lx,ly-(hover?4:0),DOCK_ICON,DOCK_ICON,12,
+                       launcher_open?accent_color:COL_EDGE);
+        draw_icon(ICON_LAUNCHER,lx+12,ly+12-(hover?4:0),20,
+                  launcher_open?accent_color:COL_TEXT);
+        if(hover) draw_tooltip(lx+22,dy,"Applications");
+        fill_rect(lx+DOCK_ICON+12,dy+14,1,DOCK_H-28,COL_EDGE);
     }
-    draw_text(tray_x+54,10,"NET",COL_DIM);
-    /* dock */
-    fill_rect(0,TOP_H,DOCK_W,scr_h-TOP_H,0x0A0F22);
-    fill_rect(DOCK_W-1,TOP_H,1,scr_h-TOP_H,COL_EDGE);
-    fill_rounded(10,TOP_H+8,44,44,10,launcher_open?accent_color:COL_PANEL2);
-    draw_logo(32,TOP_H+30,13);
     for(int i=0;i<APP_WASM;i++){
         int x,y;
         dock_icon_rect(i,&x,&y);
-        if(y+44>(int)scr_h-TASKBAR_H-4) break;
         struct window*w=win_by_type(i);
-        if(w&&w->id==focus_id)
-            fill_rounded(x-4,y-4,52,52,12,COL_PANEL2);
-        draw_app_icon(i,x,y,44);
-        if(w) draw_circle(x+22,y+50,3,accent_color,1);
-        if(hover_dock==i){
-            fill_rounded(DOCK_W+8,y+8,text_width(app_titles[i])+18,28,6,
-                         COL_PANEL2);
-            border_rect(DOCK_W+8,y+8,text_width(app_titles[i])+18,28,COL_EDGE);
-            draw_text(DOCK_W+17,y+14,app_titles[i],COL_WHITE);
-        }
-    }
-    /* bottom taskbar with window pills */
-    int bar_y=(int)scr_h-TASKBAR_H;
-    fill_rect(DOCK_W,bar_y,scr_w-DOCK_W,TASKBAR_H,0x0A0F22);
-    fill_rect(DOCK_W,bar_y,scr_w-DOCK_W,1,COL_EDGE);
-    int pill_x=DOCK_W+10;
-    for(int i=0;i<MAX_WINDOWS;i++){
-        struct window*w=&windows[i];
-        if(!w->used) continue;
-        int pw=154;
-        if(pill_x+pw>(int)scr_w-10) break;
-        fill_rounded(pill_x,bar_y+6,pw,28,7,
-                     w->id==focus_id?COL_PANEL2:COL_PANEL);
-        border_rect(pill_x,bar_y+6,pw,28,
-                    w->id==focus_id?accent_color:COL_EDGE);
-        draw_app_icon(w->type,pill_x+5,bar_y+10,20);
-        draw_text_clip(pill_x+30,bar_y+12,w->title,
-                       w->minimized?COL_DIM:COL_TEXT,pw-36);
-        pill_x+=pw+8;
+        int hover=(hover_dock==i);
+        draw_app_icon(i,x,y-(hover?4:0),DOCK_ICON);
+        if(w)
+            draw_circle(x+DOCK_ICON/2,dy+DOCK_H-8,2,
+                        w->id==focus_id&&!w->minimized?accent_color
+                                                      :COL_DIM,1);
+        if(hover) draw_tooltip(x+DOCK_ICON/2,dy,app_titles[i]);
     }
     if(launcher_open) draw_launcher();
-    /* notifications */
-    for(int i=0;i<3;i++){
+    /* notifications: bottom-right above the dock, at most two */
+    for(int i=0;i<2;i++){
         if(!toasts[i].text[0]||ticks>toasts[i].expiry) continue;
-        int tw=text_width(toasts[i].text)+28;
-        if(tw>420) tw=420;
-        int x=(int)scr_w-tw-16,y=TOP_H+12+i*44;
-        fill_rounded(x,y,tw,36,8,COL_PANEL2);
-        border_rect(x,y,tw,36,accent_color);
-        draw_circle(x+16,y+18,5,accent_color,1);
-        draw_text_clip(x+28,y+10,toasts[i].text,COL_WHITE,tw-36);
+        int tw=ui_text_width(F_BODY,toasts[i].text)+88;
+        if(tw>400) tw=400;
+        int x=(int)scr_w-tw-16,y=WORK_BOT-52-i*48;
+        fill_rounded_alpha(x,y+5,tw,40,10,TH->shadow,TH->light?40:60);
+        fill_rounded_alpha(x,y,tw,40,10,COL_PANEL,246);
+        border_rounded(x,y,tw,40,10,COL_EDGE);
+        draw_icon(ICON_BELL,x+14,y+12,16,accent_color);
+        draw_ui_text_clip(x+40,y+12,F_BODY,toasts[i].text,COL_TEXT,tw-72);
+        draw_icon(ICON_X,x+tw-26,y+13,14,COL_DIM);
     }
-    /* mouse cursor */
+    /* cursor: soft shadow, white body, dark outline */
     static const char*arrow[18]={
         "X...........","XX..........","XWX.........","XWWX........",
         "XWWWX.......","XWWWWX......","XWWWWWX.....","XWWWWWWX....",
@@ -1994,10 +2986,13 @@ static void draw_desktop_gui(void){
         "XX..XWWX....","X....XWWX...","......XWWX..","......XWWX..",
         ".......XX...","............"
     };
+    for(int j=0;j<18;j++) for(int i=0;i<12;i++)
+        if(arrow[j][i]!='.')
+            fill_rect_alpha(mouse_x+i+2,mouse_y+j+3,1,1,TH->shadow,90);
     for(int j=0;j<18;j++) for(int i=0;i<12;i++){
         char c=arrow[j][i];
-        if(c=='X') px(mouse_x+i,mouse_y+j,0x02040A);
-        else if(c=='W') px(mouse_x+i,mouse_y+j,COL_WHITE);
+        if(c=='X') px(mouse_x+i,mouse_y+j,0x10131F);
+        else if(c=='W') px(mouse_x+i,mouse_y+j,ICON_FG);
     }
     /* blit backbuffer to framebuffer */
     for(u32 yy=0;yy<scr_h;yy++){
@@ -2024,33 +3019,33 @@ static void launcher_click(int x,int y){
         if(launcher_query_len&&!strcasestr(app_titles[i],launcher_query)&&
            !strcasestr(app_names[i],launcher_query))
             continue;
-        int gx=lx+24+(shown%4)*((pw-48)/4);
-        int gy=ly+112+(shown/4)*96;
-        if(point_in(x,y,gx,gy,(pw-48)/4,84)){
+        int cell=launcher_cell_w(pw);
+        int gx=lx+24+(shown%5)*cell;
+        int gy=ly+LAUNCH_GRID_Y+(shown/5)*LAUNCH_CELL_H;
+        if(point_in(x,y,gx,gy,cell,LAUNCH_CELL_H-8)){
             launcher_open=0;
             launch_app(i);
             return;
         }
         shown++;
     }
-    int wy=ly+112+((shown+3)/4)*96+8+24;
+    int wy=ly+LAUNCH_GRID_Y+2*LAUNCH_CELL_H+8+40;
+    int bw=(pw-48-24)/4;
     int wshown=0;
     for(int i=0;i<wasm_app_count&&wshown<12;i++){
         if(launcher_query_len&&!strcasestr(wasm_apps[i].name,launcher_query))
             continue;
-        int bx=lx+20+(wshown%3)*((pw-40)/3);
-        int by=wy+(wshown/3)*38;
-        if(point_in(x,y,bx,by,(pw-40)/3-8,32)){
+        int bx=lx+24+(wshown%4)*(bw+8);
+        int by=wy+(wshown/4)*40;
+        if(point_in(x,y,bx,by,bw,32)){
             launcher_open=0;
             int pid=wasm_launch_named(wasm_apps[i].name);
-            char msg[80];
-            if(pid>=0)
-                snprintf(msg,sizeof msg,"%s started as cell %d",
-                         wasm_apps[i].name,pid);
-            else
+            if(pid<0){
+                char msg[80];
                 snprintf(msg,sizeof msg,"%s could not start",
                          wasm_apps[i].name);
-            gui_notify(msg);
+                gui_notify(msg);
+            }
             dirty=1;
             return;
         }
@@ -2069,70 +3064,90 @@ static void mouse_press(int x,int y,int button){
         return;
     }
     if(launcher_open){ launcher_click(x,y); return; }
-    if(point_in(x,y,10,TOP_H+8,44,44)){
-        launcher_open=1;
-        launcher_query[0]=0; launcher_query_len=0;
-        dirty=1;
-        return;
+    for(int i=0;i<2;i++){               /* toast close affordance */
+        if(!toasts[i].text[0]||ticks>toasts[i].expiry) continue;
+        int tw=ui_text_width(F_BODY,toasts[i].text)+88;
+        if(tw>400) tw=400;
+        int tx=(int)scr_w-tw-16,ty=WORK_BOT-52-i*48;
+        if(point_in(x,y,tx+tw-32,ty+8,24,24)){
+            toasts[i].text[0]=0;
+            dirty=1;
+            return;
+        }
     }
-    for(int i=0;i<APP_WASM;i++){
-        int ix,iy;
-        dock_icon_rect(i,&ix,&iy);
-        if(point_in(x,y,ix,iy,44,44)){ launch_app(i); return; }
-    }
-    int bar_y=(int)scr_h-TASKBAR_H;
-    if(y>=bar_y){
-        int pill_x=DOCK_W+10;
-        for(int i=0;i<MAX_WINDOWS;i++){
-            struct window*w=&windows[i];
-            if(!w->used) continue;
-            if(point_in(x,y,pill_x,bar_y+6,154,28)){
-                if(w->id==focus_id&&!w->minimized){
-                    w->minimized=1;
-                    focus_id=-1;
-                    dirty=1;
-                } else focus_window(w->id);
+    /* dock sits above windows */
+    {
+        int dx,dy,dw;
+        dock_rect(&dx,&dy,&dw);
+        if(point_in(x,y,dx,dy,dw,DOCK_H)){
+            int lx,ly;
+            dock_launcher_rect(&lx,&ly);
+            if(point_in(x,y,lx,ly,DOCK_ICON,DOCK_ICON)){
+                launcher_open=1; launcher_sel=0;
+                launcher_query[0]=0; launcher_query_len=0;
+                dirty=1;
                 return;
             }
-            pill_x+=162;
-        }
-        return;
-    }
-    struct window*w=top_window_at(x,y);
-    if(!w){
-        if(icons_visible){
             for(int i=0;i<APP_WASM;i++){
                 int ix,iy;
+                dock_icon_rect(i,&ix,&iy);
+                if(point_in(x,y,ix,iy,DOCK_ICON,DOCK_ICON)){
+                    struct window*w=win_by_type(i);
+                    if(w&&w->id==focus_id&&!w->minimized){
+                        w->minimized=1;
+                        focus_id=-1;
+                        dirty=1;
+                    } else launch_app(i);
+                    return;
+                }
+            }
+            return;
+        }
+    }
+    if(y<TOP_H) return;
+    struct window*w=top_window_at(x,y);
+    if(!w){
+        if(window_count()==0){
+            int px,py,pw,ph;
+            ask_pill_rect(&px,&py,&pw,&ph);
+            if(point_in(x,y,px,py,pw,ph)){
+                launch_app(APP_AI);
+                return;
+            }
+        }
+        if(icons_visible){
+            for(int i=0;i<4;i++){
+                int ix,iy;
                 desktop_icon_rect(i,&ix,&iy);
-                if(point_in(x,y,ix,iy,72,80)){
+                if(point_in(x,y,ix,iy,76,84)){
                     if(last_click_id==100+i&&ticks-last_click_tick<45){
-                        launch_app(i);
+                        launch_app(desktop_icon_types[i]);
                         last_click_id=-1;
+                        selected_desktop_icon=-1;
                     } else {
                         last_click_id=100+i;
                         last_click_tick=ticks;
-                        gui_notify("double-click to open");
+                        selected_desktop_icon=i;
+                        dirty=1;
                     }
                     return;
                 }
             }
         }
+        selected_desktop_icon=-1;
         focus_id=-1;
         dirty=1;
         return;
     }
     focus_window(w->id);
-    /* window controls: close, maximize, minimize (right to left) */
+    /* window controls: minimize, maximize, close */
     for(int i=0;i<3;i++){
-        int bx=w->x+w->w-34-i*34,by=w->y+5;
-        if(point_in(x,y,bx,by,28,20)){
-            if(i==0){
+        int bx=w->x+w->w-120+i*36,by=w->y+4;
+        if(point_in(x,y,bx,by,32,32)){
+            if(i==2){
                 if(w->type==APP_WASM)
                     wasm_event_push(w,4,0,0,0,0);
-                char msg[64];
-                snprintf(msg,sizeof msg,"%s closed",w->title);
                 close_window(w->id);
-                gui_notify(msg);
             } else if(i==1) toggle_maximize(w);
             else {
                 w->minimized=1;
@@ -2190,26 +3205,25 @@ static void process_mouse(struct in_event*e){
     for(int i=0;i<APP_WASM;i++){
         int ix,iy;
         dock_icon_rect(i,&ix,&iy);
-        if(point_in(mouse_x,mouse_y,ix,iy,44,44)) hover_dock=i;
+        if(point_in(mouse_x,mouse_y,ix,iy,DOCK_ICON,DOCK_ICON))
+            hover_dock=i;
     }
     if(drag_id>=0){
         struct window*w=win_by_id(drag_id);
         if(w&&drag_mode==1){
             w->x=mouse_x-drag_off_x;
             w->y=mouse_y-drag_off_y;
-            if(w->x<DOCK_W) w->x=DOCK_W;
+            if(w->x<0) w->x=0;
             if(w->y<TOP_H) w->y=TOP_H;
             if(w->x+w->w>(int)scr_w) w->x=scr_w-w->w;
-            if(w->y+w->h>(int)scr_h-TASKBAR_H)
-                w->y=scr_h-TASKBAR_H-w->h;
+            if(w->y+w->h>WORK_BOT) w->y=WORK_BOT-w->h;
         } else if(w&&drag_mode==2){
             w->w=mouse_x-w->x+8;
             w->h=mouse_y-w->y+8;
-            if(w->w<240)w->w=240;
-            if(w->h<170)w->h=170;
+            if(w->w<320)w->w=320;
+            if(w->h<240)w->h=240;
             if(w->x+w->w>(int)scr_w) w->w=scr_w-w->x-4;
-            if(w->y+w->h>(int)scr_h-TASKBAR_H)
-                w->h=scr_h-TASKBAR_H-w->y-4;
+            if(w->y+w->h>WORK_BOT) w->h=WORK_BOT-w->y-4;
         }
     } else if(e->buttons&1){
         struct window*w=top_window_at(mouse_x,mouse_y);
@@ -2271,13 +3285,25 @@ static void process_key(struct in_event*e){
     }
     if(launcher_open){
         if(ch==27){ launcher_open=0; dirty=1; return; }
+        if(code==0x103||code==0x104||code==0x101||code==0x102){
+            int d=code==0x103?-1:code==0x104?1:code==0x101?-5:5;
+            launcher_sel+=d;
+            if(launcher_sel<0) launcher_sel=0;
+            if(launcher_sel>APP_WASM-1) launcher_sel=APP_WASM-1;
+            dirty=1;
+            return;
+        }
         if(ch=='\n'){
+            int shown_idx=0;
             for(int i=0;i<APP_WASM;i++){
                 if(!launcher_query_len||strcasestr(app_titles[i],launcher_query)||
                    strcasestr(app_names[i],launcher_query)){
-                    launcher_open=0;
-                    launch_app(i);
-                    return;
+                    if(shown_idx==launcher_sel||launcher_query_len){
+                        launcher_open=0;
+                        launch_app(i);
+                        return;
+                    }
+                    shown_idx++;
                 }
             }
             for(int i=0;i<wasm_app_count;i++){
@@ -2291,10 +3317,14 @@ static void process_key(struct in_event*e){
         }
         text_input_key(launcher_query,&launcher_query_len,
                        sizeof launcher_query,ch,code);
+        launcher_sel=0;
         return;
     }
     struct window*w=win_by_id(focus_id);
-    if(w) app_key(w,ch,code,mods);
+    if(!w&&ch&&ch!=27){
+        w=launch_app(APP_TERMINAL);
+        if(w) app_key(w,ch,code,mods);
+    } else if(w) app_key(w,ch,code,mods);
     dirty=1;
 }
 static void cleanup_dead_windows(void){
@@ -2306,7 +3336,7 @@ static void cleanup_dead_windows(void){
            tasks[owner].state==TASK_DEAD||
            tasks[owner].state==TASK_UNUSED){
             char msg[80];
-            snprintf(msg,sizeof msg,"WASM window '%s' cleaned up (cell ended)",
+            snprintf(msg,sizeof msg,"WASM window '%s' closed (cell ended)",
                      w->title);
             close_window(w->id);
             gui_notify(msg);
@@ -2336,6 +3366,10 @@ void gui_task(void*arg){
             else process_key(&e);
         }
         cleanup_dead_windows();
+        if(win_by_type(APP_BROWSER)){
+            browser_pump();
+            if((ticks%15)==0) dirty=1;
+        }
         struct window*ai=win_by_type(APP_AI);
         if(ai) ai_poll(ai);
         if(ticks-last_second_tick>=100){
@@ -2361,15 +3395,13 @@ void gui_init(struct boot_info*bi){
     }
     if(scr_w>GUI_MAX_W) scr_w=GUI_MAX_W;
     if(scr_h>GUI_MAX_H) scr_h=GUI_MAX_H;
-    mouse_x=scr_w/2; mouse_y=scr_h/2;
+    mouse_x=(int)scr_w*3/4; mouse_y=(int)scr_h*2/3;
     settings_load();
     gui_active=1;
     console_set_gui_mode(1);
     clip_reset();
-    launch_app(APP_TERMINAL);
-    launch_app(APP_AI);
-    focus_window(win_by_type(APP_TERMINAL)->id);
-    gui_notify("Welcome to Noema Desktop - click the orbit to launch apps");
+    /* clean, calm desktop: no auto-opened windows, no welcome toast */
+    focus_id=-1;
     draw_desktop_gui();
     dirty=0;
 }
@@ -2386,13 +3418,9 @@ int gui_sys_create(int owner_pid,const char*title,int w,int h){
     if(owned>=2) return -6;
     int cascade=(window_count()%4)*30;
     struct window*win=create_window(APP_WASM,title,
-                                    DOCK_W+90+cascade,TOP_H+70+cascade,
-                                    w,h+TITLE_H+14,owner_pid);
+                                    90+cascade,TOP_H+70+cascade,
+                                    w,h+TITLE_H,owner_pid);
     if(!win) return -6;
-    char msg[80];
-    snprintf(msg,sizeof msg,"WASM window '%s' opened by cell %d",
-             win->title,owner_pid);
-    gui_notify(msg);
     return win->id;
 }
 static struct window*owned_window(int owner_pid,int win_id){
@@ -2463,13 +3491,15 @@ int gui_sys_close(int owner_pid,int win_id){
 /* ---------------- shell command + diagnostics ---------------- */
 static void gui_status(void){
     kprintf("desktop: %ux%u framebuffer, double-buffered, %d fps, "
-            "mouse %d,%d buttons %d (%s), focus %d, launcher %s\n",
+            "mouse %d,%d buttons %d (%s), focus %d, launcher %s, "
+            "windows %d\n",
             scr_w,scr_h,fps_value,mouse_x,mouse_y,mouse_buttons,
             mouse_present()?"PS/2 present":"PS/2 not detected",
-            focus_id,launcher_open?"open":"closed");
-    kprintf("settings: accent %s wallpaper %d mouse-speed %d icons %s\n",
-            accent_names[accent_idx],wallpaper_style,mouse_speed,
-            icons_visible?"on":"off");
+            focus_id,launcher_open?"open":"closed",window_count());
+    kprintf("settings: theme %s accent %s wallpaper %d mouse-speed %d "
+            "icons %s\n",
+            TH->name,accent_idx<4?accent_names[accent_idx]:"theme",
+            wallpaper_style,mouse_speed,icons_visible?"on":"off");
     for(int i=0;i<MAX_WINDOWS;i++){
         struct window*w=&windows[i];
         if(!w->used) continue;
@@ -2501,7 +3531,8 @@ static void gui_diag(void){
     int fails=0;
     fails+=gui_diag_check("framebuffer + double buffer active",
                           gui_active&&scr_w>=640&&scr_h>=480);
-    fails+=gui_diag_check("multiple windows managed",window_count()>=2);
+    /* clean-boot state is checked by the harness before diag runs;
+     * here we create the windows ourselves. */
     int before_x=mouse_x,before_y=mouse_y;
     struct in_event e;
     e.type=1; e.dx=12; e.dy=6; e.buttons=0; e.ch=e.code=e.mods=0;
@@ -2509,6 +3540,11 @@ static void gui_diag(void){
     fails+=gui_diag_check("mouse movement pipeline",
                           mouse_x!=before_x||mouse_y!=before_y);
     struct window*calc=launch_app(APP_CALC);
+    struct window*setwin=launch_app(APP_SETTINGS);
+    fails+=gui_diag_check("multiple windows managed",
+                          calc!=NULL&&setwin!=NULL&&window_count()>=2);
+    if(setwin) close_window(setwin->id);
+    if(calc) focus_window(calc->id);
     fails+=gui_diag_check("native app window created",calc!=NULL);
     if(calc){
         int ox=calc->x,oy=calc->y,ow=calc->w,oh=calc->h;
@@ -2530,11 +3566,13 @@ static void gui_diag(void){
         calc_press(calc,"6"); calc_press(calc,"=");
         fails+=gui_diag_check("calculator app evaluates",
                               strcmp(calc->calc_result,"= 42")==0);
+        close_window(calc->id);   /* leave the desktop as found */
+        if(focus_id==calc->id) focus_id=-1;
     }
     int wid=gui_sys_create(gui_pid,"diag-wasm",320,220);
     fails+=gui_diag_check("WASM window created via ABI",wid>0);
     if(wid>0){
-        gui_sys_draw(gui_pid,wid,0,0,0,0,0,0x0A0F22,NULL,0);
+        gui_sys_draw(gui_pid,wid,0,0,0,0,0,COL_SUNKEN,NULL,0);
         gui_sys_draw(gui_pid,wid,1,-50,-50,10000,10000,0x164E63,NULL,0);
         gui_sys_draw(gui_pid,wid,2,16,16,0,0,0xFFFFFF,"diag",4);
         u8 pixels[64];
@@ -2559,6 +3597,123 @@ static void gui_diag(void){
     cleanup_dead_windows();
     fails+=gui_diag_check("dead owner window cleaned up",
                           orphan>0&&win_by_id(orphan)==NULL);
+    /* ---- Aurora: theme engine + icons + UI font ---- */
+    kprintf("  theme=%s themes=%d light-theme=%s\n",TH->name,THEME_COUNT,
+            themes[1].light?"daylight":"none");
+    fails+=gui_diag_check("theme count >= 5 incl. a light theme",
+                          THEME_COUNT>=5&&themes[1].light&&
+                          luminance_x10000(themes[1].panel)>7000);
+    {
+        int contrast_ok=1,worst=100000;
+        for(int i=0;i<THEME_COUNT;i++){
+            const struct theme*t=&themes[i];
+            int ratios[4]={contrast_x100(t->text,t->panel),
+                           contrast_x100(t->dim,t->panel),
+                           contrast_x100(t->on_accent,t->accent),
+                           contrast_x100(t->text,t->sunken)};
+            for(int k=0;k<4;k++){
+                if(ratios[k]<worst) worst=ratios[k];
+                if(ratios[k]<450) contrast_ok=0;
+            }
+        }
+        kprintf("  worst theme contrast %d.%02d:1 (floor 4.50:1)\n",
+                worst/100,worst%100);
+        fails+=gui_diag_check("all themes pass 4.5:1 contrast floor",
+                              contrast_ok);
+    }
+    {
+        int saved_theme=theme_idx,saved_accent=accent_idx;
+        int saved_wallpaper=wallpaper_style,saved_speed=mouse_speed;
+        int saved_icons=icons_visible,saved_seconds=seconds_visible;
+        u32 saved_accent_color=accent_color;
+        int apply_ok=1;
+        u32 seen_panel[8]={0};
+        for(int i=0;i<THEME_COUNT;i++){
+            apply_theme(i);
+            if(theme_idx!=i||accent_color!=themes[i].accent) apply_ok=0;
+            seen_panel[i]=TH->panel;
+            for(int j=0;j<i;j++)
+                if(seen_panel[j]==seen_panel[i]) apply_ok=0;
+        }
+        fails+=gui_diag_check("applying each theme re-skins panel+accent",
+                              apply_ok);
+        /* persistence round-trip through the real settings object */
+        apply_theme(theme_from_name("ember"));
+        settings_save();
+        struct object*so=obj_find("desktop-settings");
+        int stored=so&&strcasestr(so->content,"theme=ember")!=NULL;
+        apply_theme(0);
+        settings_load();
+        fails+=gui_diag_check("theme persistence round-trip (ember)",
+                              stored&&theme_idx==theme_from_name("ember"));
+        /* bounded parsing: bogus theme ignored, numbers clamped */
+        settings_parse("theme=bogus-theme-name-that-is-far-too-long\n"
+                       "wallpaper=99\naccent=-3\nmouse_speed=99\n");
+        fails+=gui_diag_check("settings parse clamps + rejects bogus theme",
+                              theme_idx==theme_from_name("ember")&&
+                              wallpaper_style>=0&&wallpaper_style<3&&
+                              accent_idx==4&&mouse_speed==4);
+        /* legacy pre-1.2 settings: accent override on Aurora */
+        settings_parse("accent=2\nwallpaper=1\nmouse_speed=2\n");
+        fails+=gui_diag_check("legacy accent=/wallpaper= still honoured",
+                              accent_idx==2&&
+                              accent_color==accent_choices[2]&&
+                              wallpaper_style==1);
+        /* restore the user's real settings and persist them back */
+        apply_theme(saved_theme);
+        accent_idx=saved_accent;
+        accent_color=saved_accent_color;
+        wallpaper_style=saved_wallpaper;
+        mouse_speed=saved_speed;
+        icons_visible=saved_icons;
+        seconds_visible=saved_seconds;
+        settings_save();
+    }
+    {
+        /* icon distinctness: per-app pixel checksum at 20px and 52px */
+        int distinct_ok=1;
+        const int sizes[2]={20,52};
+        for(int sz=0;sz<2;sz++){
+            int size=sizes[sz];
+            u32 sums[APP_COUNT];
+            for(int i=0;i<APP_COUNT;i++){
+                clip_reset();
+                fill_rect(120,120,64,64,COL_PANEL);
+                draw_app_icon(i,120,120,size);
+                u32 h=2166136261u;
+                int nonzero=0;
+                for(int yy=120;yy<120+size;yy++)
+                    for(int xx=120;xx<120+size;xx++){
+                        u32 v=backbuffer[yy*(int)scr_w+xx];
+                        if(v!=COL_PANEL) nonzero++;
+                        h=(h^v)*16777619u;
+                    }
+                sums[i]=h;
+                if(nonzero<size*size/4) distinct_ok=0;
+                for(int j=0;j<i;j++)
+                    if(sums[j]==sums[i]) distinct_ok=0;
+            }
+        }
+        fails+=gui_diag_check("all 10 app icons distinct at 20px + 52px",
+                              distinct_ok);
+    }
+    {
+        /* proportional font: real metrics, size ladder, alpha glyphs */
+        int prop=ui_text_width(F_BODY,"iii")<ui_text_width(F_BODY,"WWW")&&
+                 ui_text_width(F_CAP,"Noema")<ui_text_width(F_BODY,"Noema")&&
+                 ui_text_width(F_BODY,"Noema")<ui_text_width(F_TITLE,"Noema")&&
+                 ui_font_body.glyphs['A'-32].w>0;
+        fails+=gui_diag_check("proportional AA UI font metrics",prop);
+        int dx,dy,dw;
+        dock_rect(&dx,&dy,&dw);
+        int px,py,pw2,ph2;
+        ask_pill_rect(&px,&py,&pw2,&ph2);
+        int shell_ok=dx>=0&&dx+dw<=(int)scr_w&&dy>TOP_H&&
+                     dy+DOCK_H<=(int)scr_h&&px>=0&&px+pw2<=(int)scr_w&&
+                     py>TOP_H&&py+ph2<dy;
+        fails+=gui_diag_check("clean shell geometry (dock + ask pill)",
+                              shell_ok);
+    }
     draw_desktop_gui();
     fails+=gui_diag_check("compositor redraw + blit",frames_drawn>0);
     if(fails==0)
@@ -2586,6 +3741,34 @@ void gui_command(char*rest){
     }
     if(!sub||!strcmp(sub,"status")){ gui_status(); return; }
     if(!strcmp(sub,"diag")){ gui_diag(); return; }
+    if(!strcmp(sub,"theme")){
+        char*arg=gui_next_tok(&p);
+        if(!arg||!strcmp(arg,"list")||!strcmp(arg,"show")){
+            kprintf("desktop theme: %s (%s)%s\n",TH->name,TH->label,
+                    TH->light?" light":"");
+            for(int i=0;i<THEME_COUNT;i++)
+                kprintf("  %s %-10s %s%s\n",i==theme_idx?"*":" ",
+                        themes[i].name,themes[i].label,
+                        themes[i].light?" (light)":"");
+            kprintf("usage: desktop theme <name>|next|list\n");
+            return;
+        }
+        int idx;
+        if(!strcmp(arg,"next")) idx=(theme_idx+1)%THEME_COUNT;
+        else idx=theme_from_name(arg);
+        if(idx<0){
+            kprintf("desktop theme: unknown theme '%s' (have:",arg);
+            for(int i=0;i<THEME_COUNT;i++) kprintf(" %s",themes[i].name);
+            kprintf(")\n");
+            return;
+        }
+        apply_theme(idx);
+        settings_save();
+        kprintf("desktop theme: %s (%s) applied and saved\n",
+                TH->name,TH->label);
+        return;
+    }
+
     if(!strcmp(sub,"open")){
         char*name=gui_next_tok(&p);
         if(!name){ kprintf("usage: desktop open <terminal|files|monitor|settings|editor|calculator|ai>\n"); return; }
@@ -2604,27 +3787,34 @@ void gui_command(char*rest){
         return;
     }
     if(!strcmp(sub,"demo")){
-        launch_app(APP_TERMINAL);
-        launch_app(APP_AI);
-        launch_app(APP_CALC);
-        struct window*calc=win_by_type(APP_CALC);
-        if(calc){ calc->x=96; calc->y=356; calc->h=340; }
-        struct window*mon=launch_app(APP_MONITOR);
-        if(mon){ mon->x=430; mon->y=356; mon->w=440; mon->h=340; }
-        struct window*term=win_by_type(APP_TERMINAL);
-        if(term){ term->x=DOCK_W+20; term->y=TOP_H+16; term->w=560; term->h=290; }
-        struct window*ai=win_by_type(APP_AI);
-        if(ai){ ai->x=(int)scr_w-356; ai->y=TOP_H+16; ai->w=336; ai->h=290; }
+        /* two windows tiled with margins, no overlap */
+        for(int i=0;i<MAX_WINDOWS;i++)
+            if(windows[i].used) windows[i].minimized=1;
+        struct window*term=launch_app(APP_TERMINAL);
+        struct window*ai=launch_app(APP_AI);
+        int area_h=WORK_BOT-TOP_H-48;
+        if(term){
+            term->minimized=0; term->maximized=0;
+            term->x=24; term->y=TOP_H+24;
+            term->w=(int)scr_w*54/100; term->h=area_h;
+        }
+        if(ai){
+            ai->minimized=0; ai->maximized=0;
+            ai->x=term?term->x+term->w+16:(int)scr_w/2;
+            ai->y=TOP_H+24;
+            ai->w=(int)scr_w-ai->x-24; ai->h=area_h;
+        }
         if(term) focus_window(term->id);
-        gui_notify("Noema Desktop demo layout");
         dirty=1;
         kprintf("desktop: demo layout ready (%d windows)\n",window_count());
         return;
     }
     if(!strcmp(sub,"browse")){
         struct window*browser=launch_app(APP_BROWSER);
-        if(browser&&*p) browser_navigate(browser,p,1);
-        kprintf("desktop: browser %s\n",browser_status);
+        browser_init();
+        if(browser&&*p) browser_navigate(p);
+        if(browser) browser_sync_input(browser);
+        kprintf("desktop: browser %s\n",browser_status());
         return;
     }
     if(!strcmp(sub,"ask")){
@@ -2670,6 +3860,7 @@ void gui_command(char*rest){
         kprintf("desktop: window %d %s\n",id,sub);
         return;
     }
-    kprintf("usage: desktop status|open <app>|close|focus|minimize|maximize|"
-            "move|resize <id> ...|demo|ask <text>|browse <url>|launcher|notify <text>|diag\n");
+    kprintf("usage: desktop status|theme [name|next|list]|open <app>|close|"
+            "focus|minimize|maximize|move|resize <id> ...|demo|ask <text>|"
+            "browse <url>|launcher|notify <text>|diag\n");
 }

@@ -2,6 +2,7 @@
  * for everything else. Unknown multi-word input is treated as an intention
  * and handed to the AI broker - there is no mode switch to remember. */
 #include "kernel.h"
+#include "browser.h"
 
 /* embedded ring-3 user programs from the user directory */
 extern u8 user_worker_start[], user_worker_end[];
@@ -170,6 +171,7 @@ static void cmd_help(void){
 "  wasm [list|info|load|run|start|stop|diag]   WASM app runtime\n"
             "  ai [status|models|load|ask|chat|plan|remember|diag]       local AI service\n"
 "  desktop [status|open <app>|demo|ask|diag]   graphical desktop\n"
+"  browser [open <url>|tab|ai|agent|cookies|history|diag]  AI web browser\n"
 "  net [status|dhcp|dns|ping|tcp|udp|http|https|tlsdiag|diag] network\n"
 "  install | update [status|apply-disk|rollback]  installer + signed updates\n"
 "  about | clear | echo <text> | reboot | halt\n");
@@ -248,6 +250,7 @@ static void shell_exec(char*line){
     else if(!strcmp(cmd,"update")) update_command(rest);
     else if(!strcmp(cmd,"ai")) ai_command(rest);
     else if(!strcmp(cmd,"desktop")||!strcmp(cmd,"gui")) gui_command(rest);
+    else if(!strcmp(cmd,"browser")||!strcmp(cmd,"web")) browser_command(rest);
     else if(!strcmp(cmd,"health")) health_print();
     else if(!strcmp(cmd,"diag")) diag_run(1);
     else if(!strcmp(cmd,"uptime"))
@@ -255,7 +258,7 @@ static void shell_exec(char*line){
     else if(!strcmp(cmd,"sysinfo")){
         char brand[64]; cpu_brand(brand);
         u32 total_kb,used_kb; pmm_stats(&total_kb,&used_kb);
-        heading("Noema 1.1");
+        heading("Noema 1.2");
         kprintf("  cpu          %s\n",brand);
         kprintf("  display      %s",console_is_gfx()?"VESA framebuffer":"VGA text");
         if(boot_info_ptr&&boot_info_ptr->lfb)

@@ -4,24 +4,41 @@
 intention, and the system plans it in the open, checks permissions, and acts —
 inside boundaries you can see, grant, expire, and revoke.
 
-**Website & live demo:** https://npgamesbazar-sudo.github.io/neoma-os/
-(boot Noema in your browser; screenshots and the full story are there)
-
+![Noema desktop](screenshot.png)
 
 Noema is a from-scratch OS: its own two-stage BIOS bootloader, its own
-32-bit kernel (~356 KB; models live in a disk model store), native graphical desktop
-(window manager, dock, launcher, nine native apps incl. a Browser) on a VESA framebuffer, preemptive
+32-bit kernel (~581 KB; models + JS renderer live in disk stores), native graphical desktop
+(window manager, floating dock, launcher, nine native apps incl. a Browser) on a VESA
+framebuffer with a **professional design system (v1.3 "Aurora")**: proportional
+anti-aliased UI font (Liberation Sans atlases, OFL), five neutral semantic themes
+(Aurora/Daylight/Ember/Forest/Graphite, incl. a light theme), harmonised drawn icons,
+and a clean empty desktop with an "Ask Noema" intention pill, preemptive
 scheduler, **per-cell address spaces with ring-3 user cells**, capability
 security model, semantic object store persisted to disk, PCI/ATA/e1000
 drivers, a **virtio-net driver + isolated ring-3 network service**
 (Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP/DNS, capability-gated sockets),
-a **from-scratch TLS 1.3 client** (ChaCha20-Poly1305, X25519, X.509 chain
-validation + explicit certificate pinning) powering HTTPS and the Browser,
+a **from-scratch TLS 1.3 + 1.2 client** (ChaCha20-Poly1305, AES-GCM,
+X25519/P-256 ECDHE, X.509 chain validation + explicit certificate
+pinning) and a **super powerful AI-powered web browser (v1.5 "Real
+Web")**: CSS-subset layout, PNG/JPEG/GIF, forms, partitioned cookies,
+tabs/private tabs, approved downloads, gzip/cache/keep-alive, QuickJS
+JavaScript in a per-tab ring-3 renderer cell, local-AI sidebar with
+cited summarize/ask/extract, semantic history, and agentic browsing
+gated by a deterministic validator (sensitive actions always need
+explicit approval; page instructions are untrusted data) — see
+docs/BROWSER.md for the honest capability matrix,
 a **WebAssembly app runtime + SDK** (interpreter inside ring-3
 cells, call_indirect + type checking, 256 KiB memory, input + IPC + GUI + sockets,
-capability-gated host ABI), and a **local transformer AI service**
-(int8 weights, KV cache, streaming, cancellation) in its own ring-3 cell, and a local AI broker
-with an approval flow and audit journal. It boots from a 16 MiB disk image in QEMU, via BIOS or UEFI
+capability-gated host ABI), and **real open-source AI models running
+locally (v1.4 "Open Mind")**: SmolLM2-135M-Instruct (Q8_0 / imatrix Q4_0
+packs) + all-MiniLM-L6-v2 embeddings, each in its own ring-3 cell with
+read-only shared weight pages and a demand-paged bounded KV cache, picked
+by a deterministic router (`ai route`), installable only through
+approval-gated SHA-256-verified `ai pull`, with semantic cited search
+(`ai search`), per-cell token quotas, and the core noema-mind model as
+offline fallback — see `docs/MODELS.md`. It boots from a 16 MiB core disk
+image in QEMU (or the 288 MiB AI image, `make ai-image && make run-ai`),
+via BIOS or UEFI
 (`esp.img` FAT16 ESP with `BOOTX64.EFI`, kernel embedded), installs
 to a second disk from inside the OS (`install`), and applies
 Ed25519-signed kernel updates with rollback (`update`).
@@ -57,23 +74,17 @@ Noema the AI is a **broker service inside the OS**, behind the same
 capability gates as everything else — local-first, offline-capable, with
 cloud access as an explicit capability that is off by default.
 
-> Honesty note: the default model (noema-mind) is a 629K-parameter BPE
-> transformer trained on the Noema corpus — real inference, domain-flavored
-> text, not general intelligence. Deterministic intent routing and the
-> plan validator execute everything through capability gates; the model
-> proposes and streams, it never acts directly.
-> See `docs/ARCHITECTURE.md` and `models/README.md`.
+> Honesty note: SmolLM2-135M is a real open instruct model but a small
+> one — coherent short answers, weak reasoning/code; the core noema-mind
+> (629K params, Noema corpus) is domain-flavored text, not general
+> intelligence. Deterministic routing and the plan validator execute
+> everything through capability gates; models propose and stream, they
+> never act directly. Under QEMU TCG (no KVM) generation is slow —
+> `ai bench` measures it in-OS. See `docs/MODELS.md`.
 
 ## Quick start
 
 Requirements: `gcc`, `binutils`, `make`, `python3`, and QEMU for running.
-
-Binary assets (model weights, prebuilt WASM apps, screenshots) are stored
-base64-encoded as `*.b64` files. Restore them once after cloning:
-
-```sh
-python3 tools/unpack_binaries.py
-```
 
 ```sh
 make            # build noema.img (16 MiB bootable disk image)
@@ -81,6 +92,17 @@ make run        # boot in QEMU with a window; serial mirror on stdio
 make test       # automated end-to-end test: boots twice, drives the
                 # console, verifies capability denials, network ping,
                 # persistence across reboot, captures screenshot.png
+make ai-image   # noema-ai.img: core + SmolLM2 Q8/Q4 + MiniLM packs
+                # (hash-verified; packs live outside git, docs/MODELS.md)
+make run-ai     # AI image at 512 MiB RAM (Q8 + embeddings autoload)
+make run-ai-256 # AI image at 256 MiB (router picks imatrix Q4)
+make test-ai    # AI-image suite: router, generation, semantic search,
+                # corrupt-pack rejection, pull hash gate, quota
+make test-browser # v1.5 Real Web suite: local test site (CSS flex,
+                # images, forms, cookies, gzip, QuickJS DOM/fetch/
+                # timer/sandbox, tabs/private, AI citations, agent
+                # approval + injection denial, downloads, TLS 1.2+1.3,
+                # parser fuzz) + screenshots; docs/BROWSER.md
 ```
 
 No QEMU window? `make run-headless` gives you the same console over serial.
@@ -117,9 +139,16 @@ wasm start ipc-server    # two apps talking through kernel IPC queues
 wasm run ipc-client
 wasm memory | wasm tables | wasm ipc | wasm diag
 ai status                # local model service (auto-loaded at boot)
-ai ask "What is Noema?"  # streamed local generation, Ctrl-C cancels
+ai ask when is the launch  # grounded retrieval, cites [object:name]
+ai explain welcome         # explain an object with citation
 ai chat                  # conversation with service-side context
 ai diag                  # tokenizer, generation, cancel, crash recovery
+ai models                # core + installed open packs + catalogue
+ai route chat            # deterministic router verdicts (RAM/licence)
+ai search permissions    # semantic search, cosine + [object:name] cites
+ai bench 16              # measured in-OS prefill/generation tok/s
+ai pull smollm2-135m-q8 <mirror-url> confirm   # hash-verified install
+ai quota me 1000         # per-cell AI token budget
 grant app ai 60 && wasm run ai-hello   # WASM app using the AI service
 desktop status           # windows, mouse, focus, fps
 desktop open calculator  # native apps: terminal files monitor settings
@@ -127,13 +156,18 @@ desktop open calculator  # native apps: terminal files monitor settings
 desktop demo             # arranged desktop layout
 desktop ask open settings  # AI assistant desktop action
 grant app gui 60 && wasm start gui-hello  # WASM app with a real window
-desktop diag             # window manager + GUI ABI diagnostics
+desktop theme list       # aurora daylight ember forest graphite
+desktop theme daylight   # whole GUI re-skins instantly (or: theme next)
+desktop diag             # window manager + GUI ABI + theme/icon diagnostics
 net status               # virtio link, DHCP lease, counters, sockets
 net dhcp | net dns example.com | net ping 10.0.2.2
 net http 10.0.2.2 18082 /  # HTTP client over the service stack
 net https example.com /    # HTTPS over TLS 1.3, cert validated
 net tlsdiag                # crypto known-answer tests
-desktop browse https://example.com/  # graphical Browser (HTML subset, links)
+desktop browse https://example.com/  # graphical AI Browser (CSS/JS/images)
+browser ai summary          # cited summary of current page [sN]
+browser agent find the cheapest shoe and add it to cart  # approval-gated
+browser diag                # browser selftests (validator/css/images)
 net diag                 # virtio/DHCP/ARP/ICMP/DNS/UDP/TCP checks
 grant app network 60 && wasm run browser-demo  # DNS + HTTP from WASM
 grant app network 60 && wasm start tcp-server  # listen 8080 (host 18080)
@@ -147,28 +181,28 @@ help                     # everything else
 
 ## What's real, what's next
 
-| Area | Status in v1.1 |
+| Area | Status in v1.5 |
 |---|---|
 | Bootloader (BIOS, e820, VESA, protected mode) | ✅ real, from scratch |
 | Kernel: IDT/PIC/PIT, keyboard, serial, paging, frame allocator, heap | ✅ real |
 | Preemptive cell scheduler (quotas, sleep/wait, reaping) | ✅ real |
 | Per-cell address spaces: own page directory, ring-3 user cells, syscall gate, fault kills only the cell | ✅ real |
-| Graphical desktop | ✅ double-buffered compositor, window manager (move/resize/min/max/close/focus/z-order), dock, launcher, taskbar pills, desktop icons, notifications, RTC clock, PS/2 mouse + keyboard shortcuts |
+| Graphical desktop | ✅ **v1.3 Aurora**: professional clean UI — proportional AA font (caption/body/title/large), semantic colour tokens, 5 neutral themes (incl. light Daylight) re-skinning every surface, harmonised scalable icons, slim top bar, one floating glass dock with tooltips, 4 desktop icons, centred clock + Ask pill on a clean boot desktop, sidebar Settings with miniature-window theme cards, switches, chat-bubble AI, stat-card Monitor. Double-buffered compositor, window manager (move/resize/min/max/close/focus/z-order), launcher, meaningful-event notifications, RTC clock, PS/2 + USB + virtio-tablet input. `desktop theme <name>` or Settings → Appearance |
 | Capability security + audit journal + approval flow | ✅ real |
 | Semantic object store + disk persistence (checksummed) | ✅ real |
 | PCI enumeration, ATA PIO disk, e1000 + ARP + ICMP | ✅ real, polling drivers |
 | AI broker: intent → plan → gate → approve → audit | ✅ real architecture |
-| Native desktop apps | ✅ Terminal, Files, System Monitor, Settings, Text Editor, Calculator, AI Assistant, Network, Browser (address bar, back/reload, clickable links, trust prompt) |
+| Native desktop apps | ✅ Terminal, Files, System Monitor, Settings, Text Editor, Calculator, AI Assistant, Network, **Browser v1.5 Real Web** (tabs/private, intention bar, AI sidebar, approval bar) |
 | Networking | ✅ virtio-net legacy PCI driver (virtqueues, IRQ), protocol stack in isolated ring-3 service cell: Ethernet, ARP, IPv4 routing, ICMP, UDP, TCP client+server with retransmission, DHCP client, DNS resolver, HTTP/HTTPS clients; e1000 fallback device |
-| TLS + web | ✅ TLS 1.3 client from scratch: SHA-256/HMAC/HKDF, ChaCha20-Poly1305, X25519, RSA-PSS + ECDSA P-256 verify, X.509 validation vs small built-in root store, explicit fingerprint pinning for unknown roots (never silent bypass), redirects + chunked decoding, Browser app, WASM https_get |
+| TLS + web | ✅ **v1.5 Real Web**: TLS 1.3 (ChaCha20-Poly1305/X25519) + TLS 1.2 (ECDHE P-256/X25519, AES-128/256-GCM, SHA-384 PRF) from scratch, SNI/ALPN, X.509 validation vs small root store, explicit pinning (never silent bypass); browser engine CSS flex/block/inline, PNG/JPEG/GIF, forms, partitioned cookies, tabs, approved hashed downloads, gzip/cache/keep-alive, QuickJS in ring-3 renderer cells, local-AI sidebar (cited), semantic history, validator-gated agent. Limits in docs/BROWSER.md (no YouTube/Gmail-class apps) |
 | Socket API | ✅ capability-gated (NET) create/bind/listen/accept/connect/send/recv/sendto/recvfrom/close + DNS for ring-3/WASM apps, per-owner limits, dead-owner reaping, audit |
-| Local AI service | ✅ BPE transformer (noema-mind, 629K params, ctx 192) + legacy char models, disk model store, int8 weights, KV cache, repetition penalty, streaming + cancellation, crash recovery |
+| Local AI service | ✅ **v1.4 Open Mind**: SmolLM2-135M-Instruct Q8_0/imatrix-Q4_0 + all-MiniLM-L6-v2 embedding packs (Apache-2.0, pinned + SHA-256 manifests) in ring-3 llm/embed cells, RO shared weight pages, demand-paged bounded KV (ctx 256/512/1024 by RAM), deterministic router with core fallback, approval-gated hash-verified `ai pull`, corrupt-pack CRC rejection, semantic cited search, per-cell token quotas, `ai bench`; core noema-mind BPE model (629K) remains the offline fallback. 1 GiB cell VA window, demand paging, up to 1 GiB RAM |
 | AI plans + memory | ✅ model proposes structured plan steps; deterministic validator executes read-only steps, holds sensitive steps for approval, rejects malformed plans; explicit remember/forget long-term memory objects |
 | WASM app runtime + SDK | ✅ interpreter in ring-3 cells, operand-stack type checking, call_indirect/tables, 256 KiB multi-page memory, fuel caps, input + IPC + AI + GUI + socket + HTTPS imports, 23 apps |
 | UEFI boot | ✅ BOOTX64.EFI loader (GOP framebuffer, memory-map handoff, long-mode→32-bit transition), FAT16 ESP image; unsigned loader, no Secure Boot claim |
 | Installer | ✅ `install confirm-erase-slave` clones system to second IDE disk, verified; installed disk boots standalone |
 | Signed updates | ✅ Ed25519-verified bundles from slave disk, downgrade/tamper rejection, backup slot + `update rollback`, audited |
-| Fuzzing/audit | ✅ ASan/UBSan host fuzz: 2000 mutated TLS flights + 200 Ed25519 forgeries + 600 mutated WASM modules, zero crashes (`tools/fuzz_parsers.py`, `docs/AUDIT.md`) |
+| Fuzzing/audit | ✅ ASan/UBSan host fuzz: 2000 mutated TLS flights + 200 Ed25519 forgeries + 600 mutated WASM modules, zero crashes (`tools/fuzz_parsers.py`, `docs/AUDIT.md. Icons are [Lucide](https://lucide.dev) (ISC; Feather-derived MIT) and the UI font is Liberation Sans (OFL 1.1) — see docs/THIRD_PARTY.md`) |
 | Hardware breadth | ✅ AHCI/SATA (DMA) + virtio-blk storage backends behind one interface, USB HID keyboard/mouse via UHCI, virtio-tablet absolute pointer (modern transport), ACPI S5 poweroff + reset on BIOS and UEFI; `hw` / `hw diag` commands |
 | SMP, xHCI/EHCI, virtio-gpu, NVMe | 🔜 roadmap |
 
@@ -186,13 +220,17 @@ kernel/   entry.S (interrupt/switch stubs), arch.c (GDT/TSS, paging,
           net_cmd.c (socket manager + web fetch), tls.c (TLS 1.3 + crypto),
           roots.h (built-in trust store), shell.c, main.c, lib.c, font.h
 user/     ring-3 user programs (worker, sandbox, diagcell, wasmrt the
-          WASM interpreter, ai_service, net_service protocol stack)
+          WASM interpreter, ai_service, llm_service + embed_service
+          open-model cells, net_service protocol stack)
           + libnoema.h; linked at 0x40000000, embedded
           in the kernel, copied into each cell's private code pages
 sdk/      WASM SDK: noema.h host ABI, README, example apps + manifests
           (registry generated from manifests at build time)
-tools/    test_qemu.py (end-to-end tests), gen_font.py (bitmap font)
-docs/     ARCHITECTURE.md, ROADMAP.md
+tools/    test_qemu.py / test_ai.py (end-to-end tests), make_ai_image.py,
+          convert_pack.py + gguf_to_pack.py (model pack converters),
+          router.py, eval_models.py, gen_font.py (bitmap font)
+models/   core .noem models + open-model manifests/catalogue (no weights)
+docs/     ARCHITECTURE.md, ROADMAP.md, MODELS.md, AUDIT.md, THIRD_PARTY.md
 ```
 
 ## Design decisions in one paragraph
@@ -210,4 +248,7 @@ now, IRQ/virtio next. Every shortcut is labeled as one in the code and docs.
 ## License
 
 Original code, written for this project. The bitmap font is generated from
-DejaVu Sans Mono (free license) by `tools/gen_font.py`.
+DejaVu Sans Mono (free license) by `tools/gen_font.py`. Open-model packs
+(SmolLM2-135M-Instruct, all-MiniLM-L6-v2) are Apache-2.0 — attribution,
+pinned revisions and hashes in `docs/MODELS.md`, licence text in
+`docs/LICENSE-apache-2.0.txt`; weights are never committed to git.

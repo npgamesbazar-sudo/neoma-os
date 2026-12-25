@@ -566,3 +566,194 @@ DSDT `_S5_` package parsing for SLP_TYP, PM1 control poweroff,
 FADT reset register with 8042/triple-fault fallbacks, QEMU legacy
 poweroff ports as last resort. `poweroff` exits QEMU cleanly on
 BIOS q35 and UEFI; `hw` reports backend/ACPI/USB/tablet state.
+
+
+## 19. 1.2: Third Mind (retrieval + fine-tune + measured plans)
+
+**Grounded retrieval**: `ai ask` first runs deterministic semantic
+search over objects in the kernel, injects the top two excerpts as
+`Source [object:name]: ...` lines, and prints the source list before
+generating. System/memory objects are excluded; retrieval is
+audited; when nothing matches the shell prints `sources: none` so
+the model never gets to invent a citation. `ai explain <object>`
+grounds on exactly that object. The model still sees text only.
+
+**Corpus + model**: `tools/gen_corpus.py` deterministically
+expands the corpus (9.1 KB -> 16.7 KB) with curated Q&A, grounded
+citation examples, and plan examples using only the real verb set.
+The shipped `noema-mind` weights are unchanged in 1.2: a fine-tune
+was interrupted by a VM restart that also lost the float weights,
+and a from-scratch candidate on the expanded corpus reached
+validation loss 5.48 at step 200 vs the shipped model's 4.09 on the
+same split, so it was rejected rather than shipped worse. A larger
+architecture also does not fit yet: the 1 MiB disk model store caps
+a single model file at ~776 KiB alongside the fallback models.
+Honest limit: generated prose is still weak/garbled; retrieval and
+the deterministic plan compiler, not raw scale, are what make 1.2
+answers grounded and plans reliable.
+
+**Measured reliability**: `tools/eval_ai.py` boots the OS and
+checks planted-object citation, honest no-source admission, explain
+citation, and structured-plan validation rate over a fixed
+intention set. Measured on the 1.2 build: retrieval citation,
+no-source admission, and explain citation all pass; plans validate
+6/6, all via the deterministic fallback compiler (model proposals
+0/6, rejected safely). The fallback compiles common intentions
+(open/find/health/list/summarize/delete/ping/read) into the same
+structured steps and passes them through the identical validator,
+labeled `fallback`, never disguised as model output. Validator
+strictness is unchanged (unknown verb rejects everything, sensitive
+steps held for approval).
+
+## 20. 1.2: Aurora (theme, icon and whole-GUI overhaul)
+
+**Theme engine** (`kernel/gui.c`): one `struct theme` (wallpaper
+gradient, panel/panel2/sunken surfaces, edge, text/dim, accent/
+accent2/on-accent, success/warn/danger, shadow) drives every draw
+path through the `COL_*` aliases — windows, all nine native apps,
+launcher, dock, top bar, taskbar, toasts, inputs, buttons and the
+Browser page surface. Five themes ship: Aurora (dark cyan/violet,
+default), Daylight (genuine light theme), Ember (warm dark), Forest
+(emerald dark) and Graphite (high-contrast mono). Switching is
+instant and total, via Settings → Appearance preview cards (mini
+wallpaper/panel/accent swatches, selected ring + label) or
+`desktop theme [list|<name>|next]`. The choice persists as
+`theme=<name>` in the `desktop-settings` object; pre-1.2
+`accent=`/`wallpaper=` values still load (accent 0–3 is an override
+on the theme, `accent=4` means theme accent), unknown theme names
+are ignored and every numeric value is clamped. No new capability:
+theme switching is user Settings/shell only, parsing is bounded,
+and the WASM GUI ABI/clipping are unchanged (WASM apps keep their
+own colours; only the default surface follows the theme).
+
+**Icons**: every app glyph is drawn in a 48×48 design space and
+scaled by integer mapping — Terminal prompt+cursor, Files folder
+with tab, Monitor pulse, Settings gear, Editor document with folded
+corner, Calculator display+keys, AI orbit with electrons, Network
+linked nodes, Browser globe with meridians, WASM cube — on a
+gradient tile with top highlight and inner edge, correct at 20px
+(title/taskbar), 44px (dock), 48px (desktop) and 52px (launcher).
+
+**Polish**: per-theme aurora wallpaper (glow, orbit rings,
+deterministic stars; grid/plain styles recolored by theme),
+alpha-blended glass dock/top bar/taskbar/launcher/toasts, layered
+soft window shadows, gradient title bars, accent focus ring plus
+bold title (focus is never colour alone), dimmed unfocused windows,
+drawn window-control symbols with hover states, floating dock with
+hover lift/glow + tooltip + running pill, desktop label pills,
+launcher glass card grid with search and hover/selected states,
+gradient primary buttons, themed inputs/cards/calculator keys/
+monitor bars, notification accent stripes, outlined cursor with
+shadow. Hover-only feedback; no animation timers, dirty-redraw
+model unchanged.
+
+**Accessibility**: `desktop diag` computes WCAG contrast
+(integer sRGB linearisation) for text/dim/on-accent in every theme
+and fails below 4.5:1; status dots and focus carry text/weight
+cues as well as colour. Diag also checks theme count + light
+theme, applying each theme, persistence round-trip, settings
+clamping/legacy keys, and per-app icon pixel-checksum distinctness
+at 20px and 52px. QEMU suite covers `desktop theme`
+list/next/set/unknown and a real mouse click on the Settings
+Appearance Daylight card.
+
+Honest limits: 8×16 bitmap font (headings are faux-bold/scaled),
+no blur behind glass (alpha blend only), no window animation,
+terminal/console boot screen keeps its own palette (the Terminal
+window follows the theme), icon tiles stay saturated in all themes
+by design for legibility.
+
+## 20. Training ground: checkpoints + model store v2
+
+**Checkpoints**: `tools/train_model.py` now saves resumable
+checkpoints (weights, Adam state, step, RNG state, config) to
+`models/checkpoints/<name>/latest.npz` in the workspace every N
+steps, atomically via rename; `--resume` continues with identical
+data order (verified: interrupted run resumed at the next step).
+Final float weights also land in the checkpoint directory, never
+`/tmp` - a VM restart can no longer lose a training run.
+
+**Trainer speed**: lazy gradient allocation, 2D-flattened matmuls
+for (batch,time,dim)@(dim,features), cached attention mask.
+Step-1 loss is bit-identical before/after (6.688), so the math is
+unchanged; throughput is roughly unchanged at batch 4 (~1.5 s/step
+for d112/ctx192) because BLAS matmuls dominate - reported honestly
+rather than claimed as a speedup. Larger batches use the machine
+better (d144/ctx256/batch8 campaign below).
+
+**Model store v2**: model region expanded to LBA 2048..8191
+(3 MiB), object store relocated to LBA 8192. `objects_init`
+detects the pre-v2 layout (objects at LBA 4096), loads it with
+checksum verification, and migrates by syncing to the new
+location. Verified by `tools/test_migration.py`: an object written
+by the 1.1 image survives, and persists at LBA 8192 after the old
+region is erased (7/7). Note: on an upgraded disk, models whose
+registry LBA shifted (inserted manifests) need a reinstall to
+refresh their bytes; the default model position is unchanged and
+checksum validation fails safe.
+
+**Campaign result (measured)**: `noema-mind2` (d144, ctx 256,
+928,608 params) trained 480 steps batch 4->2 across two OOM kills,
+resuming from workspace checkpoints both times with zero lost
+progress; a third run with explicit `gc.collect()` at checkpoints
+(autograd reference cycles were growing RSS) completed cleanly.
+Validation loss: 5.77 @100, 5.40 @200, 5.44 @261, 5.10 @400 -
+still well above the shipped `noema-mind` at 4.09 on the same
+split, so the candidate was **not shipped**; its exported weights
+are preserved at `models/checkpoints/noema-mind2/candidate-480.noem`
+for future fine-tuning. Conclusion: at this corpus size (~66K
+tokens) a larger model underfits the step budget; the path to a
+better local model is more/better corpus and longer training on
+this checkpoint infrastructure, or the open-model platform
+(v1.4 "Open Mind"), not raw parameter count.
+
+## 21. 1.4: Open Mind (open models, memory overhaul, pack store)
+
+**Memory.** Cell VA window widened to 1 GiB (0x40000000-0x7fffffff,
+PDEs 256-511) with page tables allocated on demand per PDE; PMM
+manages up to 1 GiB RAM (32-bit identity map; RAM above 1 GiB is
+not usable yet). A cell address space now has: private RO code,
+eager RW arena, guard + stack, an optional **RO shared region**
+(kernel-cache frames mapped read-only, not owned by the cell), and
+a **demand region** (256 MiB reserved VA) whose pages materialize
+zero-filled on first touch under a per-cell quota — quota or
+protection faults kill only that cell. MMIO identity mappings are
+refused into the user window PDEs.
+
+**Pack store v2.** Disk layout v1.4: kernel LBA 17-1168 (576 KiB
+cap), signed-update backup slot 1169-2320 (576 KiB — the old
+450 KiB slot had ~7 KiB headroom under Aurora), core `.noem`
+models 2321-8191, objects 8192+, pack directory at LBA 16384
+(16 sectors, FNV-checksummed entries: name/task/licence/quant/
+bytes/LBA/params/ctx/RAM/SHA-256/revision/state) with pack extents
+from 16400 to end of disk. Core image stays 16 MiB (empty pack
+store); AI image is 256 MiB with three packs. Installer clones
+the whole boot disk, so AI images install to equal/larger targets.
+
+**Model cells.** `user/llm_service.c` (Llama arch: RMSNorm, RoPE
+rotate-half, GQA, SwiGLU, Q8_0/Q4_0 SSE2 matvec, byte-BPE GPT-2
+pretokenizer, ChatML, bounded KV 256/512/1024 by RAM) and
+`user/embed_service.c` (BERT WordPiece, mean-pool + L2, 384-dim)
+run ring 3 as principal ai-agent (READ+EXEC+IPC; no write/net/
+input). Weights are RO shared pages; KV/activations/tokenizer
+tables live in the demand region. The cell verifies every tensor
+CRC32 before serving; a corrupt pack exits and the kernel keeps
+the previous service. IPC is the existing ai-service protocol
+(PING/ASK/TOK/END/CANCEL/STATS/CTX) plus binary EMBV replies;
+service principals may send internal IPC up to 1600 B, apps stay
+capped at 128 B.
+
+**Router + broker.** Deterministic router (task + RAM budget =
+total - 96 MiB reserve + installed set + Apache/MIT licence
+filter) picks packs; planned models never route; core
+noema-mind/keyword retrieval is the fallback. The LLM is advisory:
+plan proposals still go through the deterministic validator,
+sensitive steps are held for approval, the deterministic plan
+compiler fallback is unchanged, and every routing/pull/remove/
+quota decision is audit-logged. `ai pull` requires an explicit
+confirm token and installs only SHA-256-matching bytes (catalogue
+hash or user-supplied), streaming over HTTP/TLS 1.3 to disk
+sectors. Per-cell AI token quotas (`ai quota`) bound app/agent
+generation. Embedding retrieval ranks objects by MiniLM cosine
+with `[object:name]` citations; keyword retrieval remains the
+labeled fallback. Provenance/licences/limits: `docs/MODELS.md`.

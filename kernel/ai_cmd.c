@@ -13,7 +13,10 @@ extern const u8 user_ai_service_start[], user_ai_service_end[];
 
 #define AI_ARENA_SIZE 0x300000u         /* 3 MiB private arena */
 
-static int desired_model=-1;            /* index into ai_models, -1 = off */
+static int desired_model=-1;            /* core model index, -1 = off */
+static char desired_pack[32];           /* pack model name, "" = core */
+static int service_kind;                /* 0 none, 1 core .noem, 2 pack */
+static int pack_pending;                /* deferred pack autoload */
 static int service_pid=-1;
 static int service_ready;
 static int restart_count;
@@ -24,12 +27,16 @@ static int next_req_id=1;
 static int last_req_id;
 static int active_req[MAX_TASKS];
 static int last_end_tokens,last_end_cancelled,last_end_ticks;
+static int last_end_prompt_tokens,last_end_prefill_ticks;
+static int ai_quota[MAX_TASKS];        /* token budget per cell, 0=off */
+static int ai_quota_used[MAX_TASKS];
 
 static int service_alive(void){
     if(service_pid<0||service_pid>=MAX_TASKS) return 0;
     struct task*t=&tasks[service_pid];
     return t->state!=TASK_UNUSED&&t->state!=TASK_DEAD&&
-           strcmp(t->name,"ai-service")==0;
+           (strcmp(t->name,"ai-service")==0||
+            strcmp(t->name,"llm-service")==0);
 }
 int ai_service_pid(void){ return service_alive()?service_pid:-1; }
 
@@ -68,6 +75,9 @@ static int queue_take_from(int pid,int sender,char*buf,u32 max){
     }
     irq_restore(f);
     return -1;
+}
+int ai_ipc_take(int pid,int sender,char*buf,u32 max){
+    return queue_take_from(pid,sender,buf,max);
 }
 static int raw_recv(int pid,int sender,char*buf,u32 max,u32 timeout){
     u32 deadline=ticks+timeout;
@@ -154,6 +164,9 @@ static int ai_load_model(int idx,int quiet){
     service_ready=1;
     death_counted=0;
     desired_model=idx;
+    desired_pack[0]=0;
+    service_kind=1;
+    pack_pending=0;
     consecutive_failures=0;
     audit_log(PR_USER,"ai model loaded",1);
     if(!quiet)
@@ -162,32 +175,149 @@ static int ai_load_model(int idx,int quiet){
                 m->name,candidate,m->params,m->context);
     return 0;
 }
+/* Load an installed pack model into the llm service cell. The
+ * candidate must answer PING (pack parsed + every tensor CRC32
+ * verified in ring 3) before the previous service is replaced, so
+ * a corrupt pack never takes the working service down. */
+static int ai_load_pack(const char*name,int quiet){
+    int my_pid=current_task?current_task->id:0;
+    int is_embed=0;
+    int candidate=pack_spawn_service(name,&is_embed);
+    if(candidate<0){
+        if(!quiet) kprintf("ai: could not spawn llm cell for '%s' "
+                           "(pack missing or out of RAM)\n",name);
+        return -1;
+    }
+    if(is_embed){
+        task_kill(candidate);
+        if(!quiet) kprintf("ai: '%s' is an embedding pack; it loads "
+                           "automatically for semantic search\n",name);
+        return -1;
+    }
+    if(!wait_ready(candidate,my_pid,6000)){
+        int code=tasks[candidate].exit_code;
+        if(tasks[candidate].state!=TASK_DEAD&&
+           tasks[candidate].state!=TASK_UNUSED)
+            task_kill(candidate);
+        task_reap_now(candidate);
+        /* Do not keep possibly-corrupt bytes cached: a retry after
+         * fixing the pack on disk must re-read it. */
+        pack_cache_release(name);
+        if(!quiet)
+            kprintf("ai: pack '%s' failed to load (service exit %d); "
+                    "previous service %s\n",name,code,
+                    service_alive()?"kept running":"not running");
+        audit_log(PR_USER,"ai pack load failed (corrupt?)",0);
+        return -1;
+    }
+    if(service_alive()&&service_pid!=candidate)
+        task_kill(service_pid);
+    service_pid=candidate;
+    service_ready=1;
+    death_counted=0;
+    desired_model=-1;
+    strncpy(desired_pack,name,sizeof desired_pack-1);
+    desired_pack[sizeof desired_pack-1]=0;
+    service_kind=2;
+    pack_pending=0;
+    consecutive_failures=0;
+    audit_log(PR_USER,"ai pack model loaded",1);
+    if(!quiet)
+        kprintf("ai: pack model '%s' loaded in llm cell %d\n",
+                name,candidate);
+    return 0;
+}
+int ai_service_is_pack(void){ return service_kind==2&&service_alive(); }
+int ai_current_is_pack(const char*name){
+    return service_kind==2&&strcasecmp(desired_pack,name)==0;
+}
+static void ai_stop_service(int quiet);   /* fwd */
+void ai_unload_pack_if(const char*name){
+    if(ai_current_is_pack(name)) ai_stop_service(1);
+}
 static void ai_stop_service(int quiet){
     desired_model=-1;
-    if(service_alive()) task_kill(service_pid);
+    desired_pack[0]=0;
+    service_kind=0;
+    pack_pending=0;
+    if(service_alive()){ task_kill(service_pid); task_reap_now(service_pid); }
     service_pid=-1;
     service_ready=0;
     for(int i=0;i<MAX_TASKS;i++) active_req[i]=0;
     if(!quiet) kprintf("ai: service stopped, model unloaded\n");
 }
 void ai_autoload(void){
+    pack_store_init();
+    embed_autoload();
+    /* Router decides: best installed chat pack that fits the RAM
+     * budget, else the core noema-mind. Pack loading (disk -> RO
+     * weight frames) is deferred to the monitor cell so boot and
+     * the shell stay responsive. */
+    const char*pick=pack_route_pick("chat",0);
+    if(pick&&strcmp(pick,"core")!=0){
+        strncpy(desired_pack,pick,sizeof desired_pack-1);
+        desired_pack[sizeof desired_pack-1]=0;
+        desired_model=-1;
+        service_kind=2;
+        pack_pending=1;
+        service_ready=0;
+        last_restart_tick=ticks;
+        kprintf("[ai] router: chat -> pack '%s' (loading in background; "
+                "ai status)\n",desired_pack);
+        audit_log(PR_KERNEL,"ai router picked pack model",1);
+        return;
+    }
     int idx=-1;
     if(!find_model("noema-mind",&idx)&&!find_model("noema-tiny",&idx))
         return;
     desired_model=idx;
+    service_kind=1;
     service_pid=spawn_service(&ai_models[idx]);
     service_ready=0;
     last_restart_tick=ticks;
 }
 void ai_service_tick(void){
-    if(desired_model<0) return;
-    if(service_alive()) return;
+    embed_service_tick();
+    if(pack_pending&&desired_pack[0]){
+        pack_pending=0;
+        int is_embed=0;
+        service_pid=pack_spawn_service(desired_pack,&is_embed);
+        service_ready=0;
+        death_counted=0;
+        last_restart_tick=ticks;
+        if(service_pid<0){
+            kprintf("[ai] pack '%s' failed to spawn; falling back to "
+                    "core model\n",desired_pack);
+            desired_pack[0]=0;
+            service_kind=0;
+            int idx=-1;
+            if(find_model("noema-mind",&idx)||find_model("noema-tiny",&idx)){
+                desired_model=idx;
+                service_kind=1;
+                service_pid=spawn_service(&ai_models[idx]);
+            }
+        }
+        return;
+    }
+    if(desired_model<0&&!desired_pack[0]) return;
+    if(service_alive()){
+        if(!service_ready){
+            int my_pid=current_task?current_task->id:0;
+            ipc_enqueue(service_pid,my_pid,"PING",4);
+            char buf[64];
+            int n=queue_take_from(my_pid,service_pid,buf,sizeof buf);
+            if(n>=0&&strcmp(buf,"PONG")==0) service_ready=1;
+        }
+        return;
+    }
     if(service_pid>=0&&!service_ready&&!death_counted){
         consecutive_failures++;
         death_counted=1;
     }
     if(consecutive_failures>=5){
         desired_model=-1;
+        desired_pack[0]=0;
+        service_kind=0;
         kprintf("[ai] service failed repeatedly; giving up "
                 "(ai load <model> to retry)\n");
         return;
@@ -195,12 +325,19 @@ void ai_service_tick(void){
     if(ticks-last_restart_tick<200) return;
     last_restart_tick=ticks;
     restart_count++;
-    service_pid=spawn_service(&ai_models[desired_model]);
+    if(desired_pack[0]){
+        int is_embed=0;
+        service_pid=pack_spawn_service(desired_pack,&is_embed);
+    }else{
+        service_pid=spawn_service(&ai_models[desired_model]);
+    }
     service_ready=0;
     death_counted=0;
     if(service_pid>0)
         kprintf("[ai] service cell died; monitor restarted it as cell %d "
-                "(model '%s')\n",service_pid,ai_models[desired_model].name);
+                "(model '%s')\n",service_pid,
+                desired_pack[0]?desired_pack:
+                ai_models[desired_model].name);
 }
 
 /* ---------------- request path ---------------- */
@@ -209,12 +346,17 @@ static int ask_internal(int src_pid,const char*prompt,u32 len,
     if(!service_alive()) return -2;
     if(src_pid<0||src_pid>=MAX_TASKS) return -1;
     if(active_req[src_pid]) return -6;          /* one in flight per app */
-    if(len>512) return -7;
+    if(ai_quota[src_pid]>0&&
+       ai_quota_used[src_pid]+(int)max_tokens>ai_quota[src_pid]){
+        audit_log(PR_AI,"ai quota exceeded",0);
+        return -8;                              /* per-cell token quota */
+    }
+    if(len>640) return -7;
     if(max_tokens<1) max_tokens=1;
     if(max_tokens>256) max_tokens=256;
     /* explicit long-term memory objects are prepended by deterministic
      * kernel code; the model only ever sees text, never the store */
-    char effective[768];
+    char effective[896];
     u32 eff_len=0;
     if(use_context!=2){
         for(int i=0;i<MAX_OBJECTS&&eff_len<200;i++){
@@ -229,7 +371,7 @@ static int ask_internal(int src_pid,const char*prompt,u32 len,
     memcpy(effective+eff_len,prompt,len);
     eff_len+=len;
     effective[eff_len]=0;
-    char msg[896];
+    char msg[1024];
     int req=next_req_id++;
     int n=snprintf(msg,sizeof msg,"ASK %d %u %u %d ",req,
                    max_tokens,temp_x100,use_context==1?1:0);
@@ -273,10 +415,10 @@ int ai_recv_chunk(int pid,char*buf,u32 max,u32 timeout_ticks,int*done){
             }
             if(strncmp(msg,"END ",4)==0){
                 int req=0,ntok=0,canc=0,tk=0;
-                /* parse four ints */
+                /* parse up to six ints (pack cells add prompt/prefill) */
                 const char*p=msg+4;
-                int vals[4]={0,0,0,0};
-                for(int i=0;i<4;i++){
+                int vals[6]={0,0,0,0,0,0};
+                for(int i=0;i<6;i++){
                     while(*p==' ') p++;
                     int sign=1;
                     if(*p=='-'){ sign=-1; p++; }
@@ -286,6 +428,9 @@ int ai_recv_chunk(int pid,char*buf,u32 max,u32 timeout_ticks,int*done){
                 }
                 req=vals[0]; ntok=vals[1]; canc=vals[2]; tk=vals[3];
                 (void)req;
+                last_end_prompt_tokens=vals[4];
+                last_end_prefill_ticks=vals[5];
+                if(pid>=0&&pid<MAX_TASKS) ai_quota_used[pid]+=ntok;
                 last_end_tokens=ntok;
                 last_end_cancelled=canc;
                 last_end_ticks=tk;
@@ -317,7 +462,17 @@ static int ask_and_stream(const char*prompt,u32 max_tokens,u32 temp_x100,
     int req=ask_internal(my_pid,prompt,strlen(prompt),max_tokens,
                          temp_x100,use_context);
     if(req==-2){
-        kprintf("ai: no model loaded (ai models, then ai load noema-tiny)\n");
+        if(pack_pending||(desired_pack[0]&&!service_ready))
+            kprintf("ai: pack model '%s' still loading (ai status)\n",
+                    desired_pack);
+        else
+            kprintf("ai: no model loaded (ai models, then ai load "
+                    "noema-tiny)\n");
+        return req;
+    }
+    if(req==-8){
+        kprintf("ai: token quota exceeded for this cell "
+                "(ai quota)\n");
         return req;
     }
     if(req<0){
@@ -328,7 +483,8 @@ static int ask_and_stream(const char*prompt,u32 max_tokens,u32 temp_x100,
     int cancelled_by_user=0;
     for(;;){
         int done=0;
-        int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,2000,&done);
+        int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,
+                            service_kind==2?90000:2000,&done);
         if(n>0){
             console_write(chunk,n);
         } else if(n==-1){
@@ -352,18 +508,24 @@ static int ask_and_stream(const char*prompt,u32 max_tokens,u32 temp_x100,
     kprintf("[ai] %d tokens in %u.%02u s%s - local model '%s', Ctrl-C cancels\n",
             last_end_tokens,last_end_ticks/100,last_end_ticks%100,
             (last_end_cancelled||cancelled_by_user)?", cancelled":"",
+            desired_pack[0]?desired_pack:
             desired_model>=0?ai_models[desired_model].name:"?");
     console_set_color(COL_FG);
     return last_end_tokens;
 }
 int ai_broker_suggest(const char*sentence){
     if(!service_alive()) return 0;
-    char prompt[128];
-    snprintf(prompt,sizeof prompt,"User: %.80s\nNoema:",sentence);
+    char prompt[160];
+    if(service_kind==2)
+        snprintf(prompt,sizeof prompt,
+                 "The user said: %.80s\nSuggest what Noema could do, "
+                 "briefly. Do not claim anything was executed.",sentence);
+    else
+        snprintf(prompt,sizeof prompt,"User: %.80s\nNoema:",sentence);
     console_set_color(COL_VIOLET);
     kprintf("local model suggestion (advisory only, nothing executed):\n");
     console_set_color(COL_FG);
-    return ask_and_stream(prompt,96,70,0)>=0;
+    return ask_and_stream(prompt,service_kind==2?48:96,70,0)>=0;
 }
 
 /* ---------------- shell commands ---------------- */
@@ -382,11 +544,21 @@ static void ai_status(void){
     kprintf("Noema local AI service\n");
     console_set_color(COL_FG);
     kprintf("  engine       transformer inference in ring-3 cell %d "
-            "(int8 weights, KV cache, SSE float)\n",
-            service_alive()?service_pid:-1);
+            "(%s weights, KV cache, SSE float)\n",
+            service_alive()?service_pid:-1,
+            service_kind==2?"Q8_0/Q4_0 pack, RO shared":"int8");
     kprintf("  cpu          SSE %s, no GPU assumed or used\n",
             cpu_has_sse()?"available":"NOT detected");
-    if(desired_model>=0){
+    if(desired_pack[0]){
+        const struct pack_entry*e=pack_find(desired_pack);
+        kprintf("  model        %s (open pack, %s, %s)\n",desired_pack,
+                e?e->quant:"?",e?e->licence:"?");
+        if(e) kprintf("  params       %u, pack %u MiB, resident ~%u MiB, "
+                      "rev %s\n",e->params,e->bytes/1048576,
+                      e->ram_mib,e->revision);
+        kprintf("  state        %s\n",pack_pending?"loading (disk -> frames)":
+                service_ready?"ready":"starting (CRC verify in cell)");
+    } else if(desired_model>=0){
         const struct ai_model*m=&ai_models[desired_model];
         kprintf("  model        %s v%s - %s\n",m->name,m->version,m->description);
         kprintf("  params       %u int8, context %u tokens, arena %u KiB\n",
@@ -394,14 +566,20 @@ static void ai_status(void){
     } else {
         kprintf("  model        none loaded (ai models)\n");
     }
+    kprintf("  embed        %s%s (cell %d)\n",
+            embed_model_name()?embed_model_name():"none",
+            embed_ready()?" ready":embed_model_name()?" loading":"",
+            embed_service_pid());
     kprintf("  service      %s, restarts %d, principal ai-agent "
             "(READ+EXEC+IPC, no write/net/input)\n",
             service_alive()?"running":"stopped",restart_count);
     if(service_alive()){
         struct task*t=&tasks[service_pid];
-        kprintf("  cell         state %d, cpu ticks %u, frames %u KiB, "
-                "queue %d/%d\n",t->state,t->ticks_used,
-                (u32)t->as.frame_count*4,t->ipc_count,IPC_QUEUE_LEN);
+        kprintf("  cell         state %d, cpu ticks %u, owned frames "
+                "%u KiB, demand %u/%u KiB, queue %d/%d\n",t->state,
+                t->ticks_used,(u32)t->as.frame_count*4,
+                t->as.demand_used/1024,t->as.demand_cap/1024,
+                t->ipc_count,IPC_QUEUE_LEN);
         int my_pid=current_task?current_task->id:0;
         ipc_enqueue(service_pid,my_pid,"STATS",5);
         char buf[128];
@@ -413,7 +591,8 @@ static void ai_status(void){
         }
     }
     kprintf("  app access   WASM apps need the AI capability "
-            "(grant app ai 60), one request in flight each\n");
+            "(grant app ai 60), one request in flight each, "
+            "per-cell token quota (ai quota)\n");
 }
 static int diag_check_ai(const char*what,int pass){
     console_set_color(pass?COL_GREEN:COL_RED);
@@ -632,13 +811,27 @@ static void ai_plan_command(char*rest){
         return;
     }
     char prompt[512];
+    if(service_kind==2){
+        snprintf(prompt,sizeof prompt,
+                 "Reply with ONLY a numbered plan, one step per line, "
+                 "using only these verbs: search, read, summarize, "
+                 "open, health, list-objects, ping, create-note, "
+                 "delete. Example:\n1. search security\n"
+                 "2. read security-model\nIntention: %.160s",rest);
+    }else
     snprintf(prompt,sizeof prompt,
              "User: open the calculator\nPlan:\n1. open calculator\n"
              "User: find my security notes\nPlan:\n"
              "1. search security\n2. read security-model\n"
+             "User: is the system healthy\nPlan:\n1. health\n"
+             "User: list my objects\nPlan:\n1. list-objects\n"
+             "User: summarize the roadmap\nPlan:\n1. summarize roadmap\n"
+             "User: delete the old draft\nPlan:\n1. delete draft\n"
              "User: %.160s\nPlan:\n1. ",rest);
     int my_pid=current_task?current_task->id:0;
-    int req=ask_internal(my_pid,prompt,strlen(prompt),64,30,2);
+    int req=ask_internal(my_pid,prompt,strlen(prompt),
+                         service_kind==2?48:64,0,
+                         service_kind==2?0:2);
     if(req<0){
         kprintf("ai plan: request refused (rc=%d)\n",req);
         return;
@@ -649,7 +842,8 @@ static void ai_plan_command(char*rest){
     for(;;){
         char chunk[128];
         int done=0;
-        int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,3000,&done);
+        int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,
+                            service_kind==2?90000:3000,&done);
         if(n>0){
             for(int i=0;i<n&&olen<1000;i++) output[olen++]=chunk[i];
             output[olen]=0;
@@ -659,11 +853,94 @@ static void ai_plan_command(char*rest){
             return;
         }
     }
-    /* the prompt primed "1. ", so prepend it back for the parser */
+    /* core prompt primed "1. ", so prepend it back for the parser;
+     * pack model emits its own numbering */
     char full[1088];
-    snprintf(full,sizeof full,"1. %s",output);
+    if(service_kind==2)
+        snprintf(full,sizeof full,"%s",output);
+    else
+        snprintf(full,sizeof full,"1. %s",output);
     kprintf("model proposed:\n%s\n",full);
-    plan_validate_execute(full,"model");
+    if(plan_validate_execute(full,"model")>=0) return;
+    /* Deterministic fallback compiler: the small local model often
+     * cannot emit a valid plan. Kernel rules compile common
+     * intentions into the same structured steps, which then pass
+     * through the identical validator (sensitive steps still held).
+     * Labeled honestly as fallback, never as model output. */
+    char lower[192];
+    strncpy(lower,rest,sizeof lower-1);
+    lower[sizeof lower-1]=0;
+    for(char*p=lower;*p;p++)
+        if(*p>='A'&&*p<='Z') *p=(char)(*p+32);
+    char plan[256];
+    plan[0]=0;
+    static const char*apps[]={"calculator","settings","network",
+        "browser","terminal","files","monitor","editor","ai",0};
+    if(strstr(lower,"health"))
+        snprintf(plan,sizeof plan,"1. health");
+    else if(strstr(lower,"list")&&strstr(lower,"object"))
+        snprintf(plan,sizeof plan,"1. list-objects");
+    else if(strstr(lower,"open")||strstr(lower,"show")){
+        for(int i=0;apps[i];i++)
+            if(strstr(lower,apps[i])){
+                snprintf(plan,sizeof plan,"1. open %s",apps[i]);
+                break;
+            }
+    }
+    if(!plan[0]&&(strstr(lower,"summarize")||strstr(lower,"summary"))){
+        for(int i=0;i<MAX_OBJECTS;i++)
+            if(objects[i].used&&strstr(lower,objects[i].name)){
+                snprintf(plan,sizeof plan,"1. summarize %s",
+                         objects[i].name);
+                break;
+            }
+    }
+    if(!plan[0]&&strstr(lower,"delete")){
+        const char*p=strstr(lower,"delete")+6;
+        while(*p==' ') p++;
+        if(strncmp(p,"the ",4)==0) p+=4;
+        if(strncmp(p,"old ",4)==0) p+=4;
+        char name[48];
+        int j=0;
+        while(p[j]&&p[j]!=' '&&j<47){ name[j]=p[j]; j++; }
+        name[j]=0;
+        if(j) snprintf(plan,sizeof plan,"1. delete %s",name);
+    }
+    if(!plan[0]&&strstr(lower,"ping")){
+        const char*p=strstr(lower,"ping")+4;
+        while(*p==' ') p++;
+        char host[64];
+        int j=0;
+        while(p[j]&&p[j]!=' '&&j<63){ host[j]=p[j]; j++; }
+        host[j]=0;
+        snprintf(plan,sizeof plan,"1. ping %s",j?host:"10.0.2.2");
+    }
+    if(!plan[0]&&(strstr(lower,"find")||strstr(lower,"search")||
+                  strstr(lower,"look for"))){
+        const char*kw=strstr(lower,"security")?"security":
+                       strstr(lower,"architecture")?"architecture":
+                       strstr(lower,"update")?"update":
+                       strstr(lower,"roadmap")?"roadmap":"object";
+        if(!strcmp(kw,"security"))
+            snprintf(plan,sizeof plan,
+                     "1. search security\n2. read security-model");
+        else
+            snprintf(plan,sizeof plan,"1. search %s",kw);
+    }
+    if(!plan[0]&&strstr(lower,"read")){
+        for(int i=0;i<MAX_OBJECTS;i++)
+            if(objects[i].used&&strstr(lower,objects[i].name)){
+                snprintf(plan,sizeof plan,"1. read %s",objects[i].name);
+                break;
+            }
+    }
+    if(plan[0]){
+        kprintf("deterministic fallback plan:\n%s\n",plan);
+        plan_validate_execute(plan,"fallback");
+    } else {
+        kprintf("ai plan: no fallback plan for this intention; "
+                "nothing executed\n");
+    }
 }
 static int memory_next_id(void){
     int id=1;
@@ -707,9 +984,12 @@ static void ai_diag(void){
         }
         fails+=diag_check_ai("tokenizer encode/decode roundtrip",ok);
     }
-    /* generation */
+    /* generation (pack: raw completion, few tokens - TCG is slow
+     * and ChatML prefill would dominate the diagnostic) */
     {
-        int req=ask_internal(my_pid,"Noema is",8,32,0,0);
+        int req=ask_internal(my_pid,"Noema is",8,
+                             service_kind==2?6:32,0,
+                             service_kind==2?2:0);
         char chunk[128]; int total=0,done=0,guard=0;
         while(req>0&&!done&&guard++<200){
             int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,1000,&done);
@@ -723,8 +1003,9 @@ static void ai_diag(void){
      * plus a raw second ASK queued inside the service */
     {
         char m1[64],m2[64];
-        snprintf(m1,sizeof m1,"ASK 9001 16 0 0 The kernel");
-        snprintf(m2,sizeof m2,"ASK 9002 16 0 0 Cells are");
+        int qn=service_kind==2?4:16,qc=service_kind==2?2:0;
+        snprintf(m1,sizeof m1,"ASK 9001 %d 0 %d The kernel",qn,qc);
+        snprintf(m2,sizeof m2,"ASK 9002 %d 0 %d Cells are",qn,qc);
         ipc_enqueue(service_pid,my_pid,m1,strlen(m1));
         ipc_enqueue(service_pid,my_pid,m2,strlen(m2));
         int ends=0,guard=0;
@@ -739,7 +1020,9 @@ static void ai_diag(void){
     /* cancellation: cancel shortly after starting a long generation;
      * the service polls between tokens and must stop early */
     {
-        int req=ask_internal(my_pid,"Noema",5,56,0,0); /* greedy: no early stop */
+        int cancel_max=service_kind==2?24:56;
+        int req=ask_internal(my_pid,"Noema",5,(u32)cancel_max,0,
+                             service_kind==2?2:0); /* greedy */
         sleep_ticks(5);
         send_cancel(req);
         char chunk[128]; int done=0,got=0,guard=0;
@@ -750,7 +1033,7 @@ static void ai_diag(void){
         }
         fails+=diag_check_ai("inference cancellation stops generation",
                              got&&done&&last_end_cancelled&&
-                             last_end_tokens<56);
+                             last_end_tokens<cancel_max);
     }
     /* unauthorized app request */
     {
@@ -786,10 +1069,11 @@ static void ai_diag(void){
         fails+=diag_check_ai("explicit memory remember/forget roundtrip",
                              ok&&obj_find(name)==NULL);
     }
-    /* corrupt model rejected, service kept */
+    /* corrupt model rejected, service kept (core registry probe;
+     * pack CRC rejection is exercised by tools/test_ai.py) */
     {
         int corrupt_idx=-1;
-        if(find_model("corrupt",&corrupt_idx)){
+        if(service_kind!=2&&find_model("corrupt",&corrupt_idx)){
             int before=service_pid;
             int rc=ai_load_model(corrupt_idx,1);
             fails+=diag_check_ai("corrupt model rejected, service kept",
@@ -801,11 +1085,12 @@ static void ai_diag(void){
     {
         int restarts_before=restart_count;
         task_kill(service_pid);
-        u32 deadline=ticks+1000;
+        u32 deadline=ticks+(service_kind==2?6000:1000);
         int recovered=0;
         while((i32)(ticks-deadline)<0){
             if(restart_count>restarts_before&&service_alive()){
-                if(wait_ready(service_pid,my_pid,300)){
+                if(wait_ready(service_pid,my_pid,
+                              service_kind==2?6000:300)){
                     service_ready=1;
                     recovered=1;
                 }
@@ -818,7 +1103,9 @@ static void ai_diag(void){
     }
     /* still generates after restart */
     {
-        int req=ask_internal(my_pid,"Cells are",9,16,0,0);
+        int req=ask_internal(my_pid,"Cells are",9,
+                             service_kind==2?6:16,0,
+                             service_kind==2?2:0);
         char chunk[128]; int total=0,done=0,guard=0;
         while(req>0&&!done&&guard++<200){
             int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,1000,&done);
@@ -843,47 +1130,305 @@ void ai_command(char*rest){
         console_set_color(COL_VIOLET);
         kprintf("local models\n");
         console_set_color(COL_FG);
+        kprintf("core models (.noem, in every image):\n");
         for(int i=0;i<ai_model_count;i++){
             const struct ai_model*m=&ai_models[i];
-            kprintf("  %-14s v%s %6u params ctx %3u %4u KiB%s\n  %s\n",
+            kprintf("  %-24s v%s %6u params ctx %3u %4u KiB%s\n  %s\n",
                     m->name,m->version,m->params,m->context,
                     m->disk_bytes/1024,
                     i==desired_model&&service_alive()?" [loaded]":"",
                     m->description);
         }
-        kprintf("load with: ai load <model>\n");
+        pack_print_models();
+        kprintf("load with: ai load <model> | ai load auto (router)\n");
+        return;
+    }
+    if(!strcmp(sub,"info")){
+        char*name=next_tok(&p);
+        if(!name){ kprintf("usage: ai info <model>\n"); return; }
+        int idx=-1;
+        if(find_model(name,&idx)){
+            const struct ai_model*m=&ai_models[idx];
+            kprintf("model %s (core .noem)\n  %s\n  params %u, ctx %u, "
+                    "%u KiB on disk (LBA %u)\n",m->name,m->description,
+                    m->params,m->context,m->disk_bytes/1024,m->disk_lba);
+            return;
+        }
+        pack_info_command(name);
+        return;
+    }
+    if(!strcmp(sub,"route")){
+        char*task=next_tok(&p);
+        char*budget=next_tok(&p);
+        pack_route_command(task?task:"chat",budget?atoi(budget):0);
+        return;
+    }
+    if(!strcmp(sub,"pull")){ pack_pull_command(p); return; }
+    if(!strcmp(sub,"remove")){
+        char*name=next_tok(&p);
+        char*confirm=next_tok(&p);
+        if(!name){ kprintf("usage: ai remove <pack> confirm\n"); return; }
+        pack_remove_command(name,confirm&&!strcmp(confirm,"confirm"));
+        return;
+    }
+    if(!strcmp(sub,"verify")){
+        char*name=next_tok(&p);
+        if(!name&&desired_pack[0]) name=desired_pack;
+        if(!name){ kprintf("usage: ai verify <pack>\n"); return; }
+        pack_verify_command(name);
+        return;
+    }
+    if(!strcmp(sub,"search")){ ai_search_command(p); return; }
+    if(!strcmp(sub,"embed")){
+        if(embed_ready())
+            kprintf("embed: '%s' ready in cell %d (semantic search: "
+                    "ai search <query>)\n",embed_model_name(),
+                    embed_service_pid());
+        else if(embed_model_name())
+            kprintf("embed: '%s' loading (cell %d)\n",
+                    embed_model_name(),embed_service_pid());
+        else
+            kprintf("embed: no embedding pack installed "
+                    "(ai models; keyword retrieval fallback active)\n");
+        return;
+    }
+    if(!strcmp(sub,"quota")){
+        char*who=next_tok(&p);
+        char*amount=next_tok(&p);
+        if(!who){
+            kprintf("ai token quotas (0 = unlimited):\n");
+            for(int i=1;i<MAX_TASKS;i++){
+                if(tasks[i].state==TASK_UNUSED) continue;
+                kprintf("  cell %d %-16s quota %d used %d\n",i,
+                        tasks[i].name,ai_quota[i],ai_quota_used[i]);
+            }
+            kprintf("set with: ai quota <cell|me> <tokens|off>\n");
+            return;
+        }
+        int pid=!strcmp(who,"me")?(current_task?current_task->id:0):
+                atoi(who);
+        if(pid<0||pid>=MAX_TASKS||!amount){
+            kprintf("usage: ai quota <cell|me> <tokens|off>\n");
+            return;
+        }
+        ai_quota[pid]=!strcmp(amount,"off")?0:atoi(amount);
+        ai_quota_used[pid]=0;
+        kprintf("ai quota: cell %d (%s) budget %s tokens\n",pid,
+                tasks[pid].name,ai_quota[pid]?"set to":"unlimited");
+        if(ai_quota[pid]) kprintf("  (%d)\n",ai_quota[pid]);
+        audit_log(PR_USER,"ai quota set",1);
+        return;
+    }
+    if(!strcmp(sub,"bench")){
+        char*tok=next_tok(&p);
+        int max_tokens=tok?atoi(tok):16;
+        if(max_tokens<1) max_tokens=1;
+        if(max_tokens>128) max_tokens=128;
+        if(!service_alive()){
+            kprintf("ai bench: no model loaded\n");
+            return;
+        }
+        kprintf("ai bench: '%s', greedy, %d tokens, prompt "
+                "\"What is an operating system?\"\n",
+                desired_pack[0]?desired_pack:
+                ai_models[desired_model].name,max_tokens);
+        int my_pid=current_task?current_task->id:0;
+        const char*prompt=service_kind==2?
+            "What is an operating system?":
+            "User: What is an operating system?\nNoema:";
+        int req=ask_internal(my_pid,prompt,strlen(prompt),
+                             (u32)max_tokens,0,0);
+        if(req<0){ kprintf("ai bench: request refused (rc=%d)\n",req); return; }
+        char chunk[128];
+        for(;;){
+            int done=0;
+            int n=ai_recv_chunk(my_pid,chunk,sizeof chunk,
+                                service_kind==2?90000:2000,&done);
+            if(n>0) console_write(chunk,n);
+            else break;
+        }
+        kprintf("\n");
+        int gen_ticks=last_end_ticks-last_end_prefill_ticks;
+        if(gen_ticks<1) gen_ticks=1;
+        kprintf("ai bench: prompt %d tokens, prefill %u.%02u s "
+                "(%d.%02d tok/s), generated %d tokens in %u.%02u s "
+                "(%d.%02d tok/s) [QEMU/in-OS ticks, model '%s']\n",
+                last_end_prompt_tokens,
+                last_end_prefill_ticks/100,last_end_prefill_ticks%100,
+                last_end_prefill_ticks?
+                    last_end_prompt_tokens*100/last_end_prefill_ticks:0,
+                last_end_prefill_ticks?
+                    (last_end_prompt_tokens*10000/last_end_prefill_ticks)%100:0,
+                last_end_tokens,gen_ticks/100,gen_ticks%100,
+                last_end_tokens*100/gen_ticks,
+                (last_end_tokens*10000/gen_ticks)%100,
+                desired_pack[0]?desired_pack:
+                ai_models[desired_model].name);
+        audit_log(PR_USER,"ai bench",1);
         return;
     }
     if(!strcmp(sub,"load")||!strcmp(sub,"start")||!strcmp(sub,"restart")){
         char*name=next_tok(&p);
-        if(!name&&desired_model>=0) name=(char*)ai_models[desired_model].name;
-        if(!name){ kprintf("usage: ai load <model> (ai models)\n"); return; }
-        int idx=-1;
-        if(!find_model(name,&idx)){
-            kprintf("no model named '%s' (ai models)\n",name);
+        if(name&&!strcmp(name,"auto")){
+            const char*pick=pack_route_pick("chat",0);
+            if(pick&&strcmp(pick,"core")!=0){
+                char pick_copy[32];
+                strncpy(pick_copy,pick,sizeof pick_copy-1);
+                pick_copy[sizeof pick_copy-1]=0;
+                kprintf("ai router: chat -> %s\n",pick_copy);
+                ai_load_pack(pick_copy,0);
+            }else{
+                kprintf("ai router: chat -> core noema-mind\n");
+                int idx=-1;
+                if(find_model("noema-mind",&idx)) ai_load_model(idx,0);
+            }
             return;
         }
+        if(!name&&desired_pack[0]) name=desired_pack;
+        if(!name&&desired_model>=0) name=(char*)ai_models[desired_model].name;
+        if(!name){ kprintf("usage: ai load <model> (ai models)\n"); return; }
         if(!strcmp(sub,"restart")&&service_alive())
             task_kill(service_pid);
-        ai_load_model(idx,0);
+        int idx=-1;
+        if(find_model(name,&idx)){ ai_load_model(idx,0); return; }
+        if(pack_find(name)){ ai_load_pack(name,0); return; }
+        kprintf("no model named '%s' (ai models)\n",name);
         return;
     }
     if(!strcmp(sub,"unload")||!strcmp(sub,"stop")){
         ai_stop_service(0);
         return;
     }
-    if(!strcmp(sub,"ask")){
-        if(!*p){ kprintf("usage: ai ask <prompt...>\n"); return; }
-        /* strip optional surrounding quotes */
-        char prompt[104];
-        strncpy(prompt,p,sizeof prompt-1);
-        prompt[sizeof prompt-1]=0;
-        int len=strlen(prompt);
-        if(len>=2&&prompt[0]=='"'&&prompt[len-1]=='"'){
-            memmove(prompt,prompt+1,len-2);
-            prompt[len-2]=0;
+    if(!strcmp(sub,"ask")||!strcmp(sub,"explain")){
+        if(!*p){
+            kprintf("usage: ai ask <question> | ai explain <object>\n");
+            return;
         }
-        ask_and_stream(prompt,128,70,0);
+        char question[104];
+        strncpy(question,p,sizeof question-1);
+        question[sizeof question-1]=0;
+        int len=strlen(question);
+        if(len>=2&&question[0]=='"'&&question[len-1]=='"'){
+            memmove(question,question+1,len-2);
+            question[len-2]=0;
+        }
+        /* Retrieval: deterministic kernel code ranks objects and
+         * injects excerpts with provenance. The model sees text
+         * only, never the store; retrieval is audited. System and
+         * memory objects are excluded (memory is prepended already). */
+        int idx[3];
+        int found=0;
+        int emb_score[3]={0,0,0};
+        int used_embeddings=0;
+        if(!strcmp(sub,"explain")){
+            struct object*o=obj_find(question);
+            if(!o){ kprintf("ai: no object named '%s'\n",question); return; }
+            idx[0]=(int)(o-objects);
+            found=1;
+            snprintf(question,sizeof question,
+                     "Explain the object %s.",o->name);
+        } else if(embed_ready()&&
+                  (found=embed_rank_objects(question,idx,emb_score,2))>0&&
+                  emb_score[0]>=200){
+            /* semantic retrieval (MiniLM): keep top-2 above cosine
+             * 0.20; below that, honest "no source" beats a weak hit */
+            used_embeddings=1;
+            while(found>0&&emb_score[found-1]<200) found--;
+        } else {
+            /* scored retrieval with stopwords: a single incidental
+             * content word is not a source (threshold 6 = tag match
+             * or two content words; name match is 10) */
+            static const char*stop[]={"what","when","where","which",
+                "who","how","the","and","for","with","about","does",
+                "did","are","was","were","will","would","can","could",
+                "tell","explain","describe","please","this","that",0};
+            char q[104];
+            strncpy(q,question,sizeof q-1);
+            q[sizeof q-1]=0;
+            char*words[12];
+            int nw=0;
+            for(char*pp=q;*pp&&nw<12;){
+                while(*pp&&(*pp==' '||*pp=='\t')) pp++;
+                if(!*pp) break;
+                words[nw++]=pp;
+                while(*pp&&*pp!=' '&&*pp!='\t') pp++;
+                if(*pp) *pp++=0;
+            }
+            int scores[MAX_OBJECTS];
+            memset(scores,0,sizeof scores);
+            for(int i=0;i<MAX_OBJECTS;i++){
+                struct object*o=&objects[i];
+                if(!o->used||strstr(o->tags,"ai-memory")||
+                   strstr(o->tags,"system")||
+                   !strcmp(o->name,"desktop-settings")) continue;
+                for(int w=0;w<nw;w++){
+                    char*word=words[w];
+                    int wl=strlen(word);
+                    while(wl>0&&(word[wl-1]=='?'||word[wl-1]=='.'||
+                                 word[wl-1]==',')) word[--wl]=0;
+                    if(wl<3) continue;
+                    int is_stop=0;
+                    for(int k=0;stop[k];k++)
+                        if(!strcasecmp(word,stop[k])) is_stop=1;
+                    if(is_stop) continue;
+                    if(strcasestr(o->name,word)) scores[i]+=10;
+                    if(strcasestr(o->tags,word)) scores[i]+=6;
+                    if(strcasestr(o->content,word)) scores[i]+=3;
+                }
+            }
+            found=0;
+            for(int k=0;k<2;k++){
+                int best=-1,best_score=5;   /* threshold: >5 */
+                for(int i=0;i<MAX_OBJECTS;i++)
+                    if(scores[i]>best_score){
+                        best_score=scores[i];
+                        best=i;
+                    }
+                if(best<0) break;
+                idx[found++]=best;
+                scores[best]=0;
+            }
+        }
+        audit_log(PR_AI,"ai retrieval",found>0);
+        char prompt[640];
+        int off=0;
+        if(found>0){
+            kprintf("sources:");
+            for(int i=0;i<found&&i<2;i++){
+                kprintf(" [object:%s]",objects[idx[i]].name);
+                if(used_embeddings)
+                    kprintf(" (cosine %d.%03d)",emb_score[i]/1000,
+                            emb_score[i]%1000);
+            }
+            kprintf("%s\n",used_embeddings?" [embedding retrieval]":"");
+            for(int i=0;i<found&&i<2;i++){
+                struct object*o=&objects[idx[i]];
+                char excerpt[181];
+                int elen=service_kind==2?120:180;
+                strncpy(excerpt,o->content,elen);
+                excerpt[elen]=0;
+                off+=snprintf(prompt+off,sizeof prompt-off,
+                              "Source [object:%s]: %s\n",
+                              o->name,excerpt);
+            }
+        } else {
+            kprintf("sources: none (no object matched; "
+                    "answering from the model only)\n");
+        }
+        if(service_kind==2){
+            /* instruct pack: plain question, ChatML wrap in cell;
+             * sources above stay cited as [object:name] */
+            if(found>0)
+                snprintf(prompt+off,sizeof prompt-off,
+                         "Question: %s\nAnswer using the sources above "
+                         "and cite them as [object:name].",question);
+            else
+                snprintf(prompt+off,sizeof prompt-off,"%s",question);
+        }else{
+            snprintf(prompt+off,sizeof prompt-off,
+                     "User: %s\nNoema:",question);
+        }
+        ask_and_stream(prompt,service_kind==2?64:128,found>0?40:70,0);
         return;
     }
     if(!strcmp(sub,"chat")){
@@ -893,6 +1438,7 @@ void ai_command(char*rest){
         }
         kprintf("chatting with local model '%s' - 'quit' ends, "
                 "context is kept by the service\n",
+                desired_pack[0]?desired_pack:
                 ai_models[desired_model].name);
         static char line[96];
         for(;;){
@@ -916,9 +1462,12 @@ void ai_command(char*rest){
             line[len]=0;
             if(!len) continue;
             if(!strcmp(line,"quit")||!strcmp(line,"exit")) break;
-            char prompt[128];
-            snprintf(prompt,sizeof prompt,"User: %s\nNoema:",line);
-            ask_and_stream(prompt,128,70,1);
+            char prompt[160];
+            if(service_kind==2)
+                snprintf(prompt,sizeof prompt,"%s",line);
+            else
+                snprintf(prompt,sizeof prompt,"User: %s\nNoema:",line);
+            ask_and_stream(prompt,service_kind==2?64:128,70,1);
         }
         kprintf("chat ended (context kept; ai context clear resets it)\n");
         return;
@@ -942,6 +1491,28 @@ void ai_command(char*rest){
         return;
     }
     if(!strcmp(sub,"memory")){
+        if(desired_pack[0]){
+            const struct pack_entry*e=pack_find(desired_pack);
+            kprintf("ai memory accounting (pack model)\n");
+            if(e) kprintf("  weights      %u MiB %s (RO shared frames, "
+                          "cached %d frames)\n",e->bytes/1048576,
+                          e->quant,pack_cache_frames(e->name));
+            if(service_alive()){
+                struct task*t=&tasks[service_pid];
+                kprintf("  cell owned   %u KiB (code+arena+stack+PTs)\n",
+                        (u32)t->as.frame_count*4);
+                kprintf("  demand KV    %u KiB materialized of %u KiB "
+                        "quota (256 MiB reserved VA)\n",
+                        t->as.demand_used/1024,t->as.demand_cap/1024);
+                kprintf("  window       1 GiB VA (code/arena/shared "
+                        "weights/demand)\n");
+            }
+            kprintf("  embed cell   %d, cached frames %d\n",
+                    embed_service_pid(),
+                    embed_model_name()?
+                        pack_cache_frames(embed_model_name()):0);
+            return;
+        }
         if(desired_model<0){ kprintf("ai: no model loaded\n"); return; }
         const struct ai_model*m=&ai_models[desired_model];
         u8 hdr[512];
@@ -1010,6 +1581,8 @@ void ai_command(char*rest){
         return;
     }
     if(!strcmp(sub,"diag")){ ai_diag(); return; }
-    kprintf("usage: ai status|models|load <model>|unload|ask <prompt>|"
-            "chat|context [clear]|memory|cancel|diag\n");
+    kprintf("usage: ai status|models|info <m>|load <m|auto>|unload|"
+            "ask <q>|explain <object>|search <q>|chat|plan <intention>|"
+            "route <task> [ram]|pull|remove|verify|bench [tok]|quota|"
+            "embed|context [clear]|memory|cancel|diag\n");
 }

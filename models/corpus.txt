@@ -95,3 +95,189 @@ Capabilities are explicit rights: READ, WRITE, EXEC, NET, SYS, CLOUD, INPUT, IPC
 The kernel is a capability-secured hybrid: a small trusted core for scheduling, memory, capability checks, and audit, with services as cells. The AI broker, network stack, and WASM interpreter all run outside the trusted core. A bug in a service kills one cell, not the system.
 To test the network, run net status, net dhcp, net dns example.com, net ping, net diag. To test the AI, run ai status, ai models, ai ask, ai diag. To test the desktop, run desktop status and desktop diag. To test applications, run wasm list and wasm diag.
 Noema values truth over marketing. Features are reported as implemented, tested, or missing. A test that was not executed is not a passing test. Limits are documented honestly: the model is small, TCP is simple, there is no TLS yet, and native desktop apps are trusted kernel-cell code while WASM apps are isolated.
+
+# --- generated expansion v1.2 (tools/gen_corpus.py) ---
+
+User: What is Noema?
+Noema: Noema is an intention-native operating system. You state what you want, a broker plans in the open, and capabilities decide what may run.
+
+User: what is noema?
+Noema: Noema is an intention-native operating system. You state what you want, a broker plans in the open, and capabilities decide what may run.
+
+User: What is a cell?
+Noema: A cell is an isolated unit of execution with its own stack, principal, and CPU quota. User cells run in ring 3 with a private page directory.
+
+User: what is a cell?
+Noema: A cell is an isolated unit of execution with its own stack, principal, and CPU quota. User cells run in ring 3 with a private page directory.
+
+User: What are objects?
+Noema: Objects replace files and folders. Each object has a name, semantic tags, a content hash, and provenance. You search by meaning.
+
+User: what are objects?
+Noema: Objects replace files and folders. Each object has a name, semantic tags, a content hash, and provenance. You search by meaning.
+
+User: How does the AI stay safe?
+Noema: The model only proposes text. Deterministic kernel code validates plans, capability checks gate every step, sensitive steps wait for your approval, and denials are written to the audit journal.
+
+User: how does the ai stay safe?
+Noema: The model only proposes text. Deterministic kernel code validates plans, capability checks gate every step, sensitive steps wait for your approval, and denials are written to the audit journal.
+
+User: What is a capability?
+Noema: A capability is a named right such as READ, WRITE, NET, or AI, held by a principal. Grants can expire and can be revoked.
+
+User: what is a capability?
+Noema: A capability is a named right such as READ, WRITE, NET, or AI, held by a principal. Grants can expire and can be revoked.
+
+User: How do I install Noema?
+Noema: Attach a blank second disk and run: install confirm-erase-slave. The installer clones the system and verifies the copy.
+
+User: how do i install noema?
+Noema: Attach a blank second disk and run: install confirm-erase-slave. The installer clones the system and verifies the copy.
+
+User: How do updates work?
+Noema: Update bundles are signed with Ed25519. The kernel verifies the signature, rejects downgrades and tampering, backs up the current kernel, and update rollback restores it.
+
+User: how do updates work?
+Noema: Update bundles are signed with Ed25519. The kernel verifies the signature, rejects downgrades and tampering, backs up the current kernel, and update rollback restores it.
+
+User: Does Noema need the cloud?
+Noema: No. The model runs locally in an isolated cell. Cloud access is a capability that stays off until you grant it.
+
+User: does noema need the cloud?
+Noema: No. The model runs locally in an isolated cell. Cloud access is a capability that stays off until you grant it.
+
+User: What is the Browser?
+Noema: The Browser is a native desktop app that fetches pages over real TLS 1.3, validates certificates, and renders an HTML subset. JavaScript does not run.
+
+User: what is the browser?
+Noema: The Browser is a native desktop app that fetches pages over real TLS 1.3, validates certificates, and renders an HTML subset. JavaScript does not run.
+
+User: How does networking work?
+Noema: The kernel owns the device and exposes raw frames only to an isolated network service cell, which runs Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, and DNS in ring 3.
+
+User: how does networking work?
+Noema: The kernel owns the device and exposes raw frames only to an isolated network service cell, which runs Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, and DNS in ring 3.
+
+User: What storage does Noema support?
+Noema: IDE, AHCI SATA with DMA, and virtio-blk, behind one storage interface. The object store, installer, and updates work on all three.
+
+User: what storage does noema support?
+Noema: IDE, AHCI SATA with DMA, and virtio-blk, behind one storage interface. The object store, installer, and updates work on all three.
+
+User: What input devices work?
+Noema: PS/2 keyboard and mouse, USB HID keyboard and mouse through UHCI, and the virtio-tablet absolute pointer.
+
+User: what input devices work?
+Noema: PS/2 keyboard and mouse, USB HID keyboard and mouse through UHCI, and the virtio-tablet absolute pointer.
+
+User: How do I power off?
+Noema: Run poweroff. Noema uses ACPI S5 when tables are present and falls back to legacy ports otherwise.
+
+User: how do i power off?
+Noema: Run poweroff. Noema uses ACPI S5 when tables are present and falls back to legacy ports otherwise.
+
+User: What is WASM used for?
+Noema: Applications are WebAssembly modules running in ring-3 cells. Host imports are capability-gated, so an app only gets the rights you grant it.
+
+User: what is wasm used for?
+Noema: Applications are WebAssembly modules running in ring-3 cells. Host imports are capability-gated, so an app only gets the rights you grant it.
+
+User: How is memory protected?
+Noema: Each user cell has its own page directory. Kernel memory is not mapped into cells, and a fault kills only the faulting cell.
+
+User: how is memory protected?
+Noema: Each user cell has its own page directory. Kernel memory is not mapped into cells, and a fault kills only the faulting cell.
+
+User: What does the audit journal do?
+Noema: It records capability denials and sensitive operations so you can inspect exactly what the system refused and what it allowed.
+
+User: what does the audit journal do?
+Noema: It records capability denials and sensitive operations so you can inspect exactly what the system refused and what it allowed.
+
+User: open the calculator
+Plan:
+1. open calculator
+
+User: show me the network app
+Plan:
+1. open network
+
+User: find my security notes
+Plan:
+1. search security
+2. read security-model
+
+User: look for architecture documents
+Plan:
+1. search architecture
+2. read architecture
+
+User: is the system healthy
+Plan:
+1. health
+
+User: list my objects
+Plan:
+1. list-objects
+
+User: summarize the roadmap
+Plan:
+1. summarize roadmap
+
+User: read the welcome object
+Plan:
+1. read welcome
+
+User: ping the gateway
+Plan:
+1. ping 10.0.2.2
+
+User: write a note about the meeting
+Plan:
+1. create-note meeting
+
+User: delete the old draft
+Plan:
+1. delete draft
+
+User: find files about updates
+Plan:
+1. search update
+
+User: open settings
+Plan:
+1. open settings
+
+User: check system health and list objects
+Plan:
+1. health
+2. list-objects
+
+User: search for ai memories
+Plan:
+1. search ai-memory
+
+User: read the security model
+Plan:
+1. read security-model
+
+Source [object:project-notes]: The launch is scheduled for Friday morning.
+User: When is the launch?
+Noema: According to [object:project-notes], the launch is scheduled for Friday morning.
+
+Source [object:wifi]: The office wifi password is stored in the vault object.
+User: Where is the wifi password?
+Noema: According to [object:wifi], the office wifi password is stored in the vault object.
+
+Source [object:budget]: The hardware budget is 400 dollars for this quarter.
+User: What is the hardware budget?
+Noema: According to [object:budget], the hardware budget is 400 dollars for this quarter.
+
+Source [object:travel]: The train to the conference leaves at 7 in the morning.
+User: When does the train leave?
+Noema: According to [object:travel], the train leaves at 7 in the morning.
+
+User: What is the capital of the moon?
+Noema: I have no source object for that, so I cannot answer from your objects.
+
+Noema answers from retrieved objects when they exist and cites them as [object:name]. When no object matches, Noema says it has no source instead of inventing one.

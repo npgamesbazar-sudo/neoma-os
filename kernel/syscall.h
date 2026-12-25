@@ -113,20 +113,35 @@ struct ai_launch {
     unsigned int arena_size;
     char name[32];
 };
+/* Pack service cells (llm_service / embed_service): weights are RO
+ * shared pages at USER_SHARED_VA, scratch/KV in the demand region. */
+#define PACK_LAUNCH_MAGIC 0x4B434150u   /* 'PACK' */
+struct pack_launch {
+    unsigned int magic;
+    unsigned int pack_len;        /* bytes mapped at USER_SHARED_VA */
+    unsigned int ctx_cap;         /* bounded KV context (llm) / seq cap */
+    unsigned int demand_cap;      /* quota bytes for demand region */
+    char name[32];
+};
 
-/* User-cell virtual address layout (one 4 MiB window, own page table):
- *   0x40000000  code + rodata   (read-only, up to 64 KiB)
- *   0x40010000  arena           (read/write, 288 KiB: launch config, module
- *                                bytes, runtime state, WASM linear memory)
- *   0x40058000  guard page      (unmapped - stack overflow faults here)
- *   0x40059000  stack           (read/write, 16 KiB, top 0x4005D000)
+/* User-cell virtual address layout (v1.4: 1 GiB window, PDEs 256..511):
+ *   0x40000000  code + rodata   (read-only, up to 1 MiB; v1.5 renderer
+ *                                cell carries QuickJS ~0.6 MiB)
+ *   0x40100000  arena           (read/write, eager; default 288 KiB)
+ *   ...         guard page, then 16 KiB stack
+ *   0x50000000  shared weights  (read-only pack pages, service cells)
+ *   0x60000000  demand region   (reserved VA, pages on first touch,
+ *                                per-cell quota; KV cache + scratch)
  * Everything else in the cell's address space is supervisor-only kernel
  * mapping: touching it from ring 3 page-faults and the cell is killed. */
 #define USER_BASE       0x40000000u
-#define USER_CODE_MAX   0x10000u
-#define USER_ARENA      0x40010000u
+#define USER_CODE_MAX   0x100000u
+#define USER_ARENA      0x40100000u
 #define USER_ARENA_SIZE 0x48000u
-#define USER_STACK_TOP  0x4005D000u
+#define USER_WINDOW_TOP 0x80000000u
+#define USER_SHARED_VA  0x50000000u
+#define USER_DEMAND_VA  0x60000000u
+#define USER_DEMAND_SIZE 0x10000000u    /* 256 MiB reserved VA */
 
 /* Launch config the kernel preloads at USER_ARENA for the WASM runtime cell.
  * Module bytes follow at USER_ARENA + WASM_MODULE_OFFSET. */

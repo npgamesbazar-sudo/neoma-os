@@ -10,6 +10,7 @@ typedef unsigned int       u32;
 typedef int                i32;
 typedef signed char        i8;
 typedef unsigned long long u64;
+typedef long long i64;
 typedef unsigned int       size_t;
 typedef __builtin_va_list  va_list;
 #define va_start __builtin_va_start
@@ -128,20 +129,42 @@ u32  kernel_pd_phys(void);
 
 /* per-cell address space (Phase 2): own page directory, private code/arena/
  * stack pages at USER_BASE, kernel mappings shared supervisor-only */
+struct task;
+/* v1.4 memory overhaul: a cell window spans PDEs 256..511
+ * (VA 0x40000000..0x7FFFFFFF, 1 GiB) with page tables allocated on
+ * demand. Owned frames are tracked in a dynamic list; shared frames
+ * (model-pack weight pages) are mapped read-only and NOT freed on
+ * reap - the kernel pack cache owns them. A demand region is
+ * reserved VA only: pages materialize on first touch, bounded by a
+ * per-cell byte cap (quota), zero-filled, RW+user. */
 struct cell_as {
     u32 pd_phys;
-    u32 pt_phys;
-    u32 frames[1024];
+    u32 *pts;                             /* [256] PT phys by PDE-256, 0=none */
+    u32 *frames;                          /* owned frames, freed on reap */
+    int frame_count, frame_cap;
     u32 arena_size;
-    u32 stack_top;                        /* every frame to free on reap */
-    int frame_count;
+    u32 stack_top;
+    u32 window_top;                       /* highest valid user VA + 1 */
+    u32 shared_base, shared_size;         /* RO shared weight window */
+    u32 demand_base, demand_top;          /* demand-paged region */
+    u32 demand_cap, demand_used;          /* quota bytes / materialized */
+};
+struct cell_spawn {
+    const u8 *preload; u32 preload_len;   /* copied into arena base */
+    u32 arena_size;                       /* 0 = default */
+    const u32 *shared_frames; u32 shared_count; u32 shared_va;
+    u32 demand_va, demand_size, demand_cap;
+    u32 stack_size;                       /* 0 = 16 KiB default */
 };
 int  cell_as_create(const u8*blob,u32 blob_len,const u8*preload,
                     u32 preload_len,u32 preload_off,struct cell_as*out);
 int  cell_as_create_ex(const u8*blob,u32 blob_len,const u8*preload,
                        u32 preload_len,u32 preload_off,u32 arena_size,
                        struct cell_as*out);
+int  cell_as_create2(const u8*blob,u32 blob_len,
+                     const struct cell_spawn*opts,struct cell_as*out);
 void cell_as_destroy(struct cell_as*as);
+int  cell_demand_fault(struct task*t,u32 va,u32 err); /* 1 = page supplied */
 void heap_init(void);
 void *kmalloc(size_t n);
 void *kcalloc(size_t n);
@@ -200,8 +223,60 @@ int  task_create_user_data(const char*name,const u8*blob,u32 blob_len,
 int  task_create_user_arena(const char*name,const u8*blob,u32 blob_len,
                             const u8*preload,u32 preload_len,u32 arena_size,
                             int principal);
+int  task_create_user2(const char*name,const u8*blob,u32 blob_len,
+                       int principal,const struct cell_spawn*opts);
 int  ipc_enqueue(int dst,int sender,const void*data,u32 len);
 void ai_command(char*rest);                /* kernel/ai_cmd.c */
+/* ---- model store v2 + pack services (kernel/model_store.c, v1.4) ---- */
+#define PACK_STORE_LBA 16384
+struct pack_entry {
+    char name[32];
+    char task[12];              /* chat | embed */
+    char licence[16];
+    char quant[12];
+    u32 bytes;
+    u32 lba;                    /* extent start sector */
+    u32 params;
+    u32 ctx;
+    u32 ram_mib;                /* resident estimate at default ctx */
+    u8 sha256[32];
+    char revision[16];
+    u32 state;                  /* 1 installed, 0 free */
+    u32 reserved;
+};
+void pack_store_init(void);                 /* read directory if present */
+int  pack_count(void);
+const struct pack_entry*pack_at(int i);
+const struct pack_entry*pack_find(const char*name);
+u32  pack_store_free_mib(void);
+/* spawn llm/embed cell for an installed pack; frames cached RO shared.
+ * Returns pid or -1. ctx_cap 0 = choose by RAM. */
+int  pack_spawn_service(const char*name,int*is_embed_out);
+void pack_cache_release(const char*name);   /* drop cached weight frames */
+int  pack_cache_frames(const char*name);    /* cached frame count or 0 */
+void pack_print_models(void);               /* installed + catalogue */
+void pack_info_command(const char*name);
+void pack_route_command(const char*task,int ram_budget_mib);
+const char*pack_route_pick(const char*task,int ram_budget_mib);
+int  pack_pull_command(char*args);          /* approval-gated download */
+int  pack_remove_command(const char*name,int confirmed);
+int  pack_verify_command(const char*name);
+/* embedding service lifecycle + semantic search */
+void embed_autoload(void);
+void embed_service_tick(void);
+int  embed_service_pid(void);
+int  embed_ready(void);
+const char*embed_model_name(void);
+void embed_stop(void);
+int  embed_text(const char*text,i16*out,int max_dim); /* dim or -1 */
+int  embed_rank_objects(const char*query,int*out_idx,int*out_score_milli,
+                        int max_out);       /* count, -1 if unavailable */
+void ai_search_command(const char*query);
+/* ai_cmd.c hooks used by model_store */
+int  ai_ipc_take(int pid,int sender,char*buf,u32 max);
+void ai_unload_pack_if(const char*name);
+int  ai_current_is_pack(const char*name);
+int  ai_service_is_pack(void);
 struct ai_model {
     const char *name, *version, *description;
     u32 params, context, memory_kb;
@@ -250,6 +325,7 @@ struct wasm_app {
 extern const struct wasm_app wasm_apps[];
 extern const int wasm_app_count;
 void task_set_dead(struct task*t);
+void task_reap_now(int id);
 int  user_range_ok(struct task*t,u32 ptr,u32 len,int write);
 int  copy_from_user_str(struct task*t,char*dst,u32 uptr,u32 max);
 int  copy_from_user(struct task*t,void*dst,u32 uptr,u32 len);
@@ -267,7 +343,7 @@ void sched_reap(void);
 __attribute__((regparm(2))) u32 sched_switch(u32 cur_esp,int is_timer); /* eax,edx -> eax, see entry.S */
 
 /* ---------- objects.c: capability security + object store ---------- */
-enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_COUNT };
+enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_COUNT };
 #define RIGHT_READ  0x01
 #define RIGHT_WRITE 0x02
 #define RIGHT_EXEC  0x04
@@ -375,6 +451,9 @@ void net_service_tick(void);
 int  net_service_pid(void);
 int  web_fetch(int owner,const char*url,u8*out,int max,
                char*err,int err_max,char*fingerprint);
+int  web_stream(int owner,const char*url,
+                int (*sink)(void*,const u8*,int),void*ctx,u32*total_out,
+                char*err,int err_max);   /* streaming download, sink!=0 aborts */
 int  tls_trust_store(const char*host,const char*fingerprint);
 void net_command(char*rest);
 int  net_dns_resolve(const char*name,u32 server_ip,u16 server_port,u32*out_ip);

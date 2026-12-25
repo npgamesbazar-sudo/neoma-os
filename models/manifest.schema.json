@@ -1,0 +1,76 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "title": "Noema model pack manifest v1",
+ "type": "object",
+ "required": [
+  "manifest_version",
+  "name",
+  "task",
+  "architecture",
+  "params",
+  "quant_plan",
+  "context_tokens",
+  "disk_bytes",
+  "ram_bytes",
+  "licence",
+  "source",
+  "revision",
+  "sha256",
+  "capabilities"
+ ],
+ "properties": {
+  "manifest_version": {
+   "type": "integer"
+  },
+  "name": {
+   "type": "string"
+  },
+  "task": {
+   "type": "string",
+   "enum": [
+    "chat",
+    "code",
+    "embed",
+    "transcribe",
+    "speak",
+    "vision"
+   ]
+  },
+  "architecture": {
+   "type": "object"
+  },
+  "params": {
+   "type": "integer"
+  },
+  "quant_plan": {
+   "type": "object"
+  },
+  "context_tokens": {
+   "type": "integer"
+  },
+  "disk_bytes": {
+   "type": "object"
+  },
+  "ram_bytes": {
+   "type": "object"
+  },
+  "licence": {
+   "type": "string"
+  },
+  "source": {
+   "type": "string"
+  },
+  "revision": {
+   "type": "string"
+  },
+  "sha256": {
+   "type": "object"
+  },
+  "capabilities": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  }
+ }
+}

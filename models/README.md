@@ -1,9 +1,15 @@
 # Noema local models
 
-Models run in the AI service cell (`user/ai_service.c`), a ring-3
+Core models run in the AI service cell (`user/ai_service.c`), a ring-3
 transformer inference engine. Nothing here is simulated: weights below
 were trained on this machine and generation happens token by token
 inside the OS.
+
+Open-source packs (SmolLM2-135M-Instruct Q8/Q4, all-MiniLM-L6-v2)
+live in the pack store on the AI image and run in `llm_service` /
+`embed_service` cells; manifests/catalogue in this directory,
+provenance and measured behaviour in `docs/MODELS.md`. Pack
+weights are never committed to git.
 
 ## Models
 
@@ -35,7 +41,7 @@ python3 tools/train_model.py --name noema-tiny --steps 2000 \
 
 It writes `models/<name>.noem` + `models/<name>.manifest`. The kernel
 registry is generated from manifests at build time; weights live in the
-disk model store (LBA 2048+) and are read via ATA at load time, then
+disk model store (LBA 2321+) and are read via ATA at load time, then
 preloaded into the service cell's arena.
 
 ## .noem format

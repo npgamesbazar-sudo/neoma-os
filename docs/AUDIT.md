@@ -52,6 +52,23 @@ This is a self-audit by the system's author, not an external review.
   fuzz campaign yet; network stack packet path is tested on the wire
   (Ethernet peer) but not fuzzed with malformed frames.
 
+## v1.4 Open Mind notes
+
+- Open-model packs are untrusted input: directory checksum +
+  SHA-256 at pull/image-build, per-tensor CRC32 verified inside
+  the ring-3 cell before serving, corrupt pack rejected with the
+  previous service kept. Weights map read-only; the cell holds
+  no write/net/input capability. Pack parser fuzzing (mutated
+  .noempack headers/directories) is still TODO.
+- `ai pull` is approval-gated (exact confirm token) and
+  hash-pinned; a mirror cannot substitute bytes. Non-catalogue
+  packs require a user-supplied SHA-256 and are labeled
+  unknown-provenance. Downloads use the same TLS validation /
+  explicit pinning as the Browser.
+- Demand paging is quota-bounded per cell; quota exhaustion
+  kills only the faulting cell. AI token quotas bound generation
+  per cell. Router/pull/remove/quota decisions are audit-logged.
+
 ## Next audit steps
 
 Intent/object-store/HTML fuzz harnesses, malformed-frame injection

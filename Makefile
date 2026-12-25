@@ -12,7 +12,8 @@ KERNEL_SRCS = kernel/lib.c kernel/console.c kernel/arch.c kernel/sched.c \
               kernel/objects.c kernel/drivers.c kernel/intent.c \
               kernel/shell.c kernel/main.c kernel/syscall.c kernel/wasm_cmd.c \
               kernel/ai_cmd.c kernel/gui.c kernel/virtio_net.c kernel/net_cmd.c \
-              kernel/tls.c kernel/update.c kernel/acpi.c \
+              kernel/tls.c kernel/update.c kernel/acpi.c kernel/model_store.c \
+              kernel/browser.c \
               kernel/storage.c kernel/usb.c kernel/virtio_input.c
 KERNEL_OBJS = build/entry.o build/user_blobs.o build/wasm_registry.o \
               build/wasm_blobs.o build/model_registry.o \
@@ -29,15 +30,21 @@ WASM_BINS = $(WASM_APPS:%=build/apps/%.wasm)
 USER_CFLAGS = -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra \
               -ffreestanding -fno-pie -fno-stack-protector -fno-builtin \
               -mno-sse -mno-mmx -nostdinc -Ikernel -Iuser
-USER_PROGS  = worker sandbox diagcell wasmrt ai_service net_service
+USER_PROGS  = worker sandbox diagcell wasmrt ai_service net_service \
+              llm_service embed_service
 USER_BINS   = $(USER_PROGS:%=build/%.ubin)
 
-# Disk image layout (512-byte sectors):
-#   LBA 0        stage 1 boot sector
-#   LBA 1..16    stage 2 (8 KiB)
-#   LBA 17..1168 kernel (<= 576 KiB, enforced below)
-#   LBA 4096..   object-store persistence region
-#   total        16 MiB
+# Disk image layout v1.4 (512-byte sectors):
+#   LBA 0         stage 1 boot sector
+#   LBA 1..16     stage 2 (8 KiB)
+#   LBA 17..1168  kernel (<= 576 KiB, enforced below)
+#   LBA 1169..2320 signed-update backup slot (576 KiB, = kernel cap)
+#   LBA 2321..8191 core .noem model store
+#   LBA 8192..    object-store persistence region (payload < LBA 8306)
+#   LBA 12288..14335  v1.5 QuickJS renderer cell (1 MiB, hash-verified)
+#   LBA 14336..16383  v1.5 approved-download region (1 MiB)
+#   LBA 16384..   pack store v2 (.noempack directory + extents; AI image)
+#   core total    16 MiB; AI image is larger (make ai-image)
 IMAGE_SECTORS = 32768
 KERNEL_MAX    = 589824
 
@@ -46,8 +53,34 @@ all: noema.img
 build:
 	mkdir -p build
 
-build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/syscall.h | build
+build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# v1.5 browser core: -Os (kernel slot budget) + renderer blob hash.
+# The QuickJS renderer cell (~0.6 MiB) lives at LBA 12288 on the disk
+# image, hash-verified by the kernel before every spawn; it cannot
+# fit the 576 KiB kernel slot.
+build/renderer.ubin: tools/build_renderer.sh user/renderer.c $(wildcard user/shim/*) $(wildcard third_party/quickjs/*) | build
+	@if [ -f tools/build_renderer.sh ]; then \
+		sh tools/build_renderer.sh; \
+	else \
+		echo "renderer: build script missing, JS disabled"; \
+		: > $@; \
+	fi
+	@test $$(stat -c%s $@) -le 1048576 || { echo "renderer exceeds 1 MiB disk region"; exit 1; }
+	@echo "renderer cell: $$(stat -c%s $@) bytes"
+
+build/renderer_hash.h: build/renderer.ubin tools/gen_renderer_hash.py | build
+	python3 tools/gen_renderer_hash.py build/renderer.ubin $@
+
+# v1.5: orchestration-heavy kernel files compile -Os to keep the
+# 576 KiB signed-update slot with the browser core included.
+# (GUI/compositor and drivers stay -O2.)
+build/ai_cmd.o build/model_store.o build/net_cmd.o build/shell.o: build/%.o: kernel/%.c kernel/kernel.h kernel/syscall.h | build
+	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
+
+build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscall.h kernel/tls.h build/renderer_hash.h | build
+	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -Ibuild -c $< -o $@
 
 build/entry.o: kernel/entry.S | build
 	$(CC) -m32 -c $< -o $@
@@ -63,6 +96,18 @@ build/ai_service.ubin: user/ai_service.c user/libnoema.h kernel/syscall.h user/u
 	$(OBJCOPY) -O binary build/ai_service.u.elf $@
 	@test $$(stat -c%s $@) -le 65536 || { echo "ai_service exceeds 64 KiB code pages"; exit 1; }
 	@echo "user cell ai_service: $$(stat -c%s $@) bytes (SSE)"
+
+# Pack service cells (v1.4): SSE float like ai_service, code up to
+# 256 KiB (USER_CODE_MAX), weights are RO shared pages not in the blob.
+build/llm_service.ubin build/embed_service.ubin: build/%.ubin: user/%.c user/packrt.h user/libnoema.h kernel/syscall.h user/user.ld | build
+	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding \
+	      -fno-pie -fno-stack-protector -fno-builtin -fno-math-errno \
+	      -msse -msse2 -mfpmath=sse -nostdinc -Ikernel -Iuser \
+	      -c $< -o build/$*.u.o
+	$(LD) $(LDFLAGS) -T user/user.ld build/$*.u.o -o build/$*.u.elf
+	$(OBJCOPY) -O binary build/$*.u.elf $@
+	@test $$(stat -c%s $@) -le 262144 || { echo "user program $* exceeds 256 KiB code pages"; exit 1; }
+	@echo "user cell $*: $$(stat -c%s $@) bytes (SSE pack service)"
 
 build/%.ubin: user/%.c user/libnoema.h kernel/syscall.h user/user.ld | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/$*.u.o
@@ -132,11 +177,15 @@ build/update_pubkey.h: tools/gen_update_key.py | build
 build/update.o: kernel/update.c kernel/kernel.h kernel/tls.h build/update_pubkey.h | build
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 
-noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c models/*.noem
+noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin models/*.noem
 	dd if=/dev/zero of=$@ bs=512 count=$(IMAGE_SECTORS) status=none
 	dd if=build/stage1.bin of=$@ bs=512 seek=0 conv=notrunc status=none
 	dd if=build/stage2.bin of=$@ bs=512 seek=1 conv=notrunc status=none
 	dd if=build/kernel.bin of=$@ bs=512 seek=17 conv=notrunc status=none
+	@if [ -s build/renderer.ubin ]; then \
+		dd if=build/renderer.ubin of=$@ bs=512 seek=12288 conv=notrunc status=none; \
+		echo "renderer cell written at LBA 12288"; \
+	fi
 	sh build/models.dd.sh
 	@echo "built $@ (16 MiB bootable disk image)"
 
@@ -180,6 +229,32 @@ run-uefi: noema.img esp.img
 		-device virtio-net-pci,netdev=net1 \
 		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
 
+# AI image: core + pack store v2 (SmolLM2 Q8/Q4 + MiniLM packs,
+# hash-verified by tools/make_ai_image.py; packs live outside git).
+ai-image: noema.img
+	python3 tools/make_ai_image.py noema.img noema-ai.img
+
+run-ai: ai-image
+	qemu-system-x86_64 -drive file=noema-ai.img,format=raw,if=ide,index=0 \
+		-boot c -m 512 -device e1000,netdev=net0 \
+		-netdev user,id=net0 \
+		-device virtio-net-pci,netdev=net1 \
+		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
+
+# 256 MiB profile: router picks the imatrix Q4 pack + MiniLM.
+run-ai-256: ai-image
+	qemu-system-x86_64 -drive file=noema-ai.img,format=raw,if=ide,index=0 \
+		-boot c -m 256 -device e1000,netdev=net0 \
+		-netdev user,id=net0 \
+		-device virtio-net-pci,netdev=net1 \
+		-netdev user,id=net1,hostfwd=tcp::18080-:8080 -serial stdio
+
+test-ai: ai-image
+	python3 -u tools/test_ai.py
+
+test-browser: noema.img
+	python3 -u tools/test_browser.py
+
 test: noema.img
 	python3 tools/test_qemu.py
 
@@ -193,6 +268,6 @@ test-hw: noema.img esp.img
 	python3 tools/test_hw.py
 
 clean:
-	rm -rf build noema.img esp.img
+	rm -rf build noema.img esp.img noema-ai.img
 
-.PHONY: all run run-headless run-uefi test test-uefi test-release test-hw clean
+.PHONY: all run run-headless run-uefi run-ai run-ai-256 ai-image test test-ai test-browser test-uefi test-release test-hw clean

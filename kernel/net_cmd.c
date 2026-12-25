@@ -764,6 +764,232 @@ int web_fetch(int owner,const char*url,u8*out,int max,
     return -10;
 }
 
+/* Streaming fetch for large downloads (model packs): follows up to 3
+ * redirects, decodes chunked transfer encoding, delivers body bytes
+ * to sink() as they arrive (never buffers the whole body). TLS 1.3
+ * with the same cert validation/pinning as web_fetch. Returns 0 on
+ * HTTP 200 with the full body delivered, negative on error; sink
+ * returning nonzero aborts with -20. */
+struct stream_state {
+    int (*sink)(void*,const u8*,int);
+    void*ctx;
+    u32 total;
+    int chunked;
+    /* chunked decoder */
+    int chunk_left;      /* bytes left in current chunk, -1 = size line */
+    int chunk_state;     /* 0 size line, 1 data, 2 trailing CRLF, 3 done */
+    char line[24]; int line_len;
+};
+static int stream_feed(struct stream_state*st,const u8*data,int len){
+    if(!st->chunked){
+        if(st->sink(st->ctx,data,len)!=0) return -20;
+        st->total+=(u32)len;
+        return 0;
+    }
+    int i=0;
+    while(i<len){
+        if(st->chunk_state==0){            /* chunk-size line */
+            char c=(char)data[i++];
+            if(c=='\n'){
+                st->line[st->line_len]=0;
+                int v=0;
+                for(int j=0;st->line[j];j++){
+                    char h=st->line[j];
+                    if(h==';') break;
+                    v<<=4;
+                    if(h>='0'&&h<='9') v|=h-'0';
+                    else if(h>='a'&&h<='f') v|=h-'a'+10;
+                    else if(h>='A'&&h<='F') v|=h-'A'+10;
+                    else return -21;
+                }
+                st->line_len=0;
+                st->chunk_left=v;
+                st->chunk_state=v?1:3;
+            }else if(c!='\r'){
+                if(st->line_len<23) st->line[st->line_len++]=c;
+            }
+        }else if(st->chunk_state==1){
+            int take=st->chunk_left<len-i?st->chunk_left:len-i;
+            if(st->sink(st->ctx,data+i,take)!=0) return -20;
+            st->total+=(u32)take;
+            i+=take; st->chunk_left-=take;
+            if(st->chunk_left==0) st->chunk_state=2;
+        }else if(st->chunk_state==2){      /* CRLF after chunk data */
+            if(data[i++]=='\n') st->chunk_state=0;
+        }else break;                       /* terminal chunk: ignore rest */
+    }
+    return 0;
+}
+static int web_stream_once(int owner,int use_tls,const char*host,int port,
+                           const char*path,struct stream_state*st,
+                           char*location,int loc_max,
+                           char*err,int err_max){
+    location[0]=0;
+    u32 ip;
+    if(resolve_host(host,&ip)!=0){
+        snprintf(err,err_max,"could not resolve %s",host);
+        return -10;
+    }
+    int sock=net_sock_create(owner,1);
+    if(sock<0){ snprintf(err,err_max,"socket failed (%d)",sock); return -10; }
+    if(net_sock_connect(owner,sock,ip,(u16)port)!=0){
+        snprintf(err,err_max,"connect failed");
+        net_sock_close(owner,sock);
+        return -10;
+    }
+    char req[640];
+    snprintf(req,sizeof req,
+             "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Noema/1.4\r\n"
+             "Accept: */*\r\nConnection: close\r\n\r\n",path,host);
+    int tls_on=0;
+    struct tls_sock_ctx tctx={owner,sock};
+    if(use_tls){
+        struct tls_transport transport={tls_sock_send,tls_sock_recv,&tctx};
+        tls_seed_from_hardware();
+        tls_set_rtc_date();
+        const char*pin=tls_pin_lookup(host);
+        char pin_copy[65]={0};
+        char fingerprint[65]={0};
+        if(pin) strncpy(pin_copy,pin,64);
+        int rc=tls_connect(&transport,host,pin?pin_copy:NULL,
+                           fingerprint,err,err_max);
+        if(rc!=0){ net_sock_close(owner,sock); return rc; }
+        tls_on=1;
+        audit_log(PR_USER,"tls connection established (download)",1);
+        if(tls_write((const tls_u8*)req,strlen(req))<0){
+            snprintf(err,err_max,"TLS write failed");
+            tls_close(); net_sock_close(owner,sock);
+            return -10;
+        }
+    }else{
+        int sent=0,reqlen=strlen(req);
+        while(sent<reqlen){
+            int chunk=reqlen-sent>1024?1024:reqlen-sent;
+            if(net_sock_send(owner,sock,(const u8*)req+sent,chunk)<0) break;
+            sent+=chunk;
+        }
+    }
+    /* accumulate headers (<=8 KiB), then stream the body */
+    u8*buf=kmalloc(8192);
+    if(!buf){ if(tls_on)tls_close(); net_sock_close(owner,sock); return -10; }
+    int have=0,header_end=-1,status=0;
+    long content_length=-1;
+    st->chunked=0; st->chunk_state=0; st->line_len=0; st->chunk_left=0;
+    int result=0;
+    for(;;){
+        int n;
+        if(header_end<0&&have>=8192){ result=-22; break; }
+        int room=header_end<0?8192-have:8192;
+        u8*dst=header_end<0?buf+have:buf;
+        if(tls_on) n=tls_read(dst,room,1000);
+        else n=net_sock_recv(owner,sock,dst,room,1000);
+        if(n<=0) break;                     /* EOF / timeout */
+        if(header_end<0){
+            have+=n;
+            for(int i=0;i+3<have;i++){
+                if(buf[i]=='\r'&&buf[i+1]=='\n'&&buf[i+2]=='\r'&&buf[i+3]=='\n'){
+                    header_end=i+4; break;
+                }
+            }
+            if(header_end<0) continue;
+            /* parse status + headers (NUL-terminate a copy region) */
+            char saved=buf[header_end-1];
+            buf[header_end-1]=0;
+            const char*sp=strchr((const char*)buf,' ');
+            if(sp) status=atoi(sp+1);
+            const char*cl=strcasestr((const char*)buf,"\r\nContent-Length:");
+            if(cl) content_length=atoi(cl+17);
+            if(strcasestr((const char*)buf,"Transfer-Encoding: chunked")||
+               strcasestr((const char*)buf,"transfer-encoding: chunked"))
+                st->chunked=1;
+            const char*loc=strcasestr((const char*)buf,"\r\nLocation:");
+            if(loc){
+                loc+=11;
+                while(*loc==' ') loc++;
+                int li=0;
+                while(loc[li]&&loc[li]!='\r'&&loc[li]!='\n'&&li<loc_max-1){
+                    location[li]=loc[li]; li++;
+                }
+                location[li]=0;
+            }
+            buf[header_end-1]=saved;
+            if(status>=300&&status<400&&location[0]){
+                result=1;                   /* redirect: caller retries */
+                break;
+            }
+            if(status!=200){
+                snprintf(err,err_max,"HTTP status %d",status);
+                result=-23;
+                break;
+            }
+            if(have>header_end){
+                result=stream_feed(st,buf+header_end,have-header_end);
+                if(result!=0) break;
+            }
+            have=0;
+        }else{
+            result=stream_feed(st,buf,n);
+            if(result!=0) break;
+            if(content_length>=0&&(long)st->total>=content_length) break;
+            if(st->chunked&&st->chunk_state==3) break;
+        }
+    }
+    if(result==0&&header_end<0){
+        snprintf(err,err_max,"empty/invalid response");
+        result=-10;
+    }
+    if(result==0&&content_length>=0&&(long)st->total<content_length){
+        snprintf(err,err_max,"truncated body (%u of %d bytes)",
+                 st->total,(int)content_length);
+        result=-24;
+    }
+    kfree(buf);
+    if(tls_on) tls_close();
+    net_sock_close(owner,sock);
+    return result;
+}
+int web_stream(int owner,const char*url,
+               int (*sink)(void*,const u8*,int),void*ctx,u32*total_out,
+               char*err,int err_max){
+    char current[512];
+    strncpy(current,url,sizeof current-1);
+    current[sizeof current-1]=0;
+    struct stream_state st;
+    memset(&st,0,sizeof st);
+    st.sink=sink; st.ctx=ctx;
+    for(int redirect=0;redirect<=3;redirect++){
+        int use_tls,port;
+        char host[128],path[384];
+        if(parse_url(current,&use_tls,host,sizeof host,&port,
+                     path,sizeof path)!=0){
+            snprintf(err,err_max,"bad URL");
+            return -10;
+        }
+        char location[512];
+        st.total=0;
+        int rc=web_stream_once(owner,use_tls,host,port,path,&st,
+                               location,sizeof location,err,err_max);
+        if(rc==1){                          /* redirect */
+            if(!strncmp(location,"http://",7)||
+               !strncmp(location,"https://",8)){
+                strncpy(current,location,sizeof current-1);
+            }else if(location[0]=='/'){
+                snprintf(current,sizeof current,"%s://%s:%d%s",
+                         use_tls?"https":"http",host,port,location);
+            }else{
+                snprintf(err,err_max,"bad redirect");
+                return -10;
+            }
+            current[sizeof current-1]=0;
+            continue;
+        }
+        if(total_out) *total_out=st.total;
+        return rc;
+    }
+    snprintf(err,err_max,"too many redirects");
+    return -10;
+}
+
 static void http_get(const char*host,int port,const char*path){
     u32 ip;
     if(resolve_host(host,&ip)!=0){
