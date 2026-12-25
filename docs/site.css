@@ -254,7 +254,7 @@ code{font-family:var(--mono);font-size:.88em;background:var(--paper-2);padding:1
 .timeline{display:grid;grid-template-columns:repeat(4,1fr);border:1.5px solid var(--line)}
 .rel{padding:22px 22px 18px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);background:var(--paper)}
 .rel:nth-child(4n){border-right:0}
-.rel:nth-last-child(-n+3){border-bottom:0}
+.rel:nth-last-child(-n+4){border-bottom:0}
 .rel .v{font-family:var(--serif);font-size:26px;font-weight:700;line-height:1}
 .rel .v span{color:var(--signal)}
 .rel .name{font-family:var(--mono);font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted);margin:7px 0 10px}
@@ -308,7 +308,7 @@ footer a:hover{color:#7fd8cf;border-bottom-color:#7fd8cf}
   .timeline{grid-template-columns:repeat(2,1fr)}
   .rel:nth-child(4n){border-right:1px solid var(--line)}
   .rel:nth-child(2n){border-right:0}
-  .rel:nth-last-child(-n+4){border-bottom:1px solid var(--line)}
+  .rel:nth-last-child(-n+2){border-bottom:0}
   .rel:last-child{border-bottom:0}
   .foot-grid{grid-template-columns:1fr 1fr}
 }
