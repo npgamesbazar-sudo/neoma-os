@@ -1,0 +1,12 @@
+<!DOCTYPE html><html><head><title>CSS Flex</title><style>
+body{font-family:sans-serif;margin:24px;color:#17202e}
+.row{display:flex;gap:16px}
+.card{flex:1;border:1px solid #d8e0ea;border-radius:8px;padding:16px;background:#f3f6fa}
+.card h2{margin:0 0 8px;font-size:18px}
+.price{color:#2563eb;font-weight:bold}
+@media (max-width:600px){.row{flex-direction:column}}
+</style></head><body><h1>Plans</h1><div class="row">
+<div class="card"><h2>Basic</h2><p class="price">Free</p><p>Core browsing.</p></div>
+<div class="card"><h2>Pro</h2><p class="price">Rs 499/mo</p><p>Agent tasks and sync.</p></div>
+<div class="card"><h2>Team</h2><p class="price">Rs 1,499/mo</p><p>Shared skills.</p></div>
+</div></body></html>

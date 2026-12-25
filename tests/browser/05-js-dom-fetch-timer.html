@@ -1,0 +1,20 @@
+<!DOCTYPE html><html><head><title>JS DOM fetch timer</title></head><body>
+<h1 id="title">Before JS</h1>
+<button id="btn">Click me</button>
+<p id="count">0</p><p id="fetched">fetching…</p><p id="timer">timer pending</p>
+<script>
+document.getElementById('title').textContent = 'After JS';
+let n = 0;
+document.getElementById('btn').addEventListener('click', () => {
+  n++; document.getElementById('count').textContent = String(n);
+});
+fetch('/api/ping').then(r => r.text()).then(t => {
+  document.getElementById('fetched').textContent = 'fetch: ' + t;
+}).catch(e => { document.getElementById('fetched').textContent = 'fetch error'; });
+setTimeout(() => {
+  document.getElementById('timer').textContent = 'timer fired';
+}, 300);
+// Sandbox escape attempts — every one must fail/be undefined:
+console.log('escape checks', typeof require, typeof process,
+            typeof Noema, typeof window.chrome);
+</script></body></html>

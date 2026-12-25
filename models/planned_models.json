@@ -1,0 +1,902 @@
+{
+ "generated_from": "HF API metadata (no weights downloaded)",
+ "note": "status=planned; licence as declared in HF card, not yet verified locally; no file hashes for undownloaded files. Whisper upstream is MIT; HF card declares apache-2.0 \u2014 verify before bundling.",
+ "models": [
+  {
+   "name": "smollm2-360m-instruct",
+   "task": "chat",
+   "status": "planned",
+   "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
+   "revision": "a10cc1512eabd3dde888204e902eca88bddb4951",
+   "licence_api": "apache-2.0",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 723674912,
+   "repo_total_bytes": 5024415389,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1519
+    },
+    {
+     "name": "README.md",
+     "size": 7304
+    },
+    {
+     "name": "all_results.json",
+     "size": 786
+    },
+    {
+     "name": "config.json",
+     "size": 846
+    },
+    {
+     "name": "eval_results.json",
+     "size": 589
+    },
+    {
+     "name": "generation_config.json",
+     "size": 132
+    },
+    {
+     "name": "merges.txt",
+     "size": 466391
+    },
+    {
+     "name": "model.safetensors",
+     "size": 723674912
+    },
+    {
+     "name": "onnx/model.onnx",
+     "size": 1449582810
+    },
+    {
+     "name": "onnx/model_bnb4.onnx",
+     "size": 368284174
+    },
+    {
+     "name": "onnx/model_fp16.onnx",
+     "size": 724891911
+    },
+    {
+     "name": "onnx/model_int8.onnx",
+     "size": 364564558
+    },
+    {
+     "name": "onnx/model_q4.onnx",
+     "size": 387943246
+    },
+    {
+     "name": "onnx/model_q4f16.onnx",
+     "size": 272737275
+    },
+    {
+     "name": "onnx/model_quantized.onnx",
+     "size": 364564671
+    },
+    {
+     "name": "onnx/model_uint8.onnx",
+     "size": 364564671
+    },
+    {
+     "name": "runs/Oct31_09-01-58_ip-26-0-172-142/events.out.tfevents.1730365788.ip-26-0-172-142.451351.0",
+     "size": 78139
+    },
+    {
+     "name": "runs/Oct31_09-01-58_ip-26-0-172-142/events.out.tfevents.1730371773.ip-26-0-172-142.451351.1",
+     "size": 828
+    },
+    {
+     "name": "runs/Oct31_09-19-57_ip-26-0-174-36/events.out.tfevents.1730366818.ip-26-0-174-36.3233632.0",
+     "size": 38996
+    },
+    {
+     "name": "runs/Oct31_09-20-43_ip-26-0-161-142/events.out.tfevents.1730366856.ip-26-0-161-142.1301887.0",
+     "size": 37621
+    },
+    {
+     "name": "special_tokens_map.json",
+     "size": 655
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 2104556
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 3764
+    },
+    {
+     "name": "train_results.json",
+     "size": 232
+    },
+    {
+     "name": "trainer_state.json",
+     "size": 57621
+    },
+    {
+     "name": "training_args.bin",
+     "size": 6520
+    },
+    {
+     "name": "vocab.json",
+     "size": 800662
+    }
+   ],
+   "config": {
+    "model_type": "llama",
+    "hidden_size": 960,
+    "intermediate_size": 2560,
+    "num_hidden_layers": 32,
+    "num_attention_heads": 15,
+    "num_key_value_heads": 5,
+    "vocab_size": 49152,
+    "max_position_embeddings": 8192,
+    "tie_word_embeddings": true
+   }
+  },
+  {
+   "name": "qwen3-0.6b",
+   "task": "chat",
+   "status": "planned",
+   "source": "https://huggingface.co/Qwen/Qwen3-0.6B",
+   "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+   "licence_api": "apache-2.0",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 1503300328,
+   "repo_total_bytes": 1519209243,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1570
+    },
+    {
+     "name": "LICENSE",
+     "size": 11343
+    },
+    {
+     "name": "README.md",
+     "size": 13965
+    },
+    {
+     "name": "config.json",
+     "size": 726
+    },
+    {
+     "name": "generation_config.json",
+     "size": 239
+    },
+    {
+     "name": "merges.txt",
+     "size": 1671853
+    },
+    {
+     "name": "model.safetensors",
+     "size": 1503300328
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 11422654
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 9732
+    },
+    {
+     "name": "vocab.json",
+     "size": 2776833
+    }
+   ],
+   "config": {
+    "model_type": "qwen3",
+    "hidden_size": 1024,
+    "intermediate_size": 3072,
+    "num_hidden_layers": 28,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "vocab_size": 151936,
+    "max_position_embeddings": 40960,
+    "head_dim": 128,
+    "tie_word_embeddings": true
+   }
+  },
+  {
+   "name": "qwen2.5-coder-0.5b-instruct",
+   "task": "code",
+   "status": "planned",
+   "source": "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct",
+   "revision": "ea3f2471cf1b1f0db85067f1ef93848e38e88c25",
+   "licence_api": "apache-2.0",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 988097824,
+   "repo_total_bytes": 999604233,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1519
+    },
+    {
+     "name": "LICENSE",
+     "size": 11343
+    },
+    {
+     "name": "README.md",
+     "size": 5023
+    },
+    {
+     "name": "config.json",
+     "size": 659
+    },
+    {
+     "name": "generation_config.json",
+     "size": 243
+    },
+    {
+     "name": "merges.txt",
+     "size": 1671839
+    },
+    {
+     "name": "model.safetensors",
+     "size": 988097824
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 7031645
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 7305
+    },
+    {
+     "name": "vocab.json",
+     "size": 2776833
+    }
+   ],
+   "config": {
+    "model_type": "qwen2",
+    "hidden_size": 896,
+    "intermediate_size": 4864,
+    "num_hidden_layers": 24,
+    "num_attention_heads": 14,
+    "num_key_value_heads": 2,
+    "vocab_size": 151936,
+    "max_position_embeddings": 32768,
+    "tie_word_embeddings": true
+   }
+  },
+  {
+   "name": "bge-small-en-v1.5",
+   "task": "embed",
+   "status": "planned",
+   "source": "https://huggingface.co/BAAI/bge-small-en-v1.5",
+   "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+   "licence_api": "mit",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 133466304,
+   "repo_total_bytes": 401109346,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1519
+    },
+    {
+     "name": "1_Pooling/config.json",
+     "size": 190
+    },
+    {
+     "name": "README.md",
+     "size": 94783
+    },
+    {
+     "name": "config.json",
+     "size": 743
+    },
+    {
+     "name": "config_sentence_transformers.json",
+     "size": 124
+    },
+    {
+     "name": "model.safetensors",
+     "size": 133466304
+    },
+    {
+     "name": "modules.json",
+     "size": 349
+    },
+    {
+     "name": "onnx/model.onnx",
+     "size": 133093490
+    },
+    {
+     "name": "pytorch_model.bin",
+     "size": 133508397
+    },
+    {
+     "name": "sentence_bert_config.json",
+     "size": 52
+    },
+    {
+     "name": "special_tokens_map.json",
+     "size": 125
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 711396
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 366
+    },
+    {
+     "name": "vocab.txt",
+     "size": 231508
+    }
+   ],
+   "config": {
+    "model_type": "bert",
+    "hidden_size": 384,
+    "intermediate_size": 1536,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 12,
+    "vocab_size": 30522,
+    "max_position_embeddings": 512
+   }
+  },
+  {
+   "name": "whisper-tiny",
+   "task": "transcribe",
+   "status": "planned",
+   "source": "https://huggingface.co/openai/whisper-tiny",
+   "revision": "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",
+   "licence_api": "apache-2.0",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 151061672,
+   "repo_total_bytes": 608853227,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1438
+    },
+    {
+     "name": "README.md",
+     "size": 19787
+    },
+    {
+     "name": "added_tokens.json",
+     "size": 34604
+    },
+    {
+     "name": "config.json",
+     "size": 1983
+    },
+    {
+     "name": "flax_model.msgpack",
+     "size": 151048591
+    },
+    {
+     "name": "generation_config.json",
+     "size": 3747
+    },
+    {
+     "name": "merges.txt",
+     "size": 493869
+    },
+    {
+     "name": "model.safetensors",
+     "size": 151061672
+    },
+    {
+     "name": "normalizer.json",
+     "size": 52666
+    },
+    {
+     "name": "preprocessor_config.json",
+     "size": 184990
+    },
+    {
+     "name": "pytorch_model.bin",
+     "size": 151095027
+    },
+    {
+     "name": "special_tokens_map.json",
+     "size": 2194
+    },
+    {
+     "name": "tf_model.h5",
+     "size": 151253960
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 2480466
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 282683
+    },
+    {
+     "name": "vocab.json",
+     "size": 835550
+    }
+   ],
+   "config": {
+    "model_type": "whisper",
+    "num_hidden_layers": 4,
+    "vocab_size": 51865,
+    "d_model": 384,
+    "encoder_layers": 4,
+    "decoder_layers": 4
+   }
+  },
+  {
+   "name": "kokoro-82m",
+   "task": "speak",
+   "status": "planned",
+   "source": "https://huggingface.co/hexgrad/Kokoro-82M",
+   "revision": "f3ff3571791e39611d31c381e3a41a3af07b4987",
+   "licence_api": "apache-2.0",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 0,
+   "repo_total_bytes": 363323757,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1913
+    },
+    {
+     "name": "DONATE.md",
+     "size": 2562
+    },
+    {
+     "name": "EVAL.md",
+     "size": 534
+    },
+    {
+     "name": "README.md",
+     "size": 6348
+    },
+    {
+     "name": "SAMPLES.md",
+     "size": 5956
+    },
+    {
+     "name": "VOICES.md",
+     "size": 7625
+    },
+    {
+     "name": "config.json",
+     "size": 2351
+    },
+    {
+     "name": "eval/ArtificialAnalysis-2025-02-26.jpeg",
+     "size": 939504
+    },
+    {
+     "name": "eval/TTS_Arena-2025-02-26.jpeg",
+     "size": 560066
+    },
+    {
+     "name": "eval/TTS_Spaces_Arena-2025-02-26.jpeg",
+     "size": 515255
+    },
+    {
+     "name": "kokoro-v1_0.pth",
+     "size": 327212226
+    },
+    {
+     "name": "samples/HEARME.wav",
+     "size": 996044
+    },
+    {
+     "name": "samples/af_heart_0.wav",
+     "size": 237644
+    },
+    {
+     "name": "samples/af_heart_1.wav",
+     "size": 517244
+    },
+    {
+     "name": "samples/af_heart_2.wav",
+     "size": 496844
+    },
+    {
+     "name": "samples/af_heart_3.wav",
+     "size": 1407644
+    },
+    {
+     "name": "samples/af_heart_4.wav",
+     "size": 1116044
+    },
+    {
+     "name": "samples/af_heart_5.wav",
+     "size": 1033244
+    },
+    {
+     "name": "voices/af_alloy.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/af_aoede.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/af_bella.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/af_heart.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/af_jessica.pt",
+     "size": 523435
+    },
+    {
+     "name": "voices/af_kore.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/af_nicole.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/af_nova.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/af_river.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/af_sarah.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/af_sky.pt",
+     "size": 523351
+    },
+    {
+     "name": "voices/am_adam.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/am_echo.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/am_eric.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/am_fenrir.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/am_liam.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/am_michael.pt",
+     "size": 523435
+    },
+    {
+     "name": "voices/am_onyx.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/am_puck.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/am_santa.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/bf_alice.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/bf_emma.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/bf_isabella.pt",
+     "size": 523440
+    },
+    {
+     "name": "voices/bf_lily.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/bm_daniel.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/bm_fable.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/bm_george.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/bm_lewis.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/ef_dora.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/em_alex.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/em_santa.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/ff_siwis.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/hf_alpha.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/hf_beta.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/hm_omega.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/hm_psi.pt",
+     "size": 523351
+    },
+    {
+     "name": "voices/if_sara.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/im_nicola.pt",
+     "size": 523341
+    },
+    {
+     "name": "voices/jf_alpha.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/jf_gongitsune.pt",
+     "size": 523351
+    },
+    {
+     "name": "voices/jf_nezumi.pt",
+     "size": 523420
+    },
+    {
+     "name": "voices/jf_tebukuro.pt",
+     "size": 523435
+    },
+    {
+     "name": "voices/jm_kumo.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/pf_dora.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/pm_alex.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/pm_santa.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/zf_xiaobei.pt",
+     "size": 523435
+    },
+    {
+     "name": "voices/zf_xiaoni.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/zf_xiaoxiao.pt",
+     "size": 523440
+    },
+    {
+     "name": "voices/zf_xiaoyi.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/zm_yunjian.pt",
+     "size": 523435
+    },
+    {
+     "name": "voices/zm_yunxi.pt",
+     "size": 523425
+    },
+    {
+     "name": "voices/zm_yunxia.pt",
+     "size": 523430
+    },
+    {
+     "name": "voices/zm_yunyang.pt",
+     "size": 523435
+    }
+   ],
+   "config": {}
+  },
+  {
+   "name": "smolvlm-256m-instruct",
+   "task": "describe",
+   "status": "planned",
+   "source": "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct",
+   "revision": "d039ab0d4b9311b617e8ffec1d06c8464364aeb3",
+   "licence_api": "apache-2.0",
+   "licence_verified_locally": false,
+   "safetensors_bytes": 513028808,
+   "repo_total_bytes": 3542912443,
+   "files": [
+    {
+     "name": ".gitattributes",
+     "size": 1519
+    },
+    {
+     "name": "README.md",
+     "size": 16400
+    },
+    {
+     "name": "added_tokens.json",
+     "size": 4739
+    },
+    {
+     "name": "chat_template.json",
+     "size": 516
+    },
+    {
+     "name": "config.json",
+     "size": 7353
+    },
+    {
+     "name": "generation_config.json",
+     "size": 136
+    },
+    {
+     "name": "merges.txt",
+     "size": 466391
+    },
+    {
+     "name": "model.safetensors",
+     "size": 513028808
+    },
+    {
+     "name": "onnx/decoder_model_merged.onnx",
+     "size": 540640302
+    },
+    {
+     "name": "onnx/decoder_model_merged_bnb4.onnx",
+     "size": 78154897
+    },
+    {
+     "name": "onnx/decoder_model_merged_fp16.onnx",
+     "size": 270414183
+    },
+    {
+     "name": "onnx/decoder_model_merged_int8.onnx",
+     "size": 137221530
+    },
+    {
+     "name": "onnx/decoder_model_merged_q4.onnx",
+     "size": 86562901
+    },
+    {
+     "name": "onnx/decoder_model_merged_q4f16.onnx",
+     "size": 77034560
+    },
+    {
+     "name": "onnx/decoder_model_merged_quantized.onnx",
+     "size": 137221644
+    },
+    {
+     "name": "onnx/decoder_model_merged_uint8.onnx",
+     "size": 137221644
+    },
+    {
+     "name": "onnx/embed_tokens.onnx",
+     "size": 113541419
+    },
+    {
+     "name": "onnx/embed_tokens_bnb4.onnx",
+     "size": 113541438
+    },
+    {
+     "name": "onnx/embed_tokens_fp16.onnx",
+     "size": 56770946
+    },
+    {
+     "name": "onnx/embed_tokens_int8.onnx",
+     "size": 28385824
+    },
+    {
+     "name": "onnx/embed_tokens_q4.onnx",
+     "size": 113541438
+    },
+    {
+     "name": "onnx/embed_tokens_q4f16.onnx",
+     "size": 56770965
+    },
+    {
+     "name": "onnx/embed_tokens_quantized.onnx",
+     "size": 28385824
+    },
+    {
+     "name": "onnx/embed_tokens_uint8.onnx",
+     "size": 28385824
+    },
+    {
+     "name": "onnx/vision_encoder.onnx",
+     "size": 374316497
+    },
+    {
+     "name": "onnx/vision_encoder_bnb4.onnx",
+     "size": 58034739
+    },
+    {
+     "name": "onnx/vision_encoder_fp16.onnx",
+     "size": 187294693
+    },
+    {
+     "name": "onnx/vision_encoder_int8.onnx",
+     "size": 94247927
+    },
+    {
+     "name": "onnx/vision_encoder_q4.onnx",
+     "size": 63784987
+    },
+    {
+     "name": "onnx/vision_encoder_q4f16.onnx",
+     "size": 55037584
+    },
+    {
+     "name": "onnx/vision_encoder_quantized.onnx",
+     "size": 94247969
+    },
+    {
+     "name": "onnx/vision_encoder_uint8.onnx",
+     "size": 94247969
+    },
+    {
+     "name": "preprocessor_config.json",
+     "size": 486
+    },
+    {
+     "name": "processor_config.json",
+     "size": 68
+    },
+    {
+     "name": "special_tokens_map.json",
+     "size": 1069
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 3548256
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 28336
+    },
+    {
+     "name": "vocab.json",
+     "size": 800662
+    }
+   ],
+   "config": {
+    "model_type": "idefics3",
+    "vocab_size": 49280,
+    "tie_word_embeddings": false
+   }
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+<!DOCTYPE html><html><head><title>Cookies</title></head><body>
+<h1>Cookie test</h1><p id="out">reading…</p>
+<script>
+document.cookie = "noema_test=hello; path=/; max-age=3600";
+document.getElementById('out').textContent = "cookie: " + document.cookie;
+</script>
+<p>Server variant: GET /set-cookie must store Set-Cookie partitioned to this
+origin, send it on reload, never send it to another origin, and private tabs
+must discard it on close. HttpOnly cookies must be invisible to this script.</p>
+</body></html>

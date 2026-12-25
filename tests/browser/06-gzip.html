@@ -1,0 +1,11 @@
+<!DOCTYPE html><html><head><title>Gzip</title></head><body>
+<h1>Gzip content-encoding</h1>
+<p>Serve this file with <code>Content-Encoding: gzip</code> and
+<code>Accept-Encoding: gzip</code> negotiation. The browser must inflate
+transparently, cap decompressed size (zip-bomb guard, e.g. 4 MiB), and
+render this paragraph identically to the identity-encoded version.
+Repeated padding to make compression measurable:
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</p>
+</body></html>

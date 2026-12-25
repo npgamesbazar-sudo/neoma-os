@@ -1,0 +1,11 @@
+<!DOCTYPE html><html><head><title>Form POST</title></head><body>
+<h1>Search the catalogue</h1>
+<form action="/echo" method="post">
+<label>Query <input type="search" name="q" value="trail shoes"></label>
+<label>Category <select name="cat"><option>All</option><option selected>Footwear</option></select></label>
+<label><input type="checkbox" name="instock" checked> In stock only</label>
+<label>Notes <textarea name="notes">size 43</textarea></label>
+<button type="submit">Search</button></form>
+<form action="/echo" method="get"><input type="text" name="g" value="hello world">
+<button type="submit">GET search</button></form>
+</body></html>
