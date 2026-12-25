@@ -1,0 +1,18 @@
+name: ai-services
+on:
+  push:
+    paths: ["ai-services/**", ".github/workflows/ai-services.yml"]
+  pull_request:
+    paths: ["ai-services/**", ".github/workflows/ai-services.yml"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit + integration tests (model-dependent tests self-skip without weights)
+        working-directory: ai-services
+        run: cargo test --offline
+      - name: Security audit scorecard gate
+        working-directory: ai-services
+        run: cargo run --release --offline --example security_demo
