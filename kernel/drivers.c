@@ -186,42 +186,94 @@ static int ata_xfer_drive(int drive,u32 lba,u8 count,void*buf,int write){
     }
     return 0;
 }
+/* Disk lock: ATA PIO is a single register file shared by every task.
+ * The background pack loader reads 64-sector chunks for minutes while
+ * the shell/GUI may sync the object store; without serialization the
+ * two transfers interleave register writes and the sync silently
+ * lands nowhere (or on the wrong sectors) while reporting success.
+ * Serialize every public transfer. Same owner/dead-steal pattern as
+ * the console and net txn locks; reentrant per task; the releaser
+ * yields when a waiter exists so a chunk-looping loader cannot
+ * starve a sync. Early boot (no current task) is single-threaded. */
+static int ata_owner=-1, ata_depth, ata_waiters;
+static void ata_lock(void){
+    if(!current_task) return;
+    int me=current_task->id, queued=0;
+    for(;;){
+        u32 f=irq_save();
+        if(ata_owner==-1||ata_owner==me||
+           (ata_owner>=0&&ata_owner<MAX_TASKS&&
+            (tasks[ata_owner].state==TASK_DEAD||
+             tasks[ata_owner].state==TASK_UNUSED))){
+            if(ata_owner!=me){ ata_owner=me; ata_depth=0; }
+            ata_depth++;
+            if(queued) ata_waiters--;
+            irq_restore(f);
+            return;
+        }
+        if(!queued){ queued=1; ata_waiters++; }
+        irq_restore(f);
+        yield();
+    }
+}
+static void ata_unlock(void){
+    if(!current_task||ata_owner!=current_task->id) return;
+    if(--ata_depth>0) return;
+    ata_owner=-1;
+    if(ata_waiters) yield();
+}
 int ata_read(u32 lba,u8 count,void*buf){
-    if(!ata_sector_count&&storage_present())
-        return storage_read(0,lba,count,buf);
-    return ata_xfer_drive(0,lba,count,buf,0);
+    ata_lock();
+    int rc=(!ata_sector_count&&storage_present())
+        ? storage_read(0,lba,count,buf)
+        : ata_xfer_drive(0,lba,count,buf,0);
+    ata_unlock();
+    return rc;
 }
 int ata_write(u32 lba,u8 count,const void*buf){
-    if(!ata_sector_count&&storage_present())
-        return storage_write(0,lba,count,buf);
-    return ata_xfer_drive(0,lba,count,(void*)buf,1);
+    ata_lock();
+    int rc=(!ata_sector_count&&storage_present())
+        ? storage_write(0,lba,count,buf)
+        : ata_xfer_drive(0,lba,count,(void*)buf,1);
+    ata_unlock();
+    return rc;
 }
 int ata_read_drive(int drive,u32 lba,u8 count,void*buf){
-    if(!ata_sector_count&&storage_present())
-        return storage_read(drive,lba,count,buf);
-    return ata_xfer_drive(drive,lba,count,buf,0);
+    ata_lock();
+    int rc=(!ata_sector_count&&storage_present())
+        ? storage_read(drive,lba,count,buf)
+        : ata_xfer_drive(drive,lba,count,buf,0);
+    ata_unlock();
+    return rc;
 }
 int ata_write_drive(int drive,u32 lba,u8 count,const void*buf){
-    if(!ata_sector_count&&storage_present())
-        return storage_write(drive,lba,count,buf);
-    return ata_xfer_drive(drive,lba,count,(void*)buf,1);
+    ata_lock();
+    int rc=(!ata_sector_count&&storage_present())
+        ? storage_write(drive,lba,count,buf)
+        : ata_xfer_drive(drive,lba,count,(void*)buf,1);
+    ata_unlock();
+    return rc;
 }
 /* Probe the primary slave (installer target / update bundle disk).
  * Returns sector count, 0 when no slave disk is attached. */
 u32 ata_slave_sectors(void){
     if(!ata_sector_count&&storage_present()) return storage_sectors(1);
+    ata_lock();
+    u32 sectors=0;
     outb(ATA_IO+6,0xB0);
     for(int i=0;i<4;i++) (void)inb(ATA_CTL);
-    if(inb(ATA_IO+7)==0xFF||inb(ATA_IO+7)==0) return 0;
-    if(ata_wait_bsy()!=0) return 0;
-    outb(ATA_IO+2,0); outb(ATA_IO+3,0); outb(ATA_IO+4,0); outb(ATA_IO+5,0);
-    outb(ATA_IO+7,0xEC);
-    for(int i=0;i<4;i++) (void)inb(ATA_CTL);
-    if(inb(ATA_IO+7)==0) return 0;
-    if(ata_wait_drq()!=0) return 0;
-    u16 id[256];
-    for(int i=0;i<256;i++) id[i]=inw(ATA_IO);
-    return ((u32)id[61]<<16)|id[60];
+    if(inb(ATA_IO+7)!=0xFF&&inb(ATA_IO+7)!=0&&ata_wait_bsy()==0){
+        outb(ATA_IO+2,0); outb(ATA_IO+3,0); outb(ATA_IO+4,0); outb(ATA_IO+5,0);
+        outb(ATA_IO+7,0xEC);
+        for(int i=0;i<4;i++) (void)inb(ATA_CTL);
+        if(inb(ATA_IO+7)!=0&&ata_wait_drq()==0){
+            u16 id[256];
+            for(int i=0;i<256;i++) id[i]=inw(ATA_IO);
+            sectors=((u32)id[61]<<16)|id[60];
+        }
+    }
+    ata_unlock();
+    return sectors;
 }
 
 /* ---------------- e1000 network ---------------- */
