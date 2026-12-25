@@ -3,7 +3,7 @@
 CC      = gcc
 LD      = ld
 OBJCOPY = objcopy
-CFLAGS  = -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra \
+CFLAGS  = -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra \
           -ffreestanding -fno-pie -fno-stack-protector -fno-builtin \
           -mno-sse -mno-mmx -nostdinc -Ikernel
 LDFLAGS = -m elf_i386
@@ -27,7 +27,7 @@ WASM_APPS = hello sysinfo spinner memhog intruder rogue invalid greeter \
 WASM_BINS = $(WASM_APPS:%=build/apps/%.wasm)
 
 # Ring-3 user programs: freestanding, linked at USER_BASE, embedded as blobs
-USER_CFLAGS = -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra \
+USER_CFLAGS = -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra \
               -ffreestanding -fno-pie -fno-stack-protector -fno-builtin \
               -mno-sse -mno-mmx -nostdinc -Ikernel -Iuser
 USER_PROGS  = worker sandbox diagcell wasmrt ai_service net_service \
@@ -73,14 +73,19 @@ build/renderer.ubin: tools/build_renderer.sh user/renderer.c $(wildcard user/shi
 build/renderer_hash.h: build/renderer.ubin tools/gen_renderer_hash.py | build
 	python3 tools/gen_renderer_hash.py build/renderer.ubin $@
 
-# v1.5: orchestration-heavy kernel files compile -Os to keep the
-# 576 KiB signed-update slot with the browser core included.
-# (GUI/compositor and drivers stay -O2.)
-build/ai_cmd.o build/model_store.o build/net_cmd.o build/shell.o: build/%.o: kernel/%.c kernel/kernel.h kernel/syscall.h | build
-	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
 
 build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscall.h kernel/tls.h build/renderer_hash.h | build
 	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -Ibuild -c $< -o $@
+
+# Kernel/user/WASM code compiles -Os by default (CFLAGS/USER_CFLAGS
+# above) so the kernel keeps real headroom under the 576 KiB
+# signed-update slot across toolchain versions: at -O2 it was
+# 584,104 B locally (5,720 B margin) and CI's older clang/gcc built
+# it over budget. Hot paths stay -O2: GUI/compositor, TLS crypto,
+# lib (memcpy/snprintf), the WASM interpreter cell below, and the
+# SSE AI/LLM/embed cells (their own rules).
+build/gui.o build/tls.o build/lib.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
+	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
 
 build/entry.o: kernel/entry.S | build
 	$(CC) -m32 -c $< -o $@
@@ -109,6 +114,13 @@ build/llm_service.ubin build/embed_service.ubin: build/%.ubin: user/%.c user/pac
 	@test $$(stat -c%s $@) -le 262144 || { echo "user program $* exceeds 256 KiB code pages"; exit 1; }
 	@echo "user cell $*: $$(stat -c%s $@) bytes (SSE pack service)"
 
+build/wasmrt.ubin: user/wasmrt.c user/libnoema.h kernel/syscall.h user/user.ld | build
+	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -Iuser -c $< -o build/wasmrt.u.o
+	$(LD) $(LDFLAGS) -T user/user.ld build/wasmrt.u.o -o build/wasmrt.u.elf
+	$(OBJCOPY) -O binary build/wasmrt.u.elf $@
+	@test $$(stat -c%s $@) -le 65536 || { echo "user program wasmrt exceeds 64 KiB code pages"; exit 1; }
+	@echo "user cell wasmrt: $$(stat -c%s $@) bytes (interpreter, -O2)"
+
 build/%.ubin: user/%.c user/libnoema.h kernel/syscall.h user/user.ld | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/$*.u.o
 	$(LD) $(LDFLAGS) -T user/user.ld build/$*.u.o -o build/$*.u.elf
@@ -124,7 +136,7 @@ build/apps:
 
 build/apps/%.wasm: sdk/apps/%.c sdk/noema.h | build/apps
 	@if command -v clang >/dev/null && command -v wasm-ld >/dev/null; then \
-		clang --target=wasm32 -O2 -nostdlib -fno-builtin -Isdk \
+		clang --target=wasm32 -Os -nostdlib -fno-builtin -Isdk \
 			-Wl,--no-entry -Wl,-z,stack-size=4096 \
 			-Wl,--initial-memory=65536 -Wl,--strip-all -o $@ $<; \
 		echo "wasm app $*: $$(stat -c%s $@) bytes (clang)"; \
@@ -168,8 +180,8 @@ build/kernel.elf: $(KERNEL_OBJS) kernel/kernel.ld
 
 build/kernel.bin: build/kernel.elf
 	$(OBJCOPY) -O binary $< $@
+	@echo "kernel: $$(stat -c%s $@) bytes (budget $(KERNEL_MAX), headroom $$(( $(KERNEL_MAX) - $$(stat -c%s $@) )))"
 	@test $$(stat -c%s $@) -le $(KERNEL_MAX) || { echo "kernel exceeds 576 KiB budget"; exit 1; }
-	@echo "kernel: $$(stat -c%s $@) bytes (budget $(KERNEL_MAX))"
 
 build/update_pubkey.h: tools/gen_update_key.py | build
 	python3 tools/gen_update_key.py build/update_key.pem $@
