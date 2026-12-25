@@ -86,16 +86,28 @@ class VM:
         s.sendall((cmd + "\n").encode())
         time.sleep(0.12)
         s.close()
-    def capture(self, line, wait=0.5):
+    def capture(self, line, wait=0.5, timeout=None):
         start = len(self.buf)
         self.send(line)
-        time.sleep(wait)
-        self._pump(1)
+        if timeout is None:
+            time.sleep(wait)
+            self._pump(1)
+        else:
+            end = time.time() + timeout
+            while time.time() < end:
+                self._pump(0.5)
+                seg = self.buf[start:]
+                echo = seg.find(line.encode())
+                if echo >= 0 and b"noema> " in seg[echo + len(line):]:
+                    break
         return self.buf[start:].decode(errors="replace")
     def desktop_status(self):
         return self.capture("desktop status", 0.4)
     def mouse_to(self, x, y):
-        for _ in range(24):
+        # Feedback loop with settle time: under host load the guest
+        # compositor runs at a few fps and status replies lag the
+        # real cursor, so small steps + waiting prevent overshoot.
+        for _ in range(40):
             out = self.desktop_status()
             m = re.search(r"mouse (\d+),(\d+)", out)
             if not m:
@@ -104,10 +116,10 @@ class VM:
             dx, dy = x - cx, y - cy
             if abs(dx) <= 3 and abs(dy) <= 3:
                 return (cx, cy)
-            dx = max(-90, min(90, dx))
-            dy = max(-90, min(90, dy))
+            dx = max(-60, min(60, dx))
+            dy = max(-60, min(60, dy))
             self.mon(f"mouse_move {dx} {dy}")
-            time.sleep(0.12)
+            time.sleep(0.3)
         return None
     def click(self, x, y):
         self.mouse_to(x, y)
@@ -482,6 +494,25 @@ def main():
     # ---- local AI service ----
     vm.cmd("ai status", "noema-mind", name="ai service status with BPE model")
     vm.cmd("ai models", "noema-mind", name="ai model discovery (disk store)")
+    # ---- v1.4 Open Mind: catalogue/router/pull gate/quota (core image) ----
+    vm.cmd("ai models", "smollm2-135m-q8",
+           name="open-model catalogue listed")
+    vm.cmd("ai route chat", "core fallback",
+           name="router falls back to core without packs")
+    vm.cmd("ai route transcribe", "unavailable",
+           name="router reports missing ASR runtime honestly")
+    vm.cmd("ai info all-minilm-l6-v2", "apache-2.0",
+           name="catalogue info shows licence/provenance")
+    vm.cmd("ai pull smollm2-135m-q8", "Nothing downloaded",
+           name="ai pull requires explicit confirm (approval gate)")
+    vm.cmd("ai search security permissions", "[object:security-model]",
+           name="ai search keyword fallback without embed pack")
+    vm.cmd("ai quota me 1", "ai quota:",
+           name="per-cell AI token quota set")
+    vm.cmd("ai ask hello there", "token quota exceeded",
+           name="AI request over quota refused", timeout=20)
+    vm.cmd("ai quota me off", "unlimited",
+           name="AI quota cleared")
     vm.cmd("ai load corrupt", "failed to load",
            name="corrupt model rejected, service kept", timeout=20)
     vm.cmd('ai ask "Noema is"', "tokens in",
@@ -503,6 +534,13 @@ def main():
     vm.cmd("ai status", "bpe", name="BPE tokenizer active in service")
     vm.cmd('ai ask "User: What is a cell? Noema:"', "tokens in",
            name="BPE model generates streamed answer", timeout=60)
+    vm.cmd("write launch-notes the launch is scheduled for friday morning",
+           "saved 'launch-notes'", name="plant retrieval source object")
+    out = vm.capture("ai ask when is the launch scheduled", timeout=90)
+    check("grounded ai ask cites retrieved object",
+          "[object:launch-notes]" in out)
+    out = vm.capture("ai ask what is the capital of the moon", timeout=90)
+    check("unanswerable ai ask admits no source", "sources: none" in out)
     vm.cmd("ai remember the launch code is orbit-7", "remembered as ai-memory-",
            name="explicit AI memory remember")
     vm.cmd("ai memories", "orbit-7", name="AI memories listed")
@@ -523,9 +561,20 @@ def main():
     # ---- graphical desktop ----
     vm.cmd("desktop status", "PS/2 present",
            name="desktop boots with framebuffer + PS/2 mouse")
+    out = vm.desktop_status()
+    check("clean desktop at boot (no auto-opened windows)",
+          "windows 0" in out and "launcher closed" in out)
+    # Floating bottom dock at 1024x768: dock x=237,y=692,w=549;
+    # launcher button centre (269,724), calculator centre (598,724).
+    vm.click(269, 724)
+    out = vm.desktop_status()
+    check("dock launcher button opens launcher", "launcher open" in out)
+    vm.click(269, 724)   # outside the panel: closes it
+    out = vm.desktop_status()
+    check("click outside launcher closes it", "launcher closed" in out)
     vm.cmd("desktop diag", "desktop diagnostics: all checks passed",
            name="desktop diagnostics (WM, WASM ABI, cleanup)", timeout=30)
-    vm.click(32, 412)   # dock calculator icon
+    vm.click(598, 724)   # dock calculator icon
     out = vm.desktop_status()
     m = re.search(r"window (\d+) Calculator .*x=(\d+) y=(\d+) w=(\d+) h=(\d+)", out)
     check("mouse click on dock launches calculator", m is not None)
@@ -533,9 +582,13 @@ def main():
         calc_id, cx, cy, cw, ch = map(int, m.groups())
         vm.mouse_to(cx + 120, cy + 15)
         vm.mon("mouse_button 1")
-        vm.mon("mouse_move 60 40")
-        time.sleep(0.3)
+        time.sleep(0.4)
+        vm.mon("mouse_move 30 20")
+        time.sleep(0.4)
+        vm.mon("mouse_move 30 20")
+        time.sleep(0.6)
         vm.mon("mouse_button 0")
+        time.sleep(0.4)
         out = vm.desktop_status()
         m2 = re.search(r"window \d+ Calculator .*x=(\d+) y=(\d+) w=(\d+) h=(\d+)", out)
         check("mouse drag moves window +60,+40",
@@ -545,9 +598,13 @@ def main():
             cx, cy, cw, ch = map(int, m2.groups())
             vm.mouse_to(cx + cw - 9, cy + ch - 9)
             vm.mon("mouse_button 1")
-            vm.mon("mouse_move 40 30")
-            time.sleep(0.3)
+            time.sleep(0.4)
+            vm.mon("mouse_move 20 15")
+            time.sleep(0.4)
+            vm.mon("mouse_move 20 15")
+            time.sleep(0.6)
             vm.mon("mouse_button 0")
+            time.sleep(0.4)
             out = vm.desktop_status()
             m3 = re.search(r"window \d+ Calculator .*x=(\d+) y=(\d+) w=(\d+) h=(\d+)", out)
             check("mouse drag resizes window",
@@ -558,7 +615,13 @@ def main():
         for key in ["backspace", "backspace", "backspace",
                     "9", "minus", "4", "ret"]:
             vm.mon(f"sendkey {key}")
-        out = vm.desktop_status()
+            time.sleep(0.15)
+        out = ""
+        for _ in range(10):      # poll: compositor may lag under load
+            out = vm.desktop_status()
+            if "expr='9-4' result='= 5'" in out:
+                break
+            time.sleep(0.5)
         check("keyboard input reaches focused app (9-4=5)",
               "expr='9-4' result='= 5'" in out)
         vm.cmd(f"desktop minimize {calc_id}", "minimize",
@@ -574,7 +637,8 @@ def main():
         check("maximized state in status", "maximized" in out)
         vm.cmd(f"desktop maximize {calc_id}", "maximize",
                name="window restore command")
-    for app, title in [("files", "Files"), ("editor", "Text Editor"),
+    for app, title in [("terminal", "Terminal"), ("ai", "AI Assistant"),
+                       ("files", "Files"), ("editor", "Text Editor"),
                        ("settings", "Settings"), ("monitor", "System Monitor")]:
         vm.cmd(f"desktop open {app}", f"{title} window",
                name=f"native app launches: {app}")
@@ -589,6 +653,40 @@ def main():
                name="window close command")
         out = vm.desktop_status()
         check("closed window removed", "Text Editor" not in out)
+    # ---- v1.2 Aurora themes ----
+    vm.cmd("desktop theme aurora", "theme: aurora (Aurora) applied",
+           name="theme set aurora")
+    vm.cmd("desktop theme list", "daylight",
+           name="theme list shows all themes incl. light")
+    vm.cmd("desktop theme next", "theme: daylight (Daylight) applied",
+           name="theme next cycles to daylight")
+    out = vm.desktop_status()
+    check("status reports active theme daylight",
+          "theme daylight" in out)
+    vm.cmd("desktop theme graphite", "theme: graphite (Graphite) applied",
+           name="theme set graphite")
+    vm.cmd("desktop theme bogus", "unknown theme 'bogus'",
+           name="unknown theme rejected")
+    # Settings Appearance: click the Daylight preview card (card 1).
+    # Card geometry mirrors kernel/gui.c: content offset (20,56),
+    # sidebar main x=192, card w=(cw-192-16)/3, y=64, h=112.
+    out = vm.desktop_status()
+    m = re.search(r"window (\d+) Settings .*x=(\d+) y=(\d+) w=(\d+) h=(\d+)", out)
+    check("settings window present for appearance click", m is not None)
+    if m:
+        sid, sx, sy, sw, sh = map(int, m.groups())
+        vm.cmd(f"desktop focus {sid}", "focus",
+               name="focus settings for appearance")
+        cw = sw - 40
+        card_w = (cw - 192 - 24) // 4
+        click_x = sx + 20 + 192 + (card_w + 8) + card_w // 2
+        click_y = sy + 56 + 64 + 40
+        vm.click(click_x, click_y)
+        out = vm.desktop_status()
+        check("settings appearance card applies daylight",
+              "theme daylight" in out)
+    vm.cmd("desktop theme aurora", "theme: aurora (Aurora) applied",
+           name="theme restored to aurora")
     vm.cmd("desktop ask open calculator", "AI assistant handling",
            name="AI assistant natural-language launch")
     vm.cmd("desktop ask hello noema", "AI assistant handling",

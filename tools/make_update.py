@@ -15,8 +15,10 @@ import os
 def main():
     key_path, version, kernel_path, out_path = sys.argv[1:5]
     kernel = open(kernel_path, "rb").read()
-    if len(kernel) > 879 * 512:
-        sys.exit(f"kernel {len(kernel)} exceeds update slot {879*512}")
+    # v1.4 layout: kernel slot and signed-update backup slot are
+    # both 1152 sectors (576 KiB); see docs/ARCHITECTURE.md s21
+    if len(kernel) > 1152 * 512:
+        sys.exit(f"kernel {len(kernel)} exceeds update slot {1152*512}")
     header = b"NOEU" + struct.pack("<III", int(version), len(kernel), 0)
     msg = header + kernel
     with tempfile.NamedTemporaryFile(delete=False) as tf:

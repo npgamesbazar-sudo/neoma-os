@@ -682,8 +682,23 @@ static void handle_msg(int sender,char*msg){
 }
 
 #ifndef AI_HOST_TEST
-__attribute__((section(".text._start")))
+/* Kernel enters with esp 16-aligned and NO return address, but
+ * compiled C assumes entry esp%16==12 (post-call). Entering C
+ * directly shifts every frame by 4 and aligned SSE spills
+ * (movaps in QuickJS JSValue passing) #GP. Naked trampoline:
+ * the call itself restores the ABI alignment. */
+static void cell_main(void);
+__attribute__((used)) static void cell_exit_trampoline(void){
+    exit(0);
+    for(;;){}
+}
+__attribute__((naked,section(".text._start")))
 void _start(void){
+    __asm__ volatile("call cell_main\n\t"
+                     "call cell_exit_trampoline\n\t"
+                     "ud2\n\t");
+}
+__attribute__((used)) static void cell_main(void){
     struct ai_launch*cfg=(struct ai_launch*)USER_ARENA;
     if(cfg->magic!=AI_LAUNCH_MAGIC){
         print("[ai] bad launch config\n");

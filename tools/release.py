@@ -10,8 +10,11 @@ import sys
 import tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SKIP_DIRS = {"build", "__pycache__", ".git"}
-SKIP_FILES = {"update_key.pem"}
+SKIP_DIRS = {"build", "__pycache__", ".git", "checkpoints", "packs"}
+SKIP_FILES = {"update_key.pem", "noema-ai.img"}
+# no weights, no private keys/certs (test suites regenerate ephemeral
+# throwaway TLS certs on demand)
+SKIP_SUFFIXES = (".noempack", ".gguf", ".safetensors", ".pem", ".key")
 
 
 def collect():
@@ -19,7 +22,8 @@ def collect():
     for base, dirs, files in os.walk(ROOT):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for name in sorted(files):
-            if name in SKIP_FILES or name.endswith(".pyc"):
+            if name in SKIP_FILES or name.endswith(".pyc") or \
+                    name.endswith(SKIP_SUFFIXES):
                 continue
             full = os.path.join(base, name)
             paths.append(os.path.relpath(full, ROOT))

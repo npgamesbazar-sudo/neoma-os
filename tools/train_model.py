@@ -9,7 +9,7 @@ written in the .noem format the in-OS inference engine (user/ai_service.c)
 loads. The corpus is the project documentation plus models/corpus.txt:
 a small, honest, char-level model of Noema's own domain.
 """
-import argparse, math, os, re, struct, sys, time
+import argparse, gc, json, math, os, pickle, re, struct, sys, time
 from collections import Counter
 import numpy as np
 
@@ -22,7 +22,7 @@ class T:
     __slots__ = ("data", "grad", "_bw", "_prev")
     def __init__(self, data, prev=(), bw=None):
         self.data = data
-        self.grad = np.zeros_like(data)
+        self.grad = None          # lazy: allocated on first accumulation
         self._prev = prev
         self._bw = bw or (lambda: None)
     @property
@@ -39,6 +39,12 @@ class T:
         for t in reversed(topo):
             t._bw()
 
+def accum(t, g):
+    if t.grad is None:
+        t.grad = np.array(g, dtype=np.float32, copy=True)
+    else:
+        t.grad += g
+
 def _unbroadcast(g, shape):
     while g.ndim > len(shape):
         g = g.sum(axis=0)
@@ -50,53 +56,66 @@ def _unbroadcast(g, shape):
 def add(a, b):
     out = T(a.data + b.data, (a, b))
     def bw():
-        a.grad += _unbroadcast(out.grad, a.shape)
-        b.grad += _unbroadcast(out.grad, b.shape)
+        accum(a, _unbroadcast(out.grad, a.shape))
+        accum(b, _unbroadcast(out.grad, b.shape))
     out._bw = bw
     return out
 
 def mul(a, b):
     out = T(a.data * b.data, (a, b))
     def bw():
-        a.grad += _unbroadcast(out.grad * b.data, a.shape)
-        b.grad += _unbroadcast(out.grad * a.data, b.shape)
+        accum(a, _unbroadcast(out.grad * b.data, a.shape))
+        accum(b, _unbroadcast(out.grad * a.data, b.shape))
     out._bw = bw
     return out
 
 def matmul(a, b):
+    # (B,T,D) @ (D,F) flattens to a single 2D BLAS call
+    if a.data.ndim == 3 and b.data.ndim == 2:
+        B, Tm, D = a.data.shape
+        a2 = a.data.reshape(B * Tm, D)
+        out = T((a2 @ b.data).reshape(B, Tm, b.data.shape[1]), (a, b))
+        def bw():
+            g2 = out.grad.reshape(B * Tm, b.data.shape[1])
+            accum(a, (g2 @ b.data.T).reshape(a.shape))
+            accum(b, a2.T @ g2)
+        out._bw = bw
+        return out
     out = T(np.matmul(a.data, b.data), (a, b))
     def bw():
-        a.grad += np.matmul(out.grad, np.swapaxes(b.data, -1, -2))
+        accum(a, np.matmul(out.grad, np.swapaxes(b.data, -1, -2)))
         gb = np.matmul(np.swapaxes(a.data, -1, -2), out.grad)
-        b.grad += _unbroadcast(gb, b.shape)
+        accum(b, _unbroadcast(gb, b.shape))
     out._bw = bw
     return out
 
 def transpose(a, axes):
     out = T(np.transpose(a.data, axes), (a,))
     inv = np.argsort(axes)
-    out._bw = lambda: a.grad.__iadd__(np.transpose(out.grad, inv))
+    out._bw = lambda: accum(a, np.transpose(out.grad, inv))
     return out
 
 def reshape(a, shape):
     out = T(a.data.reshape(shape), (a,))
-    out._bw = lambda: a.grad.__iadd__(out.grad.reshape(a.shape))
+    out._bw = lambda: accum(a, out.grad.reshape(a.shape))
     return out
 
 def relu(a):
     mask = a.data > 0
     out = T(a.data * mask, (a,))
-    out._bw = lambda: a.grad.__iadd__(out.grad * mask)
+    out._bw = lambda: accum(a, out.grad * mask)
     return out
 
 def scale(a, s):
     out = T(a.data * s, (a,))
-    out._bw = lambda: a.grad.__iadd__(out.grad * s)
+    out._bw = lambda: accum(a, out.grad * s)
     return out
 
 def embed(weight, ids):
     out = T(weight.data[ids], (weight,))
     def bw():
+        if weight.grad is None:
+            weight.grad = np.zeros_like(weight.data)
         np.add.at(weight.grad, ids, out.grad)
     out._bw = bw
     return out
@@ -110,13 +129,13 @@ def layernorm(x, w, b, eps=1e-5):
     out = T(xhat * w.data + b.data, (x, w, b))
     def bw():
         g = out.grad
-        w.grad += (g * xhat).sum(axis=tuple(range(g.ndim - 1)))
-        b.grad += g.sum(axis=tuple(range(g.ndim - 1)))
+        accum(w, (g * xhat).sum(axis=tuple(range(g.ndim - 1))))
+        accum(b, g.sum(axis=tuple(range(g.ndim - 1))))
         dxhat = g * w.data
         d = x.shape[-1]
         dx = inv / d * (d * dxhat - dxhat.sum(axis=-1, keepdims=True)
                         - xhat * (dxhat * xhat).sum(axis=-1, keepdims=True))
-        x.grad += dx
+        accum(x, dx)
     out._bw = bw
     return out
 
@@ -127,7 +146,7 @@ def softmax(x):
     out = T(p, (x,))
     def bw():
         g = out.grad
-        x.grad += p * (g - (g * p).sum(axis=-1, keepdims=True))
+        accum(x, p * (g - (g * p).sum(axis=-1, keepdims=True)))
     out._bw = bw
     return out
 
@@ -142,7 +161,7 @@ def cross_entropy(logits, targets):
     def bw():
         g = p.copy()
         g[np.arange(n), targets] -= 1.0
-        logits.grad += g / n
+        accum(logits, g / n)
     out._bw = bw
     return out
 
@@ -183,10 +202,13 @@ class Model:
         pos = P["pos"]
         pos_slice = T(pos.data[:Tm].copy(), (pos,))
         def _bw(pos_slice=pos_slice, pos=pos, Tm=Tm):
-            pos.grad[:Tm] += pos_slice.grad
+            accum(pos, np.pad(pos_slice.grad, ((0, pos.data.shape[0]-Tm), (0, 0))))
         pos_slice._bw = _bw
         x = add(embed(P["tok"], ids), reshape(pos_slice, (1, Tm, D)))
-        mask = np.triu(np.full((Tm, Tm), -1e9, np.float32), k=1)
+        if getattr(self, "_mask_tm", None) != Tm:
+            self._mask = np.triu(np.full((Tm, Tm), -1e9, np.float32), k=1)
+            self._mask_tm = Tm
+        mask = self._mask
         for i in range(cfg["layers"]):
             q = f"l{i}."
             h = layernorm(x, P[q+"ln1w"], P[q+"ln1b"])
@@ -197,7 +219,7 @@ class Model:
             qq, kk, vv = proj("wq", "bq"), proj("wk", "bk"), proj("wv", "bv")
             att = matmul(qq, transpose(kk, (0, 1, 3, 2)))
             att = scale(att, 1.0 / math.sqrt(Dh))
-            att = add(att, T(mask[None, None, :, :].copy()))
+            att = add(att, T(mask[None, None, :, :]))
             att = softmax(att)
             y = matmul(att, vv)
             y = reshape(transpose(y, (0, 2, 1, 3)), (B, Tm, D))
@@ -399,6 +421,12 @@ def main():
                     help="npz of float weights to continue training from")
     ap.add_argument("--merges-from", default=None,
                     help=".noem file whose BPE merges to reuse")
+    ap.add_argument("--checkpoint-every", type=int, default=100,
+                    help="save resumable checkpoint every N steps (0=off)")
+    ap.add_argument("--resume", action="store_true",
+                    help="resume from models/checkpoints/<name>/latest.npz")
+    ap.add_argument("--no-sample", action="store_true",
+                    help="skip end-of-training sample generation")
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)
@@ -433,8 +461,39 @@ def main():
         print(f"initialized from {args.init}")
     print(f"params {model.param_count()}")
     params = list(model.params.values())
+    param_names = list(model.params.keys())
     m_adam = [np.zeros_like(p.data) for p in params]
     v_adam = [np.zeros_like(p.data) for p in params]
+    ckpt_dir = os.path.join(ROOT, "models", "checkpoints", args.name)
+    start_step = 1
+    if args.resume:
+        ckpt_path = os.path.join(ckpt_dir, "latest.npz")
+        saved = np.load(ckpt_path, allow_pickle=False)
+        saved_cfg = json.loads(str(saved["cfg_json"]))
+        if saved_cfg != cfg:
+            raise SystemExit(f"checkpoint cfg {saved_cfg} != requested {cfg}")
+        for name in param_names:
+            model.params[name].data = saved["w:" + name].astype(np.float32)
+        m_adam = [saved["m:" + n].astype(np.float32) for n in param_names]
+        v_adam = [saved["v:" + n].astype(np.float32) for n in param_names]
+        start_step = int(saved["step"]) + 1
+        rng.bit_generator.state = pickle.loads(bytes(saved["rng_state"]))
+        print(f"resumed from {ckpt_path} at step {start_step}")
+    def save_checkpoint(step):
+        os.makedirs(ckpt_dir, exist_ok=True)
+        payload = {"cfg_json": json.dumps(cfg), "step": step,
+                   "rng_state": np.frombuffer(
+                       pickle.dumps(rng.bit_generator.state), dtype=np.uint8)}
+        for name in param_names:
+            payload["w:" + name] = model.params[name].data
+        for i, name in enumerate(param_names):
+            payload["m:" + name] = m_adam[i]
+            payload["v:" + name] = v_adam[i]
+        tmp = os.path.join(ckpt_dir, "latest.tmp.npz")
+        np.savez(tmp, **payload)
+        os.replace(tmp, os.path.join(ckpt_dir, "latest.npz"))
+        print(f"checkpoint saved at step {step} -> {ckpt_dir}/latest.npz",
+              flush=True)
     t0 = time.time()
     split = int(len(data) * 0.9)
     train_data, val_data = data[:split], data[split:]
@@ -449,7 +508,7 @@ def main():
             losses.append(float(cross_entropy(
                 reshape(logits, (-1, cfg["vocab"])), yb.reshape(-1)).data))
         return sum(losses) / len(losses)
-    for step in range(1, args.steps + 1):
+    for step in range(start_step, args.steps + 1):
         starts = rng.integers(0, len(train_data) - args.ctx - 1,
                               size=args.batch)
         data = train_data
@@ -458,9 +517,12 @@ def main():
         logits = model.forward(xb)
         loss = cross_entropy(reshape(logits, (-1, cfg["vocab"])), yb.reshape(-1))
         for p in params:
-            p.grad = np.zeros_like(p.data)
+            p.grad = None
         loss.backward()
         # grad clip
+        for p in params:
+            if p.grad is None:
+                p.grad = np.zeros_like(p.data)
         norm = math.sqrt(sum(float((p.grad**2).sum()) for p in params))
         if norm > 1.0:
             for p in params:
@@ -472,18 +534,27 @@ def main():
             mh = m_adam[i] / (1 - 0.9**step)
             vh = v_adam[i] / (1 - 0.999**step)
             p.data -= (lr * mh / (np.sqrt(vh) + 1e-8)).astype(np.float32)
-        if step % 100 == 0 or step == 1:
+        if step % 100 == 0 or step == start_step:
             print(f"step {step}/{args.steps} loss {float(loss.data):.3f} "
                   f"val {val_loss():.3f} ({time.time()-t0:.0f}s)",
                   flush=True)
-    print("--- sample (temp 0.7) ---")
-    print("Noema is" + generate(model, "Noema is", 200, 0.7, rng, merges))
-    print("--- sample (greedy) ---")
-    print("User: What is a cell?\nNoema:" +
-          generate(model, "User: What is a cell?\nNoema:", 160, 0.0, rng,
-                   merges))
-    np.savez(os.path.join("/tmp", args.name + "-floats.npz"),
+        if args.checkpoint_every and step % args.checkpoint_every == 0:
+            save_checkpoint(step)
+            # autograd graphs form reference cycles holding numpy
+            # arrays; collect explicitly or RSS grows until OOM
+            del logits, loss
+            gc.collect()
+    if not args.no_sample:
+        print("--- sample (temp 0.7) ---")
+        print("Noema is" + generate(model, "Noema is", 200, 0.7, rng, merges))
+        print("--- sample (greedy) ---")
+        print("User: What is a cell?\nNoema:" +
+              generate(model, "User: What is a cell?\nNoema:", 160, 0.0,
+                       rng, merges))
+    os.makedirs(ckpt_dir, exist_ok=True)
+    np.savez(os.path.join(ckpt_dir, "final-floats.npz"),
              **{k: v.data for k, v in model.params.items()})
+    save_checkpoint(args.steps)
     os.makedirs(os.path.join(ROOT, "models"), exist_ok=True)
     path = os.path.join(ROOT, "models", args.name + ".noem")
     size = export(model, path, merges)

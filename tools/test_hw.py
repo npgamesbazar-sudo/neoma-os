@@ -72,7 +72,9 @@ class VM:
                 chunk = os.read(self.proc.stdout.fileno(), 65536)
                 if chunk:
                     self.buf += chunk
-            if self.buf[start:].count(b"noema> ") >= 2:
+            seg = self.buf[start:]
+            echo = seg.find(line.encode())
+            if echo >= 0 and b"noema> " in seg[echo + len(line):]:
                 break
         self.pos = len(self.buf)
         return self.buf[start:].decode(errors="replace")
@@ -156,7 +158,7 @@ def main():
     for key in ["e", "c", "h", "o", "spc", "u", "s", "b", "minus",
                 "w", "o", "r", "k", "s", "ret"]:
         vm.monitor(f"sendkey {key}")
-        time.sleep(0.12)
+        time.sleep(0.35)   # USB HID poll runs in the GUI task loop
     check("USB keyboard types into shell",
           vm.expect("usb-works", 20))
     out = vm.capture("desktop status")
