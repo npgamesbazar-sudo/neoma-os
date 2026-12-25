@@ -1,0 +1,20 @@
+[package]
+name = "noema-ai-services"
+version = "1.6.0"
+edition = "2021"
+description = "Noema OS AI services: permission-gated multimodal services merged from the former Nexus Phase 19 ecosystem"
+license = "MIT OR Apache-2.0"
+
+# Merged into Noema 2026-12-25 (formerly Nexus Phase 19). Host-side
+# service layer today; the same contracts map onto Noema ring-3 cells
+# (llm_service/embed_service/ai_service) and capability gates.
+[workspace]
+
+[[bin]]
+name = "noema-ai-services-demo"
+path = "src/main.rs"
+
+# Zero external dependencies: builds and tests fully offline, no
+# supply-chain surface. SHA-256/HMAC/CRC32 are implemented in-tree
+# (src/sha256.rs, src/ipc.rs) and verified against published vectors.
+[dependencies]

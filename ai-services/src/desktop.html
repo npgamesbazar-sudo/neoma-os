@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NOEMA OS — AI Desktop</title>
+<style>
+  :root{
+    --bg:#0a0e1a; --panel:rgba(255,255,255,.045); --panel2:rgba(255,255,255,.07);
+    --line:rgba(255,255,255,.09); --text:#e8ecf6; --muted:#8b94ad;
+    --accent:#5ee1e6; --accent2:#8b7cf6; --good:#4ade80; --warn:#fbbf24; --bad:#f87171;
+    --radius:16px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"Segoe UI",system-ui,-apple-system,Roboto,"Noto Sans",sans-serif;
+    background:radial-gradient(1100px 600px at 85% -10%,rgba(139,124,246,.28),transparent 60%),
+               radial-gradient(900px 550px at -10% 110%,rgba(94,225,230,.18),transparent 60%),var(--bg);
+    color:var(--text);min-height:100vh;display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:16px;padding:14px 22px;
+    border-bottom:1px solid var(--line);backdrop-filter:blur(14px);
+    background:rgba(10,14,26,.55);position:sticky;top:0;z-index:10}
+  .logo{font-weight:800;letter-spacing:.35em;font-size:18px;
+    background:linear-gradient(90deg,var(--accent),var(--accent2));
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  .tagline{color:var(--muted);font-size:12px;letter-spacing:.08em}
+  .spacer{flex:1}
+  .indicators{display:flex;gap:10px;align-items:center}
+  .ind{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);
+    padding:5px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel)}
+  .dot{width:8px;height:8px;border-radius:50%;background:#3a4258;transition:all .25s}
+  .ind.on{color:var(--text);border-color:rgba(248,113,113,.5)}
+  .ind.on .dot{background:var(--bad);box-shadow:0 0 10px var(--bad);animation:pulse 1.4s infinite}
+  @keyframes pulse{50%{opacity:.45}}
+  #clock{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+  main{flex:1;display:grid;grid-template-columns:210px 1fr;gap:18px;
+    padding:18px 22px;max-width:1380px;width:100%;margin:0 auto}
+  nav{display:flex;flex-direction:column;gap:6px}
+  nav button{text-align:left;padding:11px 14px;border-radius:12px;border:1px solid transparent;
+    background:transparent;color:var(--muted);font-size:14px;cursor:pointer;transition:all .15s}
+  nav button:hover{background:var(--panel);color:var(--text)}
+  nav button.active{background:var(--panel2);color:var(--text);border-color:var(--line)}
+  .syscard{margin-top:14px;padding:14px;border:1px solid var(--line);
+    border-radius:var(--radius);background:var(--panel);font-size:12px;color:var(--muted);line-height:1.7}
+  .syscard b{color:var(--text)}
+  section.panel{display:none;flex-direction:column;gap:14px;min-width:0}
+  section.panel.active{display:flex}
+  .card{border:1px solid var(--line);border-radius:var(--radius);
+    background:var(--panel);padding:18px;backdrop-filter:blur(10px)}
+  h2{font-size:16px;font-weight:650;margin-bottom:4px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:12px;line-height:1.5}
+  #chatlog{display:flex;flex-direction:column;gap:10px;max-height:46vh;overflow:auto;padding-right:4px}
+  .msg{padding:12px 14px;border-radius:14px;font-size:14px;line-height:1.55;max-width:88%}
+  .msg.user{align-self:flex-end;background:linear-gradient(135deg,rgba(94,225,230,.22),rgba(139,124,246,.22));
+    border:1px solid rgba(139,124,246,.35)}
+  .msg.noema{align-self:flex-start;background:var(--panel2);border:1px solid var(--line)}
+  .msg .meta{font-size:11px;color:var(--muted);margin-top:7px;line-height:1.6}
+  .badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;
+    border:1px solid var(--line);margin-right:5px}
+  .badge.ready{color:var(--good);border-color:rgba(74,222,128,.45)}
+  .badge.blocked{color:var(--bad);border-color:rgba(248,113,113,.45)}
+  .badge.approval{color:var(--warn);border-color:rgba(251,191,36,.45)}
+  .composer{display:flex;gap:10px;margin-top:14px}
+  .composer input{flex:1;padding:13px 16px;border-radius:12px;border:1px solid var(--line);
+    background:rgba(0,0,0,.28);color:var(--text);font-size:14px;outline:none}
+  .composer input:focus{border-color:var(--accent)}
+  button.primary{padding:12px 20px;border:none;border-radius:12px;cursor:pointer;font-weight:650;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#0a0e1a}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chip{padding:7px 12px;border-radius:999px;border:1px solid var(--line);
+    background:var(--panel);color:var(--muted);font-size:12.5px;cursor:pointer}
+  .chip:hover{color:var(--text);border-color:var(--accent)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th{color:var(--muted);font-weight:600;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px;letter-spacing:.05em}
+  td{padding:9px 10px;border-bottom:1px solid rgba(255,255,255,.045);vertical-align:middle}
+  .mono{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+  .toggle{padding:6px 14px;border-radius:999px;border:1px solid var(--line);cursor:pointer;
+    background:var(--panel);color:var(--muted);font-size:12.5px;min-width:86px}
+  .toggle.granted{color:#0a0e1a;background:var(--good);border-color:var(--good);font-weight:650}
+  .toggle.sensitive{border-color:rgba(251,191,36,.5)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+  .svc{border:1px solid var(--line);border-radius:14px;padding:14px;background:var(--panel)}
+  .svc .name{font-weight:650;font-size:14px}
+  .svc .phase{color:var(--accent);font-size:11.5px;margin:3px 0 7px}
+  .svc .desc{color:var(--muted);font-size:12.5px;line-height:1.55}
+  .audit{font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.9;color:var(--muted);
+    max-height:55vh;overflow:auto}
+  .audit b{color:var(--text);font-weight:600}
+  .sensorbtn{padding:8px 14px;border-radius:10px;border:1px solid var(--line);
+    background:var(--panel);color:var(--text);cursor:pointer;font-size:13px;margin-right:8px}
+  .sensorbtn:hover{border-color:var(--bad)}
+  footer{padding:12px 22px;color:var(--muted);font-size:12px;border-top:1px solid var(--line);
+    display:flex;gap:14px;flex-wrap:wrap}
+  @media(max-width:820px){main{grid-template-columns:1fr}nav{flex-direction:row;flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="logo">NOEMA</div>
+    <div class="tagline">AI-NATIVE · OFFLINE-FIRST · PERMISSION-GATED</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="indicators" id="indicators">
+    <span class="ind" data-ind="microphone"><span class="dot"></span>Mic</span>
+    <span class="ind" data-ind="camera"><span class="dot"></span>Camera</span>
+    <span class="ind" data-ind="screen-capture"><span class="dot"></span>Screen</span>
+    <span class="ind" data-ind="screen-window"><span class="dot"></span>Window</span>
+  </div>
+  <div id="clock"></div>
+</header>
+
+<main>
+  <nav>
+    <button data-panel="assistant" class="active">Assistant</button>
+    <button data-panel="permissions">Permission Center</button>
+    <button data-panel="models">Model Manager</button>
+    <button data-panel="services">AI Services</button>
+    <button data-panel="audit">Audit Log</button>
+    <div class="syscard" id="syscard">Loading system state…</div>
+  </nav>
+
+  <div>
+    <section class="panel active" id="panel-assistant">
+      <div class="card">
+        <h2>Noema Assistant</h2>
+        <p class="sub">Ask for anything. A deterministic router decides which service acts and
+        which permissions it needs — the language model never grants itself access.
+        Blocked actions tell you exactly what is missing.</p>
+        <div id="chatlog">
+          <div class="msg noema">Namaste, Sush. I run fully offline. Try asking me to listen,
+          look at the screen, search your photos, or install a model — and watch the
+          permission gates work.</div>
+        </div>
+        <div class="composer">
+          <input id="ask" placeholder="Ask Noema…  (English or नेपाली)" autocomplete="off">
+          <button class="primary" id="send">Ask</button>
+        </div>
+        <div class="chips">
+          <button class="chip">Listen to me</button>
+          <button class="chip">What is on my screen?</button>
+          <button class="chip">Click the Sign In button</button>
+          <button class="chip">Search my photos for cats</button>
+          <button class="chip">Clone my voice</button>
+          <button class="chip">Install a bigger language model</button>
+          <button class="chip">Summarize this video</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Sensor sessions</h2>
+        <p class="sub">Starting a sensor requires a live grant from the Permission Center.
+        The indicator in the top bar lights while a session is active and dies the
+        instant the grant is revoked. (No mic/camera hardware in this VM — sessions
+        exercise the real gate + indicator path.)</p>
+        <button class="sensorbtn" data-sensor="listening:microphone:start">Start listening</button>
+        <button class="sensorbtn" data-sensor="listening:microphone:stop">Stop</button>
+        <button class="sensorbtn" data-sensor="camera:camera:start">Start camera</button>
+        <button class="sensorbtn" data-sensor="camera:camera:stop">Stop</button>
+        <button class="sensorbtn" data-sensor="screen:screen-capture:start">Capture screen</button>
+        <button class="sensorbtn" data-sensor="screen:screen-capture:stop">Stop</button>
+        <div class="sub" id="sensor-result" style="margin-top:10px"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-permissions">
+      <div class="card">
+        <h2>Permission Center</h2>
+        <p class="sub">Default-deny. Sensitive permissions (amber) require explicit confirmation
+        and expire; revocation is immediate and ends live sensor sessions. Voice cloning
+        additionally requires naming whose consent it rests on.</p>
+        <table><thead><tr><th>Service</th><th>Permission</th><th>Sensitive</th><th>Grant</th></tr></thead>
+        <tbody id="perm-rows"></tbody></table>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-models">
+      <div class="card">
+        <h2>Model Manager</h2>
+        <p class="sub" id="model-summary"></p>
+        <table><thead><tr><th>Model</th><th>Status</th><th>Size</th><th>License</th></tr></thead>
+        <tbody id="model-rows"></tbody></table>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-services">
+      <div class="card">
+        <h2>AI Services</h2>
+        <p class="sub">Fifteen permission-gated services. Each runs isolated behind the
+        authenticated message bus; none has ambient authority.</p>
+        <div class="grid" id="svc-grid"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-audit">
+      <div class="card">
+        <h2>Audit Log</h2>
+        <p class="sub">Hash-chained. Edited history is detectable; the chain is verified on every read.</p>
+        <div class="audit" id="audit-log"></div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <span id="foot-state">Connecting…</span>
+  <span>Offline-first · No cloud inference · LLM advisory only, router authoritative</span>
+</footer>
+
+<script>
+const $=s=>document.querySelector(s);
+let STATE=null;
+
+function tickClock(){const d=new Date();
+  $("#clock").textContent=d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})+
+  " · "+d.toLocaleDateString([],{weekday:"short",day:"numeric",month:"short"});}
+tickClock();setInterval(tickClock,10000);
+
+document.querySelectorAll("nav button[data-panel]").forEach(b=>{
+  b.onclick=()=>{
+    document.querySelectorAll("nav button").forEach(x=>x.classList.remove("active"));
+    document.querySelectorAll("section.panel").forEach(x=>x.classList.remove("active"));
+    b.classList.add("active");
+    $("#panel-"+b.dataset.panel).classList.add("active");
+    refresh();
+  };
+});
+
+async function api(path,body){
+  const opt=body===undefined?{}:{method:"POST",body};
+  const r=await fetch(path,opt);
+  return r.json();
+}
+
+function fmtBytes(n){if(n>1e9)return (n/1e9).toFixed(2)+" GB";
+  if(n>1e6)return (n/1e6).toFixed(1)+" MB";return (n/1e3).toFixed(0)+" KB";}
+
+async function refresh(){
+  STATE=await api("/api/state");
+  // indicators
+  document.querySelectorAll(".ind").forEach(el=>{
+    el.classList.toggle("on",STATE.indicators.includes(el.dataset.ind));
+  });
+  $("#syscard").innerHTML=
+    `<b>${STATE.inventory.cores} cores</b> · ${STATE.inventory.ram_mib} MiB RAM<br>`+
+    `GPU: ${STATE.inventory.gpu?"present":"none"} · NPU: ${STATE.inventory.npu?"present":"none"}<br>`+
+    `Provider: <b>${STATE.inventory.provider}</b><br>`+
+    `Models: <b>${STATE.models.installed}/${STATE.models.total} installed</b><br>`+
+    `Audit chain: <b>${STATE.audit_valid?"valid ✓":"BROKEN ✗"}</b>`;
+  $("#foot-state").textContent=
+    `${STATE.services.length} services · ${STATE.grants.length} active grant(s) · `+
+    `${STATE.indicators.length} sensor(s) live`;
+  // permissions
+  $("#perm-rows").innerHTML=STATE.permission_rows.map(r=>{
+    const granted=STATE.grants.some(g=>g.service===r.service&&g.permission===r.permission);
+    return `<tr><td class="mono">${r.service_name}</td><td class="mono">${r.permission}</td>
+      <td>${r.sensitive?'<span class="badge approval">sensitive</span>':'—'}</td>
+      <td><button class="toggle ${granted?"granted":""} ${r.sensitive?"sensitive":""}"
+        data-grant="${r.service}:${r.permission}:${granted?"revoke":"grant"}:${r.sensitive?1:0}">
+        ${granted?"Granted ✓":"Grant"}</button></td></tr>`;
+  }).join("");
+  document.querySelectorAll("[data-grant]").forEach(b=>b.onclick=()=>toggleGrant(b.dataset.grant));
+  // models
+  $("#model-summary").textContent=
+    `${STATE.models.installed} of ${STATE.models.total} catalogue models installed · `+
+    `${fmtBytes(STATE.models.bytes)} on disk · ${STATE.models.quarantined} quarantined · `+
+    `hash-verified by the model manager`;
+  $("#model-rows").innerHTML=STATE.models.list.map(m=>
+    `<tr><td><b>${m.id}</b> <span style="color:var(--muted)">${m.version}</span></td>
+     <td>${m.status==="Installed"?'<span class="badge ready">installed</span>':
+           m.status==="Quarantined"?'<span class="badge blocked">quarantined</span>':
+           '<span class="badge">available</span>'}</td>
+     <td>${fmtBytes(m.bytes)}</td><td style="color:var(--muted)">${m.license}</td></tr>`).join("");
+  // services
+  $("#svc-grid").innerHTML=STATE.services.map(s=>
+    `<div class="svc"><div class="name mono">${s.name}</div>
+     <div class="phase">Phase ${s.phase} · offline ${s.offline?"✓":"✗"}</div>
+     <div class="desc">in: ${s.inputs} · out: ${s.outputs}<br>
+     needs: ${s.permissions.length?s.permissions.join(", "):"no permissions"}</div></div>`).join("");
+  // audit
+  $("#audit-log").innerHTML=STATE.audit.slice().reverse().map(e=>
+    `#${e.seq} <b>${e.action}</b> actor=${e.actor} — ${e.detail}`).join("<br>")||"No entries yet.";
+}
+
+async function toggleGrant(spec){
+  const [service,permission,action,sensitive]=spec.split(":");
+  let body=`service=${service}&permission=${permission}`;
+  if(action==="grant"){
+    if(sensitive==="1"&&!confirm(
+      `Grant sensitive permission "${permission}"?\n\nIt expires automatically and you can revoke it instantly.`))return;
+    body+="&confirmed=1";
+    if(permission==="voice-clone"){
+      const who=prompt("Whose voice may be cloned? Name the person who gave explicit consent:");
+      if(!who)return;
+      body+="&consent="+encodeURIComponent(who);
+    }
+    const r=await api("/api/grant",body);
+    if(!r.ok)alert(r.error);
+  }else{
+    await api("/api/revoke",body);
+  }
+  refresh();
+}
+
+document.querySelectorAll("[data-sensor]").forEach(b=>{
+  b.onclick=async()=>{
+    const [service,permission,action]=b.dataset.sensor.split(":");
+    const r=await api("/api/sensor",`service=${service}&permission=${permission}&action=${action}`);
+    $("#sensor-result").textContent=r.ok?r.message:("Denied: "+r.error);
+    refresh();
+  };
+});
+
+function addMsg(text,cls,meta){
+  const div=document.createElement("div");
+  div.className="msg "+cls;
+  div.textContent=text;
+  if(meta){const m=document.createElement("div");m.className="meta";m.innerHTML=meta;div.appendChild(m);}
+  $("#chatlog").appendChild(div);
+  div.scrollIntoView({behavior:"smooth",block:"end"});
+}
+
+async function ask(text){
+  if(!text.trim())return;
+  addMsg(text,"user");
+  const r=await api("/api/intent",text);
+  const badge=r.status==="ready"?'<span class="badge ready">ready</span>':
+    r.status==="needs-approval"?'<span class="badge approval">needs your approval</span>':
+    `<span class="badge blocked">blocked — missing ${r.missing||"grant"}</span>`;
+  addMsg(r.reply,"noema",
+    `${badge} <span class="badge">${r.service}</span> <span class="badge">${r.action}</span>`+
+    (r.permissions.length?`<br>requires: ${r.permissions.join(", ")}`:"")+
+    `<br>${r.rationale}`);
+  refresh();
+}
+$("#send").onclick=()=>{const v=$("#ask").value;$("#ask").value="";ask(v);};
+$("#ask").addEventListener("keydown",e=>{if(e.key==="Enter")$("#send").click();});
+document.querySelectorAll(".chip").forEach(c=>c.onclick=()=>ask(c.textContent));
+
+refresh();
+setInterval(refresh,8000);
+</script>
+</body>
+</html>
