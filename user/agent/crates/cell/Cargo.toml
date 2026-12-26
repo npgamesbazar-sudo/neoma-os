@@ -1,0 +1,16 @@
+[package]
+name = "noema-agent-cell"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Noema Obscura-class AI browser prep: ring-3 agent cell staticlib (no_std, zero dependencies)"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+noema-dom = { path = "../dom" }
+noema-snapshot = { path = "../snapshot" }
+noema-markdown = { path = "../markdown" }
+noema-policy = { path = "../policy" }
+noema-agent-proto = { path = "../agent-proto" }

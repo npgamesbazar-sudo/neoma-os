@@ -1,0 +1,9 @@
+[package]
+name = "noema-snapshot"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Noema Obscura-class AI browser prep: snapshot (no_std, zero dependencies)"
+
+[dependencies]
+noema-dom = { path = "../dom" }

@@ -1,0 +1,12 @@
+<!DOCTYPE html><html><head><title>Book a teahouse</title></head><body><main>
+<h1>Book a teahouse room</h1>
+<p>Reserve a room in Kyanjin Gompa. We reply within one day.</p>
+<form action="/book" method="post">
+<label>Name <input type="text" name="name" required></label>
+<label>Email <input type="email" name="email"></label>
+<label>Guests <input type="number" name="guests" min="1" max="8"></label>
+<label>Room <select name="room"><option>Standard</option><option>Deluxe</option></select></label>
+<label>Notes <textarea name="notes"></textarea></label>
+<input type="hidden" name="csrf" value="tok123">
+<button type="submit">Send booking</button>
+</form></main></body></html>

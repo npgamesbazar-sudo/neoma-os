@@ -1,0 +1,8 @@
+[package]
+name = "noema-dom"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Noema Obscura-class AI browser prep: dom (no_std, zero dependencies)"
+
+[dependencies]
