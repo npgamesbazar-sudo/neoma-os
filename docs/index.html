@@ -13,7 +13,7 @@
 <header class="masthead">
   <div class="wrap">
     <a class="wordmark" href="./">Noema<span class="dot">.</span></a>
-    <span class="edition">Operating system · v1.7 · Dec 2026</span>
+    <span class="edition">Operating system · v1.7.1 · Dec 2026</span>
     <nav aria-label="Site">
       <a href="#demo">Live demo</a>
       <a href="#idea">The idea</a>
@@ -46,7 +46,7 @@
       </p>
       <div class="cta-row">
         <a class="btn signal" href="#demo">Boot it in your browser</a>
-        <a class="btn" href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.7.0">Download v1.7.0</a>
+        <a class="btn" href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.7.1">Download v1.7.1</a>
       </div>
     </div>
     <div class="hero-side">
@@ -65,7 +65,8 @@
         <tr><th>Language &amp; voice</th><td>UTF-8 + Devanagari shaping, Romanized-Nepali IME, EN/NE UI · English ASR/TTS in a ring-3 voice cell · mic default-deny with live indicator</td></tr>
         <tr><th>Browser</th><td>CSS, images, forms, QuickJS JavaScript, AI sidebar</td></tr>
         <tr><th>Disk image</th><td>16 MiB core · 1328 MiB sparse full AI image (all models bundled) · installs to a second disk</td></tr>
-        <tr><th>Verified</th><td>194/194 main · 22/22 hardware · 39/39 AI · 19/19 voice · 70/70 browser · ai-services 116</td></tr>
+        <tr><th>Verified</th><td>194/194 main · 22/22 hardware · 48/48 AI · 19/19 voice · 70/70 browser · ai-services 116</td></tr>
+        <tr><th>1.7.1 KV8</th><td>Int8 KV cache: Qwen3-0.6B at 465 MiB (ctx 1024) / 523 MiB (ctx 2048); needs ≥561 MiB total RAM — a 512 MiB-total machine still routes SmolLM2-360M. Long-context perplexity +2.37%.</td></tr>
       </table>
     </div>
   </div>
@@ -139,7 +140,7 @@
           <div style="white-space: pre;"></div>
           <canvas style="display: none"></canvas>
           <div class="boot-cover" id="boot-cover">
-            <p class="big">Noema OS 1.7, web build</p>
+            <p class="big">Noema OS 1.7.1, web build</p>
             <p>Boots a fresh copy each visit. Changes are not saved.</p>
             <button class="btn signal" id="btn-boot" type="button">Power on</button>
           </div>
@@ -362,7 +363,7 @@ make test-voice                   <span class="cm"># 19-check voice suite (mic g
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/blob/main/docs/ARCHITECTURE.md">Architecture</a></li>
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/blob/main/docs/AUDIT.md">Security audit</a></li>
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/blob/main/docs/ROADMAP.md">Roadmap</a></li>
-          <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.7.0">Download v1.7.0</a></li>
+          <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.7.1">Download v1.7.1</a></li>
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/releases">All releases</a></li>
         </ul>
       </div>
@@ -377,8 +378,8 @@ make test-voice                   <span class="cm"># 19-check voice suite (mic g
       </div>
     </div>
     <div class="colophon">
-      <span>Noema OS 1.7 Voice &amp; Language · kernel 569 KB · core image 16 MiB</span>
-      <span>194/194 main · 22/22 hardware · 9/9 UEFI · 15/15 release · 39/39 AI · 19/19 voice · 70/70 browser · ai-services 116</span>
+      <span>Noema OS 1.7.1 KV8 · kernel 571 KB · core image 16 MiB</span>
+      <span>194/194 main · 22/22 hardware · 9/9 UEFI · 15/15 release · 48/48 AI · 19/19 voice · 70/70 browser · ai-services 116</span>
       <span>Built from scratch. No Linux underneath.</span>
     </div>
   </div>
