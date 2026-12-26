@@ -15,6 +15,24 @@
 struct task tasks[MAX_TASKS];
 struct task *current_task;
 
+/* Clean FPU/SSE state for new cells, captured once at boot by
+ * fpu_template_init() (called from fpu_init, before any user cell
+ * exists, so capturing it cannot clobber a live cell's registers). */
+static u8 fpu_clean_state[512] __attribute__((aligned(16)));
+void fpu_template_init(void){
+    if(!cpu_has_sse()) return;
+    static const u32 mxcsr_default=0x1F80;  /* all exceptions masked */
+    __asm__ volatile(
+        "fninit\n\t"
+        "ldmxcsr %0\n\t"
+        "pxor %%xmm0,%%xmm0\n\t" "pxor %%xmm1,%%xmm1\n\t"
+        "pxor %%xmm2,%%xmm2\n\t" "pxor %%xmm3,%%xmm3\n\t"
+        "pxor %%xmm4,%%xmm4\n\t" "pxor %%xmm5,%%xmm5\n\t"
+        "pxor %%xmm6,%%xmm6\n\t" "pxor %%xmm7,%%xmm7\n\t"
+        "fxsave %1"
+        ::"m"(mxcsr_default),"m"(fpu_clean_state):"memory");
+}
+
 #define TASK_STACK_SIZE 16384
 extern u8 stack_top;
 
@@ -45,6 +63,7 @@ static void cleanup_slot(struct task*t){
     if(t->stack_base){ kfree(t->stack_base); t->stack_base=NULL; }
     if(t->is_user) cell_as_destroy(&t->as);
     t->is_user=0;
+    memset(t->fpu_state,0,sizeof t->fpu_state);  /* no register residue */
 }
 static struct task *alloc_slot(void){
     for(int i=1;i<MAX_TASKS;i++){
@@ -52,6 +71,7 @@ static struct task *alloc_slot(void){
         if(t->state!=TASK_UNUSED && t->state!=TASK_DEAD) continue;
         cleanup_slot(t);
         memset(t,0,sizeof *t);
+        memcpy(t->fpu_state,fpu_clean_state,sizeof t->fpu_state);
         t->id=i;
         return t;
     }
@@ -176,6 +196,22 @@ u32 sched_switch(u32 cur_esp,int is_timer){
     if(!next)
         next=(current_task->id!=0 && current_task->state==TASK_READY)
              ? current_task : &tasks[0];
+    /* Eager FPU/SSE switch for user cells (ai/llm/embed/voice/renderer
+     * are SSE; without this a preempted cell resumes with another
+     * cell's XMM/x87/MXCSR). Kernel cells are -mno-sse and never touch
+     * FPU/SSE, so kernel<->kernel needs nothing and a stale user image
+     * left in the registers while the kernel runs is never read; the
+     * next user cell's fxrstor overwrites it wholesale. CR0.TS is never
+     * set (arch.c fpu_init clears EM+TS), so no #NM lazy path exists
+     * or is needed. Same-cell reschedule: registers already live. */
+    if(next!=current_task && cpu_has_sse()){
+        if(current_task->is_user)
+            __asm__ volatile("fxsave %0"::"m"(current_task->fpu_state)
+                             :"memory");
+        if(next->is_user)
+            __asm__ volatile("fxrstor %0"::"m"(next->fpu_state)
+                             :"memory");
+    }
     next->state=TASK_RUNNING;
     current_task=next;
 

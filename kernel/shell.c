@@ -137,6 +137,40 @@ int diag_run(int verbose){
             kprintf("       diagcell state=%d exit_code=%d (42 = pass)\n",
                     tasks[id].state,tasks[id].exit_code);
     } else if(verbose) kprintf("  [skip] ring-3 isolation test (run 'diag' from shell)\n");
+    /* per-cell FPU/SSE state: two diagcells load distinct XMM patterns
+     * (+ non-default MXCSR), sleep over each other, and verify their
+     * registers survived; a third verifies a fresh cell starts clean.
+     * Without FXSAVE/FXRSTOR in sched_switch the first cell resumes
+     * with the second's pattern and exits 10. */
+    if(current_task && current_task->id!=0 && cpu_has_sse()){
+        static const u8 pre_a[8]={'F','X','S','1',0xA5,0,0,0};
+        static const u8 pre_b[8]={'F','X','S','1',0x5A,0,0,0};
+        static const u8 pre_c[8]={'F','X','S','1',0,0,0,0};
+        u32 blob_len=(u32)(user_diagcell_end-user_diagcell_start);
+        int a=task_create_user_data("diagxmm-a",user_diagcell_start,
+                                    blob_len,pre_a,8,PR_APP);
+        int b=task_create_user_data("diagxmm-b",user_diagcell_start,
+                                    blob_len,pre_b,8,PR_APP);
+        int waited=0;
+        while(waited++<200 &&
+              ((a>0&&tasks[a].state!=TASK_DEAD)||
+               (b>0&&tasks[b].state!=TASK_DEAD))) sleep_ticks(1);
+        /* capture codes now: spawning c may reuse a dead slot (alloc_slot
+         * recycles TASK_DEAD immediately) and overwrite tasks[a]. */
+        int ea=a>0&&tasks[a].state==TASK_DEAD?tasks[a].exit_code:-1;
+        int eb=b>0&&tasks[b].state==TASK_DEAD?tasks[b].exit_code:-1;
+        int c=task_create_user_data("diagxmm-c",user_diagcell_start,
+                                    blob_len,pre_c,8,PR_APP);
+        waited=0;
+        while(c>0 && tasks[c].state!=TASK_DEAD && waited++<200)
+            sleep_ticks(1);
+        int ec=c>0&&tasks[c].state==TASK_DEAD?tasks[c].exit_code:-1;
+        fails+=diag_check("per-cell SSE state preserved (FXSAVE/FXRSTOR, clean spawn)",
+                          ea==42&&eb==42&&ec==42);
+        if(verbose)
+            kprintf("       diagxmm exits a=%d b=%d c=%d (42 = pass)\n",
+                    ea,eb,ec);
+    } else if(verbose) kprintf("  [skip] SSE state test (no SSE or not from shell)\n");
     /* disk */
     if(ata_sectors()){
         u8 sector[512];

@@ -183,6 +183,7 @@ int  input_poll_char(void);                /* -1 if none, never blocks */
 int  input_poll_ctrl_c(void);              /* consume only a queued Ctrl-C */
 int  cpu_has_sse(void);
 void fpu_init(void);
+void fpu_template_init(void);   /* sched.c: capture clean FXSAVE template */
 
 /* ---------- sched.c: cells ---------- */
 #define MAX_TASKS 16
@@ -212,6 +213,14 @@ struct task {
     int ipc_last_sender;
     u32 wasm_mem_kb;        /* accounting for wasm cells */
     u32 wasm_fuel;
+    /* Per-cell x87/SSE state (FXSAVE image, 512 B, 16 B aligned as the
+     * instruction requires; aligned member also makes sizeof(struct task)
+     * a multiple of 16, so every tasks[] slot stays aligned). User cells
+     * only: saved/restored eagerly in sched_switch. Kernel cells are
+     * -mno-sse and never touch FPU/SSE, so they need no state. New slots
+     * start from the clean template (fninit, MXCSR 0x1F80, XMM zeroed),
+     * never from a previous occupant's registers. */
+    u8 fpu_state[512] __attribute__((aligned(16)));
 };
 extern struct task tasks[MAX_TASKS];
 extern struct task *current_task;

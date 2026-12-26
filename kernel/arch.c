@@ -100,6 +100,7 @@ void fpu_init(void){
     cr4|=0x600;                     /* OSFXSR + OSXMMEXCPT */
     __asm__ volatile("mov %0,%%cr4"::"r"(cr4));
     __asm__ volatile("fninit");
+    fpu_template_init();            /* clean per-cell FXSAVE template */
 }
 int input_getchar(void){
     /* while an app cell owns input (reading a line), the shell waits */

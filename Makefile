@@ -96,8 +96,11 @@ build/tls.o build/lib.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h ker
 build/entry.o: kernel/entry.S | build
 	$(CC) -m32 -c $< -o $@
 
-# The AI service is the only float/SSE user cell (kernel and other cells
-# are built -mno-sse, so no FPU state sharing exists to save/restore).
+# Float/SSE user cells: ai_service here, llm/embed below, voice_service
+# further down, and the QuickJS renderer (tools/build_renderer.sh).
+# Kernel and other cells are -mno-sse. Per-cell x87/SSE state is saved
+# and restored eagerly with FXSAVE/FXRSTOR in sched_switch (sched.c);
+# new cells start from a clean template, never a predecessor's XMM.
 build/ai_service.ubin: user/ai_service.c user/libnoema.h kernel/syscall.h user/user.ld | build
 	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding \
 	      -fno-pie -fno-stack-protector -fno-builtin -fno-math-errno \
