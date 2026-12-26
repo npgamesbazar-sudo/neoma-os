@@ -573,7 +573,7 @@ static void ai_status(void){
                 e?e->quant:"?",e?e->licence:"?");
         if(e) kprintf("  params       %u, pack %u MiB, resident ~%u MiB, "
                       "rev %s\n",e->params,e->bytes/1048576,
-                      e->ram_mib,e->revision);
+                      pack_eff_ram_mib(e),e->revision);
         kprintf("  state        %s\n",pack_pending?"loading (disk -> frames)":
                 service_ready?"ready":"starting (CRC verify in cell)");
     } else if(desired_model>=0){

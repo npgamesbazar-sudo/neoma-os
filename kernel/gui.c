@@ -3027,7 +3027,7 @@ static void GUI_COLD draw_ai_models(struct window*w,int cx,int cy,int cw,int ch)
         int y=cy+24+i*AI_MODEL_ROW_H;
         draw_ui_text(cx,y,F_BODY,e->name,COL_TEXT);
         snprintf(buf,sizeof buf,"%s %s - %u MiB disk, ~%u MiB RAM, rev %s",
-                 e->task,e->quant,e->bytes/1048576,e->ram_mib,e->revision);
+                 e->task,e->quant,e->bytes/1048576,pack_eff_ram_mib(e),e->revision);
         draw_ui_text_clip(cx,y+20,F_CAP,buf,COL_DIM,cw-190);
         draw_ui_text(cx+cw-176,y+6,F_CAP,e->licence,COL_GREEN);
         draw_button(cx+cw-84,y,84,30,"Verify",0);

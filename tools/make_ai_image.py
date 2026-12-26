@@ -54,7 +54,9 @@ PACKS = {
                               "code", "q4-imatrix", 494032768, 2048, 364),
     "qwen3-0.6b-q4": ("models/qwen3-0.6b-q4.pack.json",
                       "qwen3-0.6b-gguf-q4_0.noempack",
-                      "chat", "q4-imatrix", 751632384, 2048, 631),
+                      # ram = kv8 ctx1024 profile (407+58); router
+                      # accounts 523 at ctx2048. ctx field = max.
+                      "chat", "q4-imatrix", 751632384, 2048, 465),
     "bge-small-en-v1.5": ("models/bge-small-en-v1.5.pack.json",
                           "bge-small-en-v1.5-q8_0.noempack",
                           "embed", "q8_0", 33212160, 512, 38),

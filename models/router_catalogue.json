@@ -125,7 +125,9 @@
   },
   {
    "disk_mib": 407,
-   "estimate": "measured pack 426,468,224 B (imatrix GGUF Q4_0, embed Q4_0, output Q6_K->Q4_0 requant, pack v2 QK-norm); host RSS 423 MiB short-ctx; RAM = pack 407 MiB + 2048-ctx fp16 KV 224 MiB (28L/8KV/128hd). Needs --no-think empty-think prefix (soft /no_think measured ignored). Does NOT fit 512 MiB profile at 2048 ctx; chat@512 stays 360M, Qwen3 wins chat at >=768 MiB budget.",
+   "ctx_cap": 1024,
+   "estimate": "measured pack 426,468,224 B (imatrix GGUF Q4_0, embed Q4_0, output Q6_K->Q4_0 requant, pack v2 QK-norm); kv8 int8 KV: RAM 465 MiB = pack 407 + ctx1024 int8 KV 57.75 MiB (chat budget 512); ctx2048 profile 523 MiB (budget >=523, spawn ctx2048 at total RAM >=736). Needle exact 75/90% depth 971 tok, long-ctx PPL +2.37% vs fp16 (prep KV8_NOTES). Needs empty-think prefix (soft /no_think measured ignored). Budget = total RAM - 96 reserve: 512 MiB-total machine (budget 416) still routes chat to 360M.",
+   "kv_mode": "kv8",
    "licence": "apache-2.0",
    "name": "qwen3-0.6b-q4",
    "pack_sha256": "c02432f6724a9c190aae41f9ddd5383dcd32333c6e1ba347eebe23ebde18bccc",
@@ -133,7 +135,8 @@
     "chat": 90,
     "code": 75
    },
-   "ram_mib": 631,
+   "ram_mib": 465,
+   "ram_mib_ctx2048": 523,
    "revision": "60b85c0e3d8fe0f6474f406922a26d12aca4550d",
    "runtime_ready": true,
    "source": "https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF",

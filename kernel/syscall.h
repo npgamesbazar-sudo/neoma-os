@@ -122,6 +122,7 @@ struct pack_launch {
     unsigned int ctx_cap;         /* bounded KV context (llm) / seq cap */
     unsigned int demand_cap;      /* quota bytes for demand region */
     char name[32];
+    unsigned int kv_mode;         /* llm KV cache: 0=fp16, 1=int8 (kv8) */
 };
 
 /* User-cell virtual address layout (v1.4: 1 GiB window, PDEs 256..511):

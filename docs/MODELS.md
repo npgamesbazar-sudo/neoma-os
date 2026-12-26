@@ -12,9 +12,10 @@ One full AI image bundles **all seven packs** (~1.25 GiB of packs,
 1296 MiB sparse image; Sush's decision 2026-12-25). Bundling is
 not loading: the deterministic router's RAM budgets (total −
 96 MiB) govern what loads per profile — 256 MiB → 135M-Q4 + bge,
-512 MiB → 360M chat / Coder code + bge, 768 MiB → Qwen3 chat +
-bge. `ai pull` (approval + SHA-256) remains for future optional
-models. Resident = pack + 2048-ctx fp16 KV estimate.
+512 MiB → 360M chat / Coder code + bge, 640 MiB → Qwen3 kv8
+ctx1024 + bge, 768 MiB → Qwen3 kv8 ctx2048 + bge. `ai pull`
+(approval + SHA-256) remains for future optional models.
+Resident = pack + KV estimate (fp16 except Qwen3 kv8, below).
 
 | Pack | Model | Quant | Pack size | Resident | Licence |
 |---|---|---|---|---|---|
@@ -23,12 +24,25 @@ models. Resident = pack + 2048-ctx fp16 KV estimate.
 | `all-minilm-l6-v2` | all-MiniLM-L6-v2 (mean-pool) | Q8_0 | 24,403,264 B | ~28 MiB | Apache-2.0 |
 | `smollm2-360m-q4` | SmolLM2-360M-Instruct (GGUF imatrix) | Q4_0 | 233,394,496 B | ~303 MiB | Apache-2.0 |
 | `qwen2.5-coder-0.5b-q4` | Qwen2.5-Coder-0.5B-Instruct (GGUF imatrix, attn biases) | Q4_0 | 356,192,064 B | ~364 MiB | Apache-2.0 |
-| `qwen3-0.6b-q4` | Qwen3-0.6B (GGUF imatrix, QK-norm) | Q4_0 | 426,468,224 B | ~631 MiB | Apache-2.0 |
+| `qwen3-0.6b-q4` | Qwen3-0.6B (GGUF imatrix, QK-norm, kv8 int8 KV) | Q4_0 | 426,468,224 B | ~465 MiB ctx1024 / ~523 MiB ctx2048 | Apache-2.0 |
 | `bge-small-en-v1.5` | bge-small-en-v1.5 (CLS-pool) | Q8_0 | 35,811,200 B | ~38 MiB | MIT |
 
 Pack format v2: header flags (1=attention q/k/v biases,
 2=per-head QK RMSNorm, 4=CLS pooling), arch codes qwen2=3,
-qwen3=4; v1 packs parse identically. KV cache is fp16. Qwen3
+qwen3=4; v1 packs parse identically. KV cache is fp16 except
+Qwen3, which since v1.7.1 uses kv8 int8 K+V with per-(layer,
+position, kv-head) f32 scales (57.75 MiB at ctx1024 vs 112 MiB
+fp16; fp16 path retained as fallback). Host evidence: needle
+recall exact at 75%/90% depth in a 971-token prompt (fp16 = kv8),
+long-context PPL 74.65 fp16 vs 76.42 kv8 (+2.37%, the honest
+price), short-context PPL unchanged. Routing semantics: budget
+= total RAM − 96 MiB reserve, so chat budget 512 picks Qwen3
+kv8, but a 512 MiB-total machine (budget 416) still routes chat
+to SmolLM2-360M — Qwen3 needs total ≥561 MiB; ctx2048 spawn
+needs total ≥736 MiB. Catalogue RAM is authoritative over the
+store-dir copy, so existing AI images (store ram 631) route and
+display 465/523 without a rebuild. Coder/360M/135M stay fp16
+(kv8 not A/B'd there). Qwen3
 thinking is disabled by the broker with an empty think-block
 assistant prefix — the soft `/no_think` switch was measured
 ignored by greedy Qwen3-0.6B host-side, and thinking tokens at
@@ -119,8 +133,11 @@ image and aborts on mismatch.
   + bge embeddings in the background; `ai load
   qwen2.5-coder-0.5b-q4` switches to the code model (previous
   model unloaded to free RAM, restored if the load fails).
+- **AI 640 MiB**: budget 544 picks Qwen3-0.6B kv8 ctx1024 chat
+  + bge (ctx2048 spawn needs total ≥736 MiB).
 - **AI 768 MiB** (`make run-ai-768`): router picks Qwen3-0.6B
-  chat (empty think-block prefix, no thinking tokens) + bge.
+  kv8 ctx2048 chat (empty think-block prefix, no thinking
+  tokens) + bge.
 - **AI 256 MiB** (`make run-ai-256`): router budget excludes the
   big packs, picks 135M imatrix Q4 (ctx 256) + bge.
 
@@ -246,9 +263,11 @@ unchecked tensor shapes; post-fix fuzz campaign: 2,501,282 execs,
   Kokoro/vision archs not runnable yet (no cells); Whisper runs in the v1.7 voice cell.
 - Bigger packs are slower under TCG and Qwen's 151,936 vocab
   makes the logits matvec + merge hash (151k merges, 8 MiB) the
-  RAM/latency cost; Qwen3 needs the 768 MiB profile (router
-  refuses it at 512 by budget; manual load there fails cleanly
-  out-of-RAM with the previous service restored). Interactive
+  RAM/latency cost; Qwen3 kv8 needs total ≥561 MiB (router
+  refuses it at 512-total, budget 416; manual load there fails
+  cleanly out-of-RAM with the previous service restored).
+  ctx2048 quality drift beyond ~1026 validated tokens is
+  unmeasured. Interactive
   speeds need KVM/real hardware.
 - Tokenizer ids were not cross-validated against the HF
   reference implementation (library unavailable at prep);

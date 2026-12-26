@@ -139,64 +139,72 @@ struct catalogue_entry {
     int runtime_ready;
     const char*blocker;         /* NULL when ready */
     const char*source,*revision,*sha256hex;
+    u32 ctx_cap;                /* catalogue ctx profile, 0=default */
+    int kv_mode;                /* 0=fp16 KV, 1=int8 KV (kv8) */
 };
 static const struct catalogue_entry catalogue[]={
  {"smollm2-135m-q8","chat","apache-2.0","q8_0",144171520,138,175,50,35,0,1,NULL,
   "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct",
   "12fd25f77366fa6b3b4b768ec3050bf629380bac",
-  "702ae3f0611ac6f9143d30aa2e9c89f058d2845905b674cac2b80e76f4681b70"},
+  "702ae3f0611ac6f9143d30aa2e9c89f058d2845905b674cac2b80e76f4681b70",0,0},
  {"smollm2-135m-q4","chat","apache-2.0","q4_0-imatrix",91087168,87,119,48,33,0,1,NULL,
   "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF",
   "09816acd5d99df7be770d85ea30822623dab342c",
-  "cd62e1a3e2acfb842874edb900830f31e75251bcf7f88537df95d1365e0a9408"},
+  "cd62e1a3e2acfb842874edb900830f31e75251bcf7f88537df95d1365e0a9408",0,0},
  {"all-minilm-l6-v2","embed","apache-2.0","q8_0",24403264,24,28,0,0,50,1,NULL,
   "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
   "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
-  "3c242a9f8457bc207128bdf7b75ea4e10c2239403c721ad43a41bbcda562d68c"},
+  "3c242a9f8457bc207128bdf7b75ea4e10c2239403c721ad43a41bbcda562d68c",0,0},
  {"smollm2-360m-q8","chat","apache-2.0","q8_0",0,367,447,70,50,0,1,
   "planned: pack not built/hosted yet (convert with tools/convert_pack.py)",
   "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
-  "a10cc1512eabd3dde888204e902eca88bddb4951",NULL},
+  "a10cc1512eabd3dde888204e902eca88bddb4951",NULL,0,0},
  {"smollm2-360m-q4","chat","apache-2.0","q4_0-imatrix",233394496,223,303,65,45,0,1,NULL,
   "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF",
   "7be6f65f1db715fe5dc5a4634c0d459b4eed42ec",
-  "20ce7667edd05c432c799b546fbd75c1a7c8f859753577738e6778cb44101b41"},
- {"qwen3-0.6b-q4","chat","apache-2.0","q4_0-imatrix",426468224,407,631,90,75,0,1,NULL,
+  "20ce7667edd05c432c799b546fbd75c1a7c8f859753577738e6778cb44101b41",0,0},
+ /* Qwen3 kv8 profiles: ram_mib 465 = pack 407 + int8 KV ctx1024
+  * (57.75 MiB); budget>=523 -> ctx2048 profile, ram 523. Host-
+  * verified needle/PPL in prep runtime/KV8_NOTES.md. Catalogue ram
+  * is authoritative over the store-dir copy for known packs, so
+  * existing full AI images route correctly without a rebuild. */
+ {"qwen3-0.6b-q4","chat","apache-2.0","q4_0-imatrix",426468224,407,465,90,75,0,1,NULL,
   "https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF",
   "60b85c0e3d8fe0f6474f406922a26d12aca4550d",
-  "c02432f6724a9c190aae41f9ddd5383dcd32333c6e1ba347eebe23ebde18bccc"},
+  "c02432f6724a9c190aae41f9ddd5383dcd32333c6e1ba347eebe23ebde18bccc",
+  1024,1},
  {"qwen2.5-coder-0.5b-q4","code","apache-2.0","q4_0-imatrix",356192064,340,364,55,90,0,1,NULL,
   "https://huggingface.co/bartowski/Qwen2.5-Coder-0.5B-Instruct-GGUF",
   "69a2c192eed24297fb09a34d8ba948b8624cc3e2",
-  "1fee21e04f69190e2127e0e586dd10e3867ab76f43495c13180ad8da6c8e2c68"},
+  "1fee21e04f69190e2127e0e586dd10e3867ab76f43495c13180ad8da6c8e2c68",0,0},
  {"bge-small-en-v1.5","embed","mit","q8_0",35811200,34,38,0,0,60,1,NULL,
   "https://huggingface.co/BAAI/bge-small-en-v1.5",
   "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
-  "d8e60d39fbfc0ca6a333b3c459a750800660f21eafef1700390cb10cf25977ca"},
+  "d8e60d39fbfc0ca6a333b3c459a750800660f21eafef1700390cb10cf25977ca",0,0},
  {"whisper-tiny-en","transcribe","mit","q8/q4",31826416,30,96,50,0,0,1,NULL,
   "https://huggingface.co/openai/whisper-tiny.en",
   "87c7102498dcde7456f24cfd30239ca606ed9063",
-  "2653f5f41ed591cf7c453905b67c169fd7d2bf8bfbd859734b7fcb9a8eb1a902"},
+  "2653f5f41ed591cf7c453905b67c169fd7d2bf8bfbd859734b7fcb9a8eb1a902",0,0},
  {"g2p-dict","speak","bsd-2-clause","dict",144269,0,8,40,0,0,1,NULL,
   "cmudict-pruned (own G2P + formant synth, docs/VOICE_TTS.md)",
   "cmudict-pruned",
-  "d36386394360b767e8476de8c9c08e43055ce4ca5bd405b519f1898a2f8be94e"},
+  "d36386394360b767e8476de8c9c08e43055ce4ca5bd405b519f1898a2f8be94e",0,0},
  {"kokoro-82m","speak","apache-2.0","-",0,88,143,50,0,0,0,
   "gated: no ONNX runtime yet; v1.7 ships formant TTS (g2p-dict), "
   "KittenTTS-micro catalogued in models/kitten-tts-micro.pack.json",
   "https://huggingface.co/hexgrad/Kokoro-82M",
-  "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL},
+  "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL,0,0},
  {"ngo-nepali-asr-v2-q4","transcribe","mit","q4_k",0,452,900,0,0,0,0,
   "no large-ASR cell yet; accurate Nepali (local WER 14% on TTS "
   "clip, FLEURS 31.7%) but slow on CPU (host RTF ~15) and "
   ">768 MiB resident - host companion / large-RAM only, "
   "never router-picked on 256/512/768 profiles",
   "https://huggingface.co/nepalgetonline/ngo-nepali-asr-v2",
-  "b4a5ef1f56d7614e7e1d7948151effb3d46cdac9",NULL},
+  "b4a5ef1f56d7614e7e1d7948151effb3d46cdac9",NULL,0,0},
  {"smolvlm-256m-q4","describe","apache-2.0","q4_0",0,138,286,50,0,0,0,
   "no vision cell yet (SigLIP encoder + projector)",
   "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct",
-  "d039ab0d4b9311b617e8ffec1d06c8464364aeb3",NULL},
+  "d039ab0d4b9311b617e8ffec1d06c8464364aeb3",NULL,0,0},
 };
 #define CATALOGUE_COUNT (int)(sizeof catalogue/sizeof catalogue[0])
 static const struct catalogue_entry*catalogue_find(const char*name){
@@ -208,6 +216,27 @@ static int licence_ok(const char*lic){
     return !strcmp(lic,"apache-2.0")||!strcmp(lic,"mit")||
            !strcmp(lic,"MIT")||!strcmp(lic,"bsd-2-clause")||
            !strcmp(lic,"BSD-2-Clause")||!strcmp(lic,"core");
+}
+/* Effective RAM for routing: kv8 entries have two ctx profiles
+ * (ctx_cap at ram_mib; double ctx at ram_mib+58 for Qwen3-class
+ * 59 KiB/tok int8 KV). Budget is MiB available to the model
+ * (total RAM - 96 MiB reserve by default), prep-router semantics:
+ * chat budget 512 -> Qwen3 ctx1024; budget 640 -> ctx2048. A
+ * 512 MiB-total machine (budget 416) still routes chat to 360M. */
+static int default_budget_mib(void);
+static u32 eff_ram_mib(const struct catalogue_entry*c,
+                       const struct pack_entry*e,int budget){
+    if(c&&c->kv_mode==1){
+        u32 hi=c->ram_mib+58;
+        return budget>=(int)hi?hi:c->ram_mib;
+    }
+    return e->ram_mib;
+}
+/* Display RAM (ai status / GUI Models): catalogue-effective at
+ * the default budget, so kv8 profiles show 465/523 not the stale
+ * store-dir 631 on existing images. */
+u32 pack_eff_ram_mib(const struct pack_entry*e){
+    return eff_ram_mib(catalogue_find(e->name),e,default_budget_mib());
 }
 static int rank_for(const struct catalogue_entry*c,const char*task){
     if(!strcmp(task,"chat")) return c->rank_chat;
@@ -253,19 +282,20 @@ static const char*route_internal(const char*task,int budget,int verbose){
         const struct catalogue_entry*c=catalogue_find(e->name);
         const char*verdict=NULL;
         int rank=c?rank_for(c,task):40;
+        u32 ram=eff_ram_mib(c,e,budget);
         if(!task_matches(e->task,task)) verdict="task mismatch";
         else if(!licence_ok(e->licence)) verdict="licence filtered";
         else if(c&&!c->runtime_ready) verdict=c->blocker;
-        else if((int)e->ram_mib>budget) verdict="over RAM budget";
+        else if((int)ram>budget) verdict="over RAM budget";
         else{
             verdict="candidate";
-            if(rank>best_rank||(rank==best_rank&&e->ram_mib<best_ram)){
-                best=e->name; best_rank=rank; best_ram=e->ram_mib;
+            if(rank>best_rank||(rank==best_rank&&ram<best_ram)){
+                best=e->name; best_rank=rank; best_ram=ram;
             }
         }
         if(verbose)
             kprintf("  %-24s installed ram %u MiB rank %d: %s\n",
-                    e->name,e->ram_mib,rank,verdict);
+                    e->name,ram,rank,verdict);
     }
     if(verbose){
         for(int i=0;i<CATALOGUE_COUNT;i++){
@@ -314,7 +344,10 @@ void pack_print_models(void){
             if(e->state!=1) continue;
             kprintf("  %-24s %-6s %-12s %u MiB disk, ~%u MiB RAM, "
                     "%s, rev %s\n",e->name,e->task,e->quant,
-                    e->bytes/1048576,e->ram_mib,e->licence,e->revision);
+                    e->bytes/1048576,
+                    eff_ram_mib(catalogue_find(e->name),e,
+                                default_budget_mib()),
+                    e->licence,e->revision);
         }
     }else{
         kprintf("installed packs: none (core image; build the AI image "
@@ -505,7 +538,12 @@ static struct pack_cache*cache_load(const struct pack_entry*e){
 static int choose_ctx(const struct pack_entry*e){
     u32 total=total_ram_mib();
     int ctx;
+    const struct catalogue_entry*c=catalogue_find(e->name);
     if(!strcmp(e->task,"embed")) ctx=96;
+    /* kv8 Qwen3: ctx2048 only when total RAM covers the 523 MiB
+     * profile + 96 reserve (736); else ctx1024 profile. Spawn ctx
+     * never exceeds what the router accounted for. */
+    else if(c&&c->kv_mode==1) ctx=total>=736?2048:(int)c->ctx_cap;
     else if(total>=448) ctx=1024;
     else if(total>=288) ctx=512;
     else ctx=256;
@@ -532,8 +570,14 @@ int pack_spawn_service(const char*name,int*is_embed_out){
          * bounds, capped by the 256 MiB demand window. Headroom
          * covers the tokenizer merge hash (Qwen 151k merges = 8 MiB)
          * + logits/scratch. Quota only: pages fault in as touched. */
+        const struct catalogue_entry*cat=catalogue_find(e->name);
         u32 kv_per_tok=32*1024;
-        if(e->params>600000000u) kv_per_tok=120*1024;   /* Qwen3 */
+        /* kv8 Qwen3 int8 KV is 59,136 B/tok; 64 KiB bound. At
+         * ctx2048 demand=152 MiB, inside the 256 MiB window
+         * (fp16 ctx2048 would cap out). Coder stays fp16: kv8
+         * was not A/B'd on qwen2. */
+        if(cat&&cat->kv_mode==1) kv_per_tok=64*1024;
+        else if(e->params>600000000u) kv_per_tok=120*1024; /* Qwen3 fp16 */
         else if(e->params>300000000u) kv_per_tok=48*1024; /* 360M/Coder */
         demand_cap=(u32)ctx*kv_per_tok+24u*1024*1024;
         if(demand_cap>USER_DEMAND_SIZE) demand_cap=USER_DEMAND_SIZE;
@@ -546,6 +590,8 @@ int pack_spawn_service(const char*name,int*is_embed_out){
     cfg->ctx_cap=(u32)ctx;
     cfg->demand_cap=demand_cap;
     strncpy(cfg->name,e->name,sizeof cfg->name-1);
+    { const struct catalogue_entry*cat=catalogue_find(e->name);
+      cfg->kv_mode=(cat&&cat->kv_mode==1&&!is_embed)?1:0; }
     struct cell_spawn opts;
     memset(&opts,0,sizeof opts);
     opts.preload=preload;

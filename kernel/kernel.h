@@ -248,6 +248,7 @@ void pack_store_init(void);                 /* read directory if present */
 int  pack_count(void);
 const struct pack_entry*pack_at(int i);
 const struct pack_entry*pack_find(const char*name);
+u32  pack_eff_ram_mib(const struct pack_entry*e); /* catalogue RAM (kv8 profiles) */
 u32  pack_store_free_mib(void);
 /* spawn llm/embed cell for an installed pack; frames cached RO shared.
  * Returns pid or -1. ctx_cap 0 = choose by RAM. */

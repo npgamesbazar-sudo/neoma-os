@@ -10,8 +10,12 @@ bundled) at three RAM profiles, real executed evidence:
     (attention biases), 135M-Q4 load + bench, approval/hash-gated
     ai pull, invalid-pack rejection, remove, grounded ask with
     bge citations.
-  768 MiB: router autoloads Qwen3 (QK-norm, empty think-block
-    prefix: no <think> in output) + bge, measured bench.
+  768 MiB: router autoloads Qwen3 kv8 ctx2048 (QK-norm, empty
+    think-block prefix: no <think> in output) + bge, measured bench,
+    eff RAM 523 displayed not stale store-dir 631.
+  640 MiB: budget 544 autoloads Qwen3 kv8 ctx1024 (ctx2048 spawn
+    needs total >=736), measured bench. 512-total (budget 416)
+    still routes 360M; chat budget 512 picks Qwen3 ram 465.
   256 MiB: router autoloads 135M imatrix Q4 + bge, measured bench.
 TCG generation on big packs is ~0.1 tok/s class: token counts
 small, timeouts generous, runtime many minutes by design. Each
@@ -134,6 +138,29 @@ def pack_first_tensor_offset(img, name):
     return lba, off
 
 
+def set_store_ram(img, name, ram):
+    """Rewrite a pack's store-directory ram_mib (entry offset 88).
+    KV8 regression: pre-1.7.1 AI images carry Qwen3 ram 631 on
+    disk; router/display must override via catalogue eff RAM
+    (465/523), so the suite forces the stale value back in."""
+    with open(img, "r+b") as fh:
+        fh.seek(16384 * 512 + 512)
+        dir_blob = bytearray(fh.read(32 * 148))
+        for i in range(32):
+            e = dir_blob[i * 148:(i + 1) * 148]
+            if e[:32].split(b"\0")[0].decode() == name:
+                struct.pack_into("<I", dir_blob, i * 148 + 88, ram)
+                fh.seek(16384 * 512 + 512)
+                fh.write(dir_blob)
+                h = 2166136261
+                for b in dir_blob:
+                    h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+                fh.seek(16384 * 512 + 12)  # header checksum field
+                fh.write(struct.pack("<I", h))
+                return
+    raise SystemExit(f"pack {name} not in directory")
+
+
 def flip_byte(img, offset):
     with open(img, "r+b") as fh:
         fh.seek(offset)
@@ -228,6 +255,7 @@ def main():
         return 1
     os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
     subprocess.run(["cp", "--sparse=always", SRC, IMG], check=True)
+    set_store_ram(IMG, "qwen3-0.6b-q4", 631)  # stale pre-kv8 store dir
 
     # tiny pull fixture served to the guest via slirp host alias
     fixture = (b"NOEMA-TEST-PACK" * 4096)
@@ -267,12 +295,32 @@ def main():
                                      "bge-small-en-v1.5", "whisper-tiny-en",
                                      "g2p-dict", "installed")),
               out[-400:])
+        check("kv8: ai models shows Qwen3 eff RAM 465 not stale 631",
+              bool(re.search(r"qwen3-0\.6b-q4.*~465 MiB RAM", out))
+              and "631" not in out, out[-600:])
         out = vm.capture("ai route chat 160", 60)
         check("router: 256-profile budget picks 135M-Q4",
               "-> smollm2-135m-q4" in out, out[-400:])
         out = vm.capture("ai route code 416", 60)
         check("router: 512-profile code picks Coder",
               "-> qwen2.5-coder-0.5b-q4" in out, out[-400:])
+        out = vm.capture("ai route chat 416", 60)
+        check("kv8: 512-total budget 416 still picks 360M not Qwen3",
+              "-> smollm2-360m-q4" in out
+              and "qwen3-0.6b-q4" in out
+              and "over RAM budget" in out, out[-600:])
+        out = vm.capture("ai route chat 512", 60)
+        check("kv8: chat budget 512 picks Qwen3 ram 465 candidate",
+              "-> qwen3-0.6b-q4" in out
+              and bool(re.search(r"qwen3-0\.6b-q4\s+installed ram 465 MiB"
+                                 r" rank \d+: candidate", out)),
+              out[-600:])
+        out = vm.capture("ai route chat 544", 60)
+        check("kv8: chat budget 544 picks Qwen3 ram 523 ctx2048 profile",
+              "-> qwen3-0.6b-q4" in out
+              and bool(re.search(r"qwen3-0\.6b-q4\s+installed ram 523 MiB"
+                                 r" rank \d+: candidate", out)),
+              out[-600:])
         out = vm.capture("ai route chat 672", 60)
         check("router: 768-profile chat picks Qwen3",
               "-> qwen3-0.6b-q4" in out, out[-400:])
@@ -391,6 +439,7 @@ def main():
     # ---- 768 MiB profile: Qwen3 chat + bge ----
     img768 = os.path.join(ROOT, "build", "test-ai-768.img")
     subprocess.run(["cp", "--sparse=always", SRC, img768], check=True)
+    set_store_ram(img768, "qwen3-0.6b-q4", 631)
     vm = VM(img768, 768)
     try:
         check("768: router autoloads Qwen3 chat",
@@ -398,23 +447,57 @@ def main():
               or vm.wait("router: chat -> pack 'qwen3-0.6b-q4'", 300))
         check("768: embed cell ready (bge)",
               vm.wait("[embed] service ready: model 'bge-small-en-v1.5'", 300))
-        check("768: llm ready (Qwen3 arch 4 flags 2, ctx 1024)",
+        check("768: llm ready (Qwen3 arch 4 flags 2, ctx 2048, kv8 KV)",
               vm.wait("[llm] service ready: model 'qwen3-0.6b-q4'", 1200)
-              and vm.wait("arch 4 packv2 flags 2", 10))
+              and vm.wait("ctx 2048", 10)
+              and vm.wait("arch 4 packv2 flags 2, kv8 KV", 10))
+        out = vm.capture("ai models", 60)
+        check("768: ai models shows Qwen3 eff RAM 523 not stale 631",
+              bool(re.search(r"qwen3-0\.6b-q4.*~523 MiB RAM", out))
+              and "631" not in out, out[-600:])
         out = vm.capture("ai bench 2", 1500)
         m = re.search(r"generated 2 tokens in [\d.]+ s \(([\d.]+) tok/s\)", out)
-        check("Qwen3 bench coherent, no think tokens, measured tok/s",
+        check("Qwen3 kv8 bench coherent, no think tokens, measured tok/s",
               bool(m) and float(m.group(1)) > 0
               and "operating" in out.lower()
               and "<think>" not in out, out[-500:])
         if m:
-            print(f"       Qwen3 in-OS generation: {m.group(1)} tok/s (QEMU TCG)")
+            print(f"       Qwen3 kv8 in-OS generation: {m.group(1)} tok/s (QEMU TCG)")
         out = vm.capture("ai route chat 416", 60)
         check("768: 512-profile budget still picks 360M (not Qwen3)",
               "-> smollm2-360m-q4" in out, out[-400:])
     finally:
         vm.kill()
         os.unlink(img768)
+
+    # ---- 640 MiB total: budget 544 -> Qwen3 kv8 ctx1024 spawn ----
+    # (ctx2048 spawn needs total >=736; 512-total above proves the
+    # other side of the semantics: budget 416 -> 360M.)
+    img640 = os.path.join(ROOT, "build", "test-ai-640.img")
+    subprocess.run(["cp", "--sparse=always", SRC, img640], check=True)
+    set_store_ram(img640, "qwen3-0.6b-q4", 631)
+    vm = VM(img640, 640)
+    try:
+        check("640: router autoloads Qwen3 chat (budget 544)",
+              b"router: chat -> pack 'qwen3-0.6b-q4'" in vm.buf
+              or vm.wait("router: chat -> pack 'qwen3-0.6b-q4'", 300))
+        check("640: embed cell ready (bge)",
+              vm.wait("[embed] service ready: model 'bge-small-en-v1.5'", 300))
+        check("640: llm ready (Qwen3 ctx 1024, kv8 KV, not ctx2048)",
+              vm.wait("[llm] service ready: model 'qwen3-0.6b-q4'", 1200)
+              and vm.wait("ctx 1024", 10)
+              and vm.wait("arch 4 packv2 flags 2, kv8 KV", 10))
+        out = vm.capture("ai bench 2", 1500)
+        m = re.search(r"generated 2 tokens in [\d.]+ s \(([\d.]+) tok/s\)", out)
+        check("640: Qwen3 kv8 bench coherent, measured tok/s",
+              bool(m) and float(m.group(1)) > 0
+              and "operating" in out.lower()
+              and "<think>" not in out, out[-500:])
+        if m:
+            print(f"       640 Qwen3 kv8 generation: {m.group(1)} tok/s (QEMU TCG)")
+    finally:
+        vm.kill()
+        os.unlink(img640)
 
     # ---- 256 MiB profile: 135M-Q4 chat + bge ----
     img256 = os.path.join(ROOT, "build", "test-ai-256.img")

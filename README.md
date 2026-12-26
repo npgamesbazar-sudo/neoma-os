@@ -52,7 +52,7 @@ model; ngo-nepali-asr catalogue entry is experimental/slow/
 not-bundled, v1.8 fine-tune path in docs/MODELS.md), VM file-audio
 WAV path (no mic/speaker hardware claimed), TCG speech is batch
 not realtime. Voice cloning is not shipped. It boots from a 16 MiB core disk
-image in QEMU (or the ~1.33 GiB full AI image, `make ai-image && make run-ai`; router picks per RAM profile: 256 MiB 135M-Q4, 512 MiB 360M/Coder, 768 MiB Qwen3, always + bge),
+image in QEMU (or the ~1.33 GiB full AI image, `make ai-image && make run-ai`; router picks per RAM profile: 256 MiB 135M-Q4, 512 MiB 360M/Coder, 640 MiB Qwen3 kv8 ctx1024, 768 MiB Qwen3 kv8 ctx2048, always + bge; Qwen3 needs total ≥561 MiB, 512-total still routes 360M),
 via BIOS or UEFI
 (`esp.img` FAT16 ESP with `BOOTX64.EFI`, kernel embedded), installs
 to a second disk from inside the OS (`install`), and applies
@@ -112,7 +112,7 @@ make ai-image   # noema-ai.img: core + ALL seven packs bundled (1296 MiB
 make run-ai     # AI image at 512 MiB RAM (360M chat + bge autoload)
 make run-ai-768 # AI image at 768 MiB (Qwen3 chat + bge autoload)
 make run-ai-256 # AI image at 256 MiB (135M imatrix Q4 + bge autoload)
-make test-ai    # AI suite at 512/768/256 MiB: router profiles, measured
+make test-ai    # AI suite at 512/768/640/256 MiB: router profiles, kv8, measured
                 # generation per model, bge search, corrupt-v2 rejection
                 # + restore, pull hash gate, quota, grounded ask
 make test-browser # v1.5 Real Web suite: local test site (CSS flex,
@@ -213,7 +213,7 @@ help                     # everything else
 | Networking | ✅ virtio-net legacy PCI driver (virtqueues, IRQ), protocol stack in isolated ring-3 service cell: Ethernet, ARP, IPv4 routing, ICMP, UDP, TCP client+server with retransmission, DHCP client, DNS resolver, HTTP/HTTPS clients; e1000 fallback device |
 | TLS + web | ✅ **v1.5 Real Web**: TLS 1.3 (ChaCha20-Poly1305/X25519) + TLS 1.2 (ECDHE P-256/X25519, AES-128/256-GCM, SHA-384 PRF) from scratch, SNI/ALPN, X.509 validation vs small root store, explicit pinning (never silent bypass); browser engine CSS flex/block/inline, PNG/JPEG/GIF, forms, partitioned cookies, tabs, approved hashed downloads, gzip/cache/keep-alive, QuickJS in ring-3 renderer cells, local-AI sidebar (cited), semantic history, validator-gated agent. Limits in docs/BROWSER.md (no YouTube/Gmail-class apps) |
 | Socket API | ✅ capability-gated (NET) create/bind/listen/accept/connect/send/recv/sendto/recvfrom/close + DNS for ring-3/WASM apps, per-owner limits, dead-owner reaping, audit |
-| Local AI service | ✅ **v1.6 Many Minds**: seven bundled packs (SmolLM2-135M Q8/Q4, SmolLM2-360M-Q4, Qwen2.5-Coder-0.5B-Q4 attn-bias, Qwen3-0.6B-Q4 QK-norm + empty think-block prefix, bge-small CLS + MiniLM mean embeddings; Apache-2.0/MIT, pinned + SHA-256 manifests, pack format v2) in ring-3 llm/embed cells, RO shared weight pages, demand-paged fp16 KV (ctx 256/512/1024 by RAM), deterministic router by task+RAM budget (256→135M-Q4, 512→360M/Coder, 768→Qwen3) with core fallback, RAM-pressure eviction + previous-service restore, approval-gated hash+structure-verified `ai pull` (fuzz-hardened pack parser: overflow-safe bounds, exact tensor shapes, tokenizer id-space validation; 2.5M-exec post-fix campaign clean), corrupt-pack CRC rejection, per-model-threshold semantic cited search, per-cell token quotas, `ai bench`; plan validator authoritative; core noema-mind remains offline fallback. Full AI image 1296 MiB sparse; bundling ≠ loading |
+| Local AI service | ✅ **v1.6 Many Minds**: seven bundled packs (SmolLM2-135M Q8/Q4, SmolLM2-360M-Q4, Qwen2.5-Coder-0.5B-Q4 attn-bias, Qwen3-0.6B-Q4 QK-norm + empty think-block prefix, bge-small CLS + MiniLM mean embeddings; Apache-2.0/MIT, pinned + SHA-256 manifests, pack format v2) in ring-3 llm/embed cells, RO shared weight pages, demand-paged KV (fp16; Qwen3 kv8 int8 since v1.7.1, ctx1024@640-total/ctx2048@768-total), deterministic router by task+RAM budget (256→135M-Q4, 512→360M/Coder, 640→Qwen3 kv8, 768→Qwen3 kv8 ctx2048; budget=total−96, Qwen3 needs total ≥561 MiB) with core fallback, RAM-pressure eviction + previous-service restore, approval-gated hash+structure-verified `ai pull` (fuzz-hardened pack parser: overflow-safe bounds, exact tensor shapes, tokenizer id-space validation; 2.5M-exec post-fix campaign clean), corrupt-pack CRC rejection, per-model-threshold semantic cited search, per-cell token quotas, `ai bench`; plan validator authoritative; core noema-mind remains offline fallback. Full AI image 1296 MiB sparse; bundling ≠ loading |
 | AI plans + memory | ✅ model proposes structured plan steps; deterministic validator executes read-only steps, holds sensitive steps for approval, rejects malformed plans; explicit remember/forget long-term memory objects |
 | WASM app runtime + SDK | ✅ interpreter in ring-3 cells, operand-stack type checking, call_indirect/tables, 256 KiB multi-page memory, fuel caps, input + IPC + AI + GUI + socket + HTTPS imports, 23 apps |
 | UEFI boot | ✅ BOOTX64.EFI loader (GOP framebuffer, memory-map handoff, long-mode→32-bit transition), FAT16 ESP image; unsigned loader, no Secure Boot claim |

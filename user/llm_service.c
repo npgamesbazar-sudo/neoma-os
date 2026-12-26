@@ -3,7 +3,10 @@
  * format v1+v2, v1.6 "Many Minds"). Qwen3 thinking is disabled by
  * the broker with an empty think-block assistant prefix (the soft
  * /no_think switch was measured ignored host-side). KV cache is
- * fp16 (halves resident KV vs float; catalogue RAM assumes it).
+ * fp16 by default; catalogue entries with kv_mode=1 (Qwen3) use
+ * int8 K+V with per-(layer,pos,kv-head) f32 scales (kv8, host-
+ * verified: needle exact at 971 tok, long-ctx PPL +2.37% vs fp16;
+ * prep runtime/KV8_NOTES.md). fp16 stays the fallback/A-B path.
  * in ring 3. Weights are read-only shared pages mapped by the kernel
  * at USER_SHARED_VA from the model store; KV cache, tokenizer merge
  * table and scratch live in the demand-paged region under a quota.
@@ -34,7 +37,10 @@ typedef struct {
     const Tensor*bq[128],*bk[128],*bv[128];      /* qwen2 biases */
     const Tensor*qnorm[128],*knorm[128];         /* qwen3 QK-norm */
     const Tensor*ffn_norm[128],*gate[128],*up[128],*down[128];
-    u16*kcache,*vcache;                          /* fp16 KV */
+    u16*kcache,*vcache;                          /* fp16 KV (kv_mode 0) */
+    i8*kcache8,*vcache8;                         /* int8 KV (kv_mode 1) */
+    float*kscale,*vscale;                        /* per layer,pos,kv-head */
+    int kv_mode;
     int think_id,endthink_id;                    /* qwen3, -1 else */
     int ctx_cap;
     float*rope_cos,*rope_sin,*scores,*kbuf,*vbuf;
@@ -237,7 +243,7 @@ static void rmsnorm(float*out,const float*x,const float*w,int n,float eps){
     float scale=1.0f/f_sqrt((float)(ss/n)+eps);
     for(int i=0;i<n;i++) out[i]=x[i]*scale*w[i];
 }
-static int model_init(int ctx_cap){
+static int model_init(int ctx_cap,int kv_mode){
     struct llm_state*s=S();
     Model*m=&s->m;
     const Pack*p=&s->pack;
@@ -319,8 +325,19 @@ static int model_init(int ctx_cap){
     }
     int kv_dim=p->kv_heads*p->head_dim;
     m->ctx_cap=ctx_cap;
-    m->kcache=bump((u64)p->n_layers*ctx_cap*kv_dim*2);
-    m->vcache=bump((u64)p->n_layers*ctx_cap*kv_dim*2);
+    m->kv_mode=kv_mode==1;
+    /* kv8 arena: layers*ctx*(2*kv_dim + 8*kv_heads) bytes vs fp16
+     * layers*ctx*4*kv_dim. Demand-paged: only touched positions
+     * fault in; row+scales for a position are written together. */
+    if(m->kv_mode){
+        m->kcache8=bump((u64)p->n_layers*ctx_cap*kv_dim);
+        m->vcache8=bump((u64)p->n_layers*ctx_cap*kv_dim);
+        m->kscale=bump((u64)p->n_layers*ctx_cap*p->kv_heads*4);
+        m->vscale=bump((u64)p->n_layers*ctx_cap*p->kv_heads*4);
+    }else{
+        m->kcache=bump((u64)p->n_layers*ctx_cap*kv_dim*2);
+        m->vcache=bump((u64)p->n_layers*ctx_cap*kv_dim*2);
+    }
     m->x=bump((u64)p->hidden*4); m->xb=bump((u64)p->hidden*4);
     m->q=bump((u64)p->n_heads*p->head_dim*4);
     m->att=bump((u64)p->n_heads*p->head_dim*4);
@@ -331,7 +348,9 @@ static int model_init(int ctx_cap){
     int half=p->head_dim/2;
     m->rope_cos=bump((u64)ctx_cap*half*4);
     m->rope_sin=bump((u64)ctx_cap*half*4);
-    if(!m->kcache||!m->vcache||!m->x||!m->xb||!m->q||!m->att||
+    if((m->kv_mode?(!m->kcache8||!m->vcache8||!m->kscale||!m->vscale)
+                   :(!m->kcache||!m->vcache))||
+       !m->x||!m->xb||!m->q||!m->att||
        !m->hb||!m->hb2||!m->logits||!m->scores||!m->kbuf||!m->vbuf||
        !m->rope_cos||!m->rope_sin)
         return -3;                  /* demand quota too small */
@@ -347,6 +366,23 @@ static int model_init(int ctx_cap){
         }
     }
     return 0;
+}
+/* kv8 write: symmetric per-head scale amax/127 over head_dim.
+ * No libm in the cell: round-half-away-from-zero replaces host
+ * lrintf (half-even); re-verified host-side in kv8-port tests. */
+static void kv8_store(i8*dst,float*scale_out,const float*src,int hd){
+    float amax=0;
+    for(int i=0;i<hd;i++){ float a=src[i]<0?-src[i]:src[i];
+                           if(a>amax) amax=a; }
+    float scale=amax>0?amax/127.0f:1.0f;
+    *scale_out=scale;
+    float inv=1.0f/scale;
+    for(int i=0;i<hd;i++){
+        float x=src[i]*inv;
+        int q=(int)(x+(x>=0?0.5f:-0.5f));
+        if(q>127) q=127; else if(q<-127) q=-127;
+        dst[i]=(i8)q;
+    }
 }
 static void forward(int token,int pos){
     Model*m=&S()->m;
@@ -397,11 +433,22 @@ static void forward(int token,int pos){
                 kh[i+hd/2]=a*sn+b*c;
             }
         }
-        u16*kc=m->kcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
-        u16*vc=m->vcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
-        for(int i=0;i<kv_dim;i++){
-            kc[i]=f32_to_f16(kbuf[i]);
-            vc[i]=f32_to_f16(vbuf[i]);
+        if(m->kv_mode){
+            size_t row=((size_t)l*m->ctx_cap+pos)*kv_dim;
+            size_t srow=((size_t)l*m->ctx_cap+pos)*p->kv_heads;
+            for(int h=0;h<p->kv_heads;h++){
+                kv8_store(m->kcache8+row+h*hd,&m->kscale[srow+h],
+                          kbuf+h*hd,hd);
+                kv8_store(m->vcache8+row+h*hd,&m->vscale[srow+h],
+                          vbuf+h*hd,hd);
+            }
+        }else{
+            u16*kc=m->kcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
+            u16*vc=m->vcache+((size_t)l*m->ctx_cap+pos)*kv_dim;
+            for(int i=0;i<kv_dim;i++){
+                kc[i]=f32_to_f16(kbuf[i]);
+                vc[i]=f32_to_f16(vbuf[i]);
+            }
         }
         float scale=1.0f/f_sqrt((float)hd);
         for(int h=0;h<p->n_heads;h++){
@@ -411,21 +458,37 @@ static void forward(int token,int pos){
             for(int i=0;i<hd;i++) outh[i]=0;
             float maxv=-1e30f;
             for(int t=0;t<=pos;t++){
-                const u16*kt=m->kcache+
-                    ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
                 float dot=0;
-                for(int i=0;i<hd;i++) dot+=qh[i]*f16_to_f32(kt[i]);
+                if(m->kv_mode){
+                    const i8*kt=m->kcache8+
+                        ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
+                    for(int i=0;i<hd;i++) dot+=qh[i]*(float)kt[i];
+                    dot*=m->kscale[((size_t)l*m->ctx_cap+t)*
+                                   p->kv_heads+kvh];
+                }else{
+                    const u16*kt=m->kcache+
+                        ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
+                    for(int i=0;i<hd;i++) dot+=qh[i]*f16_to_f32(kt[i]);
+                }
                 dot*=scale;
                 m->scores[t]=dot;
                 if(dot>maxv) maxv=dot;
             }
             float denom=0;
             for(int t=0;t<=pos;t++){
-                const u16*vt=m->vcache+
-                    ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
                 float w=f_exp(m->scores[t]-maxv);
                 denom+=w;
-                for(int i=0;i<hd;i++) outh[i]+=w*f16_to_f32(vt[i]);
+                if(m->kv_mode){
+                    const i8*vt=m->vcache8+
+                        ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
+                    float ws=w*m->vscale[((size_t)l*m->ctx_cap+t)*
+                                         p->kv_heads+kvh];
+                    for(int i=0;i<hd;i++) outh[i]+=ws*(float)vt[i];
+                }else{
+                    const u16*vt=m->vcache+
+                        ((size_t)l*m->ctx_cap+t)*kv_dim+kvh*hd;
+                    for(int i=0;i<hd;i++) outh[i]+=w*f16_to_f32(vt[i]);
+                }
             }
             for(int i=0;i<hd;i++) outh[i]/=denom;
         }
@@ -717,7 +780,7 @@ __attribute__((used)) static void cell_main(void){
     int ctx_cap=(int)cfg->ctx_cap;
     if(ctx_cap<64) ctx_cap=64;
     if(ctx_cap>s->pack.max_ctx) ctx_cap=s->pack.max_ctx;
-    if(!s->merge_hash||model_init(ctx_cap)!=0){
+    if(!s->merge_hash||model_init(ctx_cap,(int)cfg->kv_mode)!=0){
         print("[llm] model init failed (demand quota?)\n");
         exit(11);
     }
@@ -731,6 +794,7 @@ __attribute__((used)) static void cell_main(void){
     print(", arch "); print_int(s->pack.arch);
     print(" packv"); print_int(s->pack.version);
     print(" flags "); print_int(s->pack.flags);
+    print(s->m.kv_mode?", kv8 KV":", fp16 KV");
     print(", cell "); print_int(getpid());
     print(" (ring 3, RO shared weights, demand KV)\n");
     for(;;){
