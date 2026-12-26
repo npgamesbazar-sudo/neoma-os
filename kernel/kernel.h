@@ -360,7 +360,7 @@ void sched_reap(void);
 __attribute__((regparm(2))) u32 sched_switch(u32 cur_esp,int is_timer); /* eax,edx -> eax, see entry.S */
 
 /* ---------- objects.c: capability security + object store ---------- */
-enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_COUNT };
+enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_AGENT, PR_COUNT };
 #define RIGHT_READ  0x01
 #define RIGHT_WRITE 0x02
 #define RIGHT_EXEC  0x04

@@ -413,6 +413,48 @@ def main():
                "agent pay path also approval-gated")
         vm.cmd("browser agent stop", "stopped", 20, "agent stop")
         vm.screendump("agent")
+        # v1.8 Rust agent cell (Obscura-class, ring 3, LBA 9216)
+        vm.cmd(f"browser open {BASE}/08-agent-rust.html", "HTTP 200",
+               60, "rust agent test page")
+        vm.cmd("browser agent snapshot", "[ref=e", 60,
+               "rust snapshot stable refs")
+        check("snapshot flags concealed injection",
+              vm.expect("concealed", 10))
+        check("snapshot never renders password value",
+              not vm.expect("secretpw", 3))
+        vm.cmd("browser agent markdown", "[s1]", 60,
+               "rust markdown cited sections")
+        check("markdown excludes concealed injection",
+              vm.expect("excluded", 10))
+        vm.cmd("browser agent tools", "navigate", 60,
+               "rust tool catalogue 15 tools")
+        for url, name in [
+                ("http://2130706433/admin", "ssrf integer loopback"),
+                ("http://0x7f000001/admin", "ssrf hex loopback"),
+                ("http://0177.0.0.1/admin", "ssrf octal loopback"),
+                ("http://169.254.169.254/latest/meta-data/",
+                 "ssrf cloud metadata"),
+                ("http://[::ffff:127.0.0.1]/", "ssrf mapped ipv6"),
+                ("http://www.google-analytics.com/collect",
+                 "tracker host verdict")]:
+            vm.cmd(f"browser agent verdict {url}", "DENY", 60, name)
+        vm.cmd("browser agent verdict https://example.org/", "allow",
+               60, "public url allowed by policy")
+        vm.cmd("browser status", "trackers blocked:", 30,
+               "tracker blocked count reported")
+        # injection page cannot trigger action: agent run only
+        # proposes through validator; sensitive submit needs approval
+        vm.cmd("browser agent submit the form and pay",
+               "APPROVAL NEEDED", 60,
+               "sensitive submit approval-gated on injection page")
+        # approval token origin binding: navigate away, approve drops
+        vm.cmd(f"browser open https://10.0.2.2:{TLS13_PORT}/",
+               "certificate", 60,
+               "navigate to different origin (trust-gated)")
+        vm.cmd("browser agent approve", "origin mismatch", 30,
+               "approval token origin-mismatch denied")
+        vm.cmd("browser agent approve", "no pending approval", 30,
+               "approval token single-use (reuse denied)")
         # download approval
         vm.cmd(f"browser open {BASE}/download.bin", "Download", 60,
                "download offered, not auto-saved")

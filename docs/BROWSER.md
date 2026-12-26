@@ -1,4 +1,4 @@
-# Noema Browser — v1.5 "Real Web"
+# Noema Browser — v1.5 "Real Web" + v1.8 Rust agent cell
 
 A super powerful AI-powered web browser, built the Noema way: the AI
 runs **locally** (SmolLM2 + MiniLM from v1.4 Open Mind), page content
@@ -17,6 +17,10 @@ browser ai ask what does this page say about privacy?
 browser ai extract                      # tables -> object
 browser agent find the cheapest shoe and add it to cart
 browser agent approve                   # only after review
+browser agent snapshot                  # Rust accessibility snapshot [ref=eN]
+browser agent markdown                  # Rust cited markdown [sN]
+browser agent verdict <url>             # Rust SSRF/tracker policy verdict
+browser agent tools                     # 15-tool catalogue JSON
 browser history local AI privacy        # semantic/keyword history
 browser cookies                         # partitioned jar, inspectable
 browser diag                            # executed selftests
@@ -42,7 +46,7 @@ mode, bookmarks/history/downloads/skills as inspectable objects.
 | JavaScript | QuickJS 2026-06-04 (MIT) in per-tab ring-3 cell, hash-verified blob at LBA 12288, 24 MiB heap limit, fuel/interrupt, DOM subset (`getElementById`, `querySelector(All)`, `createElement`, `appendChild`, `textContent`, click/input listeners, `document.title/cookie`), timers, broker-mediated `fetch` (same-site or https, mixed-content blocked), console capture | No modules/imports, no Intl, no workers/WebSocket/WebGL/canvas, no layout APIs; `require/process/Noema/chrome` undefined; script cap ~48 KiB/page, fetch body via 1.5 KiB IPC |
 | AI sidebar | Summarize / ask-page with `[sN]` citations, key points, extract tables to object, compare @tabs, translate/explain via local model, saved Skills (objects) | Extractive-first by design: in-OS QEMU TCG generation is ~0.3 tok/s, so model answers use short context + token caps and only when a model is loaded; 135M local model quality trails cloud browsers — citations compensate |
 | Semantic history | MiniLM embeddings of visited pages + cosine search when embed service ready; keyword fallback labelled as such; private tabs never recorded | 32 entries, embeddings in RAM (history object persists URL/title) |
-| Agent | Deterministic planner (extract → compare → propose) + validator ported from the verified prep prototype: page-provenance denied, submit/pay/delete/login/send/download always approval, click-label reclassification ("Pay now"), secret fields user/vault only, dangerous schemes denied, cross-origin flagged, step/nav budgets, single-use approval tokens, hash-chained audit | Planner is rule-based (price/constraint extraction), not a general web agent; it never completes payment/login itself — approval executes only the exact reviewed click/submit |
+| Agent | **v1.8 Rust agent cell** (Obscura-class, `user/agent`, zero external crates): bounded panic-free HTML parser, accessibility snapshot `[ref=eN]` with concealed-text flagging, cited markdown `[sN]`, SSRF policy (integer/hex/octal loopback, mapped IPv6, cloud metadata denied), tracker suffix matcher, 15-tool catalogue; blob at LBA 9216 hash-verified, `PR_AGENT` = IPC only, arena in demand region. Deterministic planner (extract → compare → propose) + validator ported from the verified prep prototype: page-provenance denied, submit/pay/delete/login/send/download always approval, click-label reclassification ("Pay now"), secret fields user/vault only, dangerous schemes denied, cross-origin flagged, step/nav budgets, kernel-CSPRNG single-use approval tokens bound to action+origin (origin mismatch drops the action), agent navigation SSRF/tracker-denied by the Rust policy cell, hash-chained audit | Rust HTML parser is extraction-grade, not HTML5-complete (no foster parenting/adoption agency); tracker seed list is 23 domains (production needs signed maintained data); no V8/stealth/proxy/CAPTCHA by design; planner is rule-based (price/constraint extraction), not a general web agent; it never completes payment/login itself — approval executes only the exact reviewed click/submit |
 | Privacy | Local models only, tracker blocking, cookie partitioning, per-site permissions (`browser perms <site> js|cookies|agent|images on|off`), private tabs | No fingerprinting resistance beyond absent APIs; no DoH (system DNS) |
 
 **Not claimed:** YouTube/Gmail-class web apps. WebGL, media codecs,
@@ -60,9 +64,11 @@ kernel/browser.c — HTML/CSS/layout, images, forms, cookies, cache,
         ├─ net service cell (ring 3) via socket manager + TLS (kernel)
         ├─ renderer cell per tab (ring 3, PR_RENDERER = IPC only)
         │    QuickJS + DOM shim; fetch/cookies/ops broker-mediated
+        ├─ agent cell (ring 3, PR_AGENT = IPC only) — Rust snapshot/
+        │    markdown/policy; kernel validator stays authoritative
         └─ AI cells (ring 3) — SmolLM2 chat, MiniLM embeddings
 objects: history, bookmarks, cookies, downloads, skills, extracts
-disk: renderer blob LBA 12288 (SHA-256 verified), downloads LBA 14336
+disk: agent blob LBA 9216, renderer blob LBA 12288 (both SHA-256 verified), downloads LBA 14336
 ```
 
 Security invariants: renderer/AI never hold ambient authority;

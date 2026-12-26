@@ -41,6 +41,7 @@ USER_BINS   = $(USER_PROGS:%=build/%.ubin)
 #   LBA 1169..2320 signed-update backup slot (576 KiB, = kernel cap)
 #   LBA 2321..8191 core .noem model store
 #   LBA 8192..    object-store persistence region (payload < LBA 8306)
+#   LBA 9216..10239 v1.8 Rust agent cell (512 KiB, hash-verified)
 #   LBA 10240..12287  v1.7 voice cell (1 MiB, hash-verified)
 #   LBA 12288..14335  v1.5 QuickJS renderer cell (1 MiB, hash-verified)
 #   LBA 14336..16383  v1.5 approved-download region (1 MiB)
@@ -74,8 +75,17 @@ build/renderer.ubin: tools/build_renderer.sh user/renderer.c $(wildcard user/shi
 build/renderer_hash.h: build/renderer.ubin tools/gen_renderer_hash.py | build
 	python3 tools/gen_renderer_hash.py build/renderer.ubin $@
 
+# v1.8 Rust agent cell (Obscura-class): disk extent LBA 9216,
+# hash-verified, IPC-only. Empty blob when cargo unavailable.
+build/agent.ubin: tools/build_agent.sh user/agent_service.c $(wildcard user/agent/crates/*/src/*.rs) $(wildcard user/agent/crates/*/Cargo.toml) user/agent/Cargo.toml | build
+	sh tools/build_agent.sh
+	@test $$(stat -c%s $@) -le 524288 || { echo "agent exceeds 512 KiB disk region"; exit 1; }
 
-build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscall.h kernel/tls.h build/renderer_hash.h | build
+build/agent_hash.h: build/agent.ubin tools/gen_agent_hash.py | build
+	python3 tools/gen_agent_hash.py build/agent.ubin $@
+
+
+build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscall.h kernel/tls.h build/renderer_hash.h build/agent_hash.h | build
 	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -Ibuild -c $< -o $@
 
 # Kernel/user/WASM code compiles -Os by default (CFLAGS/USER_CFLAGS
@@ -216,11 +226,15 @@ build/update_pubkey.h: tools/gen_update_key.py | build
 build/update.o: kernel/update.c kernel/kernel.h kernel/tls.h build/update_pubkey.h | build
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 
-noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin build/voice_service.ubin models/*.noem
+noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin build/voice_service.ubin build/agent.ubin models/*.noem
 	dd if=/dev/zero of=$@ bs=512 count=$(IMAGE_SECTORS) status=none
 	dd if=build/stage1.bin of=$@ bs=512 seek=0 conv=notrunc status=none
 	dd if=build/stage2.bin of=$@ bs=512 seek=1 conv=notrunc status=none
 	dd if=build/kernel.bin of=$@ bs=512 seek=17 conv=notrunc status=none
+	@if [ -s build/agent.ubin ]; then \
+		dd if=build/agent.ubin of=$@ bs=512 seek=9216 conv=notrunc status=none; \
+		echo "agent cell written at LBA 9216"; \
+	fi
 	dd if=build/voice_service.ubin of=$@ bs=512 seek=10240 conv=notrunc status=none
 	@echo "voice cell written at LBA 10240"
 	@if [ -s build/renderer.ubin ]; then \

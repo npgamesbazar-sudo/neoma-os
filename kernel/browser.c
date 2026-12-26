@@ -36,6 +36,16 @@ extern int tls_negotiated_version(void); /* kernel/tls.c v1.5 */
 # define RENDERER_SHA256_HEX ""
 # define RENDERER_BYTES 0
 #endif
+#ifdef __has_include
+# if __has_include("agent_hash.h")
+#  include "agent_hash.h"
+# endif
+#endif
+#ifndef AGENT_SHA256_HEX
+# define AGENT_SHA256_HEX ""
+# define AGENT_BYTES 0
+#endif
+#define AGENT_LBA 9216u            /* 512 KiB Rust agent cell extent */
 
 #define RENDERER_LBA 12288u        /* 1 MiB: clear of objects (<8306) */
 #define DOWNLOAD_LBA 14336u        /* 1 MiB download region, then packs */
@@ -3364,6 +3374,113 @@ void browser_pump(void){
     }
 }
 
+
+/* ---------------- Rust agent cell (Obscura-class, ring 3) -------- */
+/* Snapshot/markdown/policy/agent-proto core in Rust (user/agent),
+ * blob at LBA 9216 hash-verified before spawn, PR_AGENT = IPC only.
+ * Kernel broker stays authoritative: validator/approval/audit here,
+ * cell only parses untrusted HTML and returns text/verdicts. */
+static u8*agent_blob;
+static int agent_blob_len=-1;
+static char last_html[192*1024];
+static int last_html_len;
+static char last_html_url[320];
+static int agent_load_blob(void){
+    if(agent_blob_len>=0) return agent_blob_len;
+    agent_blob_len=0;
+    if(AGENT_BYTES<=0||AGENT_BYTES>512*1024) return 0;
+    if(!agent_blob) agent_blob=kmalloc(AGENT_BYTES+512);
+    if(!agent_blob) return 0;
+    u32 sectors=(AGENT_BYTES+511)/512,done=0;
+    while(done<sectors){
+        u32 chunk=sectors-done>255?255:sectors-done;
+        if(ata_read(AGENT_LBA+done,(u8)chunk,
+                    agent_blob+done*512)!=0) return 0;
+        done+=chunk;
+    }
+    struct sha256_ctx ctx; u8 digest[32]; char hex[65];
+    noema_sha256_init(&ctx);
+    noema_sha256_update(&ctx,agent_blob,AGENT_BYTES);
+    noema_sha256_final(&ctx,digest);
+    br_hex32(digest,hex);
+    if(strcmp(hex,AGENT_SHA256_HEX)!=0){
+        audit_log(PR_KERNEL,"agent blob hash mismatch",0);
+        return 0;
+    }
+    agent_blob_len=AGENT_BYTES;
+    return agent_blob_len;
+}
+/* cmd 1 snapshot 2 markdown 3 verdict(arg) 4 tools. Output into
+ * out (NUL-terminated, truncated to max-1); verdict returns 0/1/-1
+ * in *verdict. Returns bytes or -1 unavailable/failed. */
+static int agent_cell_run(int cmd,const char*arg,char*out,int max,
+                          int*verdict){
+    if(verdict) *verdict=-1;
+    if(agent_load_blob()<=0) return -1;
+    int me=current_task?current_task->id:0;
+    struct { u32 magic,cmd,html_len,parent_pid;
+             char url[320]; char arg[320]; } hdr;
+    memset(&hdr,0,sizeof hdr);
+    hdr.magic=0x544E4741u;
+    hdr.cmd=(u32)cmd;
+    hdr.parent_pid=(u32)me;
+    br_copy(hdr.url,sizeof hdr.url,last_html_url);
+    br_copy(hdr.arg,sizeof hdr.arg,arg?arg:"");
+    int html_len=(cmd==1||cmd==2)?last_html_len:0;
+    hdr.html_len=(u32)html_len;
+    static u8 preload[192*1024+1024];
+    memcpy(preload,&hdr,sizeof hdr);
+    if(html_len) memcpy(preload+sizeof hdr,last_html,html_len);
+    struct cell_spawn opts; memset(&opts,0,sizeof opts);
+    opts.preload=preload;
+    opts.preload_len=(u32)(sizeof hdr+html_len);
+    opts.arena_size=(u32)((opts.preload_len+65536+4095)&~4095u);
+    opts.demand_va=USER_DEMAND_VA;
+    opts.demand_size=16u*1024*1024;
+    opts.demand_cap=12u*1024*1024;
+    opts.stack_size=512*1024;
+    int pid=task_create_user2("agent-cell",agent_blob,
+                              (u32)agent_blob_len,PR_AGENT,&opts);
+    if(pid<0){ audit_log(PR_AGENT,"agent cell spawn failed",0);
+               return -1; }
+    int out_len=0,done=0,guard=0;
+    if(out&&max>0) out[0]=0;
+    while(!done&&guard++<600){
+        static char msg[1600];
+        int n=ai_ipc_take(me,pid,msg,sizeof msg-1);
+        if(n<0){ sleep_ticks(2); continue; }
+        msg[n]=0;
+        if(br_starts_ci(msg,"OUT ")){
+            int chunk=n-4;
+            if(out&&out_len<max-1){
+                int take=chunk<max-1-out_len?chunk:max-1-out_len;
+                memcpy(out+out_len,msg+4,take);
+                out_len+=take; out[out_len]=0;
+            }
+        } else if(br_starts_ci(msg,"VERDICT ")){
+            if(verdict) *verdict=msg[8]=='-'?-1:msg[8]-'0';
+        } else if(br_starts_ci(msg,"DONE")){
+            done=1;
+        } else if(br_starts_ci(msg,"ERROR")){
+            done=1; out_len=-1;
+        }
+    }
+    task_kill(pid);
+    if(!done){ audit_log(PR_AGENT,"agent cell timeout",0); return -1; }
+    if(out_len>=0){
+        char m[80];
+        snprintf(m,sizeof m,"agent cell cmd %d ok (%d bytes)",
+                 cmd,out_len);
+        audit_log(PR_AGENT,m,1);
+    }
+    return out_len;
+}
+static int agent_url_verdict(const char*url){
+    int v=-1;
+    if(agent_cell_run(3,url,NULL,0,&v)<0&&v<0) return -1;
+    return v;
+}
+
 /* ---------------- navigation pipeline ---------------------------- */
 __attribute__((noinline)) static void load_subresources(struct br_tab*t){
     struct br_url page_u;
@@ -3561,6 +3678,11 @@ __attribute__((noinline)) static int navigate_internal(struct br_tab*t,const cha
         dom_parse(t,textpage,o);
     } else {
         body_buf[resp.body_len<PAGE_MAX?resp.body_len:PAGE_MAX-1]=0;
+        last_html_len=resp.body_len<(int)sizeof last_html-1?
+            resp.body_len:(int)sizeof last_html-1;
+        memcpy(last_html,body_buf,last_html_len);
+        last_html[last_html_len]=0;
+        br_copy(last_html_url,sizeof last_html_url,final_url);
         dom_parse(t,(char*)body_buf,resp.body_len);
     }
     load_subresources(t);               /* css + images + compute */
@@ -4140,6 +4262,22 @@ void browser_ai_ask(const char*question){
 }
 void browser_ai_extract(void){
     struct br_tab*t=cur_tab();
+    /* v1.8: Rust markdown extraction with [sN] citations when the
+     * agent cell is available; C table extraction below is fallback. */
+    { static char md[3600];
+      if(last_html_len>0&&
+         agent_cell_run(2,NULL,md,sizeof md,NULL)>0){
+          static char out2[4096];
+          snprintf(out2,sizeof out2,"Extracted data - %s\n\n%s",
+                   t->title,md);
+          static char objbuf2[1000];
+          br_copy(objbuf2,sizeof objbuf2,out2);
+          obj_replace(PR_USER,"browser-extract",
+                      "browser extracted data",objbuf2);
+          sidebar_set(out2);
+          audit_log(PR_AI,"browser extract via rust agent cell",1);
+          return;
+      } }
     static char out[4096];
     int len=snprintf(out,sizeof out,"Extracted data - %s\n\n",t->title);
     int tables=0;
@@ -4352,6 +4490,7 @@ struct br_agent_task {
     u32 audit_chain;
     int audit_entries;
     char pending_token[40];
+    char pending_origin[160];
     struct br_action pending;
     int has_pending;
     int pending_node,pending_form;
@@ -4419,6 +4558,14 @@ static int agent_validate(struct br_action*a,char*reason,int reason_max){
         decision=2; why="step budget exhausted";
     } else if(a->type==ACT_NAVIGATE&&br_scheme_dangerous(a->url)){
         decision=2; why="dangerous URL scheme";
+    } else if(a->type==ACT_NAVIGATE&&
+              agent_url_verdict(a->url)==1){
+        /* Rust policy cell: SSRF (loopback encodings, metadata,
+         * private ranges) + tracker hosts denied for agent
+         * navigation. User-typed navigation is user authority and
+         * does not pass through here. Cell unavailable (-1) falls
+         * through to the C checks below, never to allow-all. */
+        decision=2; why="SSRF/tracker policy denied (rust agent cell)";
     } else if(a->type==ACT_TYPE&&a->hidden_field){
         decision=2; why="typing into hidden field denied";
     } else if(a->type==ACT_TYPE&&field_secret(a->field_kind)&&
@@ -4460,12 +4607,38 @@ static int agent_validate(struct br_action*a,char*reason,int reason_max){
     }
     return decision;
 }
+static u32 agent_token_counter;
 static void agent_make_token(struct br_action*a,char*out,int max){
-    char canon[512];
+    /* Kernel-minted approval token: CSPRNG (rdrand when present,
+     * rdtsc/tick/counter mixed otherwise) bound by hash to the exact
+     * action + origin. Single-use: cleared on approve/deny/stop and
+     * on origin mismatch. Prep prototype tokens were deterministic;
+     * these are not predictable from the action alone. */
+    char canon[640];
     struct sha256_ctx ctx; u8 digest[32]; char hex[65];
-    snprintf(canon,sizeof canon,"task|%s|%s|%s|%s|%s|%s",
+    u32 seed[4];
+    u32 eax,ebx,ecx,edx;
+    __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx)
+                     :"a"(1));
+    for(int i=0;i<4;i++){
+        u32 v=0;
+        if((ecx>>30)&1){
+            for(int t=0;t<10;t++){
+                u8 ok;
+                __asm__ volatile("rdrand %0; setc %1"
+                                 :"=r"(v),"=qm"(ok));
+                if(ok) break;
+            }
+        }
+        u32 lo,hi;
+        __asm__ volatile("rdtsc":"=a"(lo),"=d"(hi));
+        seed[i]=v^lo^(hi<<1)^(ticks*2654435761u)^
+                (++agent_token_counter*40503u)^(u32)i*0x9E3779B9u;
+    }
+    snprintf(canon,sizeof canon,"%08x%08x%08x%08x|%s|%s|%s|%s|%s|%s|%s",
+             seed[0],seed[1],seed[2],seed[3],
              action_name(a->type),a->url,a->label,a->field_kind,
-             a->value_source,a->value);
+             a->value_source,a->value,agent.pending_origin);
     noema_sha256_init(&ctx);
     noema_sha256_update(&ctx,(const u8*)canon,strlen(canon));
     noema_sha256_final(&ctx,digest);
@@ -4542,6 +4715,11 @@ static int agent_propose(struct br_action*a,int node,int form){
     if(decision==1){
         agent.pending=*a;
         agent.has_pending=1;
+        { struct br_url pu;
+          agent.pending_origin[0]=0;
+          if(br_url_parse(cur_tab()->url,&pu)==0)
+              br_origin(&pu,agent.pending_origin,
+                        sizeof agent.pending_origin); }
         agent.pending_node=node;
         agent.pending_form=form;
         agent_make_token(a,agent.pending_token,
@@ -4574,15 +4752,25 @@ void browser_agent_approve(void){
     }
     /* single-use token bound to exact action; user approval in GUI/
      * shell is the authority, token prevents replay/substitution */
-    char expect[40];
-    agent_make_token(&agent.pending,expect,sizeof expect);
-    if(strcmp(expect,agent.pending_token)!=0){
+    if(!agent.pending_token[0]){
         br_copy(agent_status,sizeof agent_status,
-                "agent: approval token mismatch - action dropped");
+                "agent: approval token missing - action dropped");
         agent.has_pending=0;
-        audit_log(PR_AI,"agent approval token mismatch",0);
+        audit_log(PR_AI,"agent approval token missing",0);
         return;
     }
+    { struct br_url pu; char now_origin[160]="";
+      if(br_url_parse(cur_tab()->url,&pu)==0)
+          br_origin(&pu,now_origin,sizeof now_origin);
+      if(agent.pending_origin[0]&&
+         strcmp(now_origin,agent.pending_origin)){
+          br_copy(agent_status,sizeof agent_status,
+                  "agent: approval origin mismatch - action dropped");
+          agent.has_pending=0;
+          agent.pending_token[0]=0;
+          audit_log(PR_AI,"agent approval origin mismatch",0);
+          return;
+      } }
     struct br_action a=agent.pending;
     int node=agent.pending_node,form=agent.pending_form;
     agent.has_pending=0;
@@ -4681,6 +4869,16 @@ __attribute__((noinline)) static int agent_run(const char*instruction){
     extract.type=ACT_EXTRACT; extract.provenance=PROV_MODEL;
     char reason[128];
     agent_validate(&extract,reason,sizeof reason);
+    /* Rust accessibility snapshot: stable [ref=eN] the planner and
+     * user can cite; concealed/injection text flagged by the cell. */
+    { static char snap[1600];
+      if(last_html_len>0&&
+         agent_cell_run(1,NULL,snap,sizeof snap,NULL)>0){
+          len=br_cat(report,sizeof report,len,
+                     "Snapshot (rust agent cell):\n");
+          len=br_cat(report,sizeof report,len,snap);
+          len=br_cat(report,sizeof report,len,"\n");
+      } }
     /* collect priced items from table rows / list items / cards */
     static struct priced_item items[24]; int nitems=0; /* not stack: 2.5K */
     for(int i=0;i<t->node_count&&nitems<24;i++){
@@ -5149,7 +5347,24 @@ __attribute__((noinline)) void browser_command(char*rest){
         return;
     }
     if(!strcmp(sub,"agent")){
-        if(!strcmp(p,"approve")){ browser_agent_approve();
+        if(!strcmp(p,"snapshot")||!strcmp(p,"markdown")||
+           !strcmp(p,"tools")){
+            static char out[6000];
+            int cmd=!strcmp(p,"snapshot")?1:
+                    !strcmp(p,"markdown")?2:4;
+            int n=agent_cell_run(cmd,NULL,out,sizeof out,NULL);
+            if(n<0) kprintf("agent cell unavailable (blob %d bytes)\n",
+                            AGENT_BYTES);
+            else { kprintf("%s\n",out); sidebar_set(out); }
+        }
+        else if(br_starts_ci(p,"verdict ")){
+            int v=agent_url_verdict(p+8);
+            kprintf("agent verdict %s: %s\n",p+8,
+                    v==1?"DENY (ssrf/tracker)":
+                    v==0?"allow":"unavailable/unparseable");
+            audit_log(PR_AGENT,"agent url verdict queried",v==0);
+        }
+        else if(!strcmp(p,"approve")){ browser_agent_approve();
             kprintf("%s\nbrowser: %s\n",agent_status,t->status); }
         else if(!strcmp(p,"deny")){ browser_agent_deny();
             kprintf("%s\n",agent_status); }

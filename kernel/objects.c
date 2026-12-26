@@ -14,7 +14,7 @@
 #include "kernel.h"
 
 /* ---------------- principals & capabilities ---------------- */
-static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox","net-service","renderer"};
+static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox","net-service","renderer","agent-cell"};
 const char *principal_name(int p){
     return (p>=0&&p<PR_COUNT)?pr_names[p]:"?";
 }
@@ -35,6 +35,7 @@ void caps_init(void){
     cap_rights[PR_APP]=RIGHT_READ;
     cap_rights[PR_NET]=RIGHT_NET|RIGHT_IPC;
     cap_rights[PR_RENDERER]=RIGHT_IPC; /* JS renderer cells: IPC to broker only */
+    cap_rights[PR_AGENT]=RIGHT_IPC;    /* Rust agent cell: IPC to broker only */
 }
 static void purge_expired(int p){
     for(int i=0;i<RIGHT_BITS;i++){

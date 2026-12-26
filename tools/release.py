@@ -12,7 +12,8 @@ import tarfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP_DIRS = {"build", "__pycache__", ".git", "checkpoints", "packs",
              "target", "testdata"}  # cargo artifacts + ai-services fixtures
-SKIP_FILES = {"update_key.pem", "noema-ai.img"}
+SKIP_FILES = {"update_key.pem", "noema-ai.img",
+              "RELEASE-MANIFEST.sha256"}  # regenerated below; self-hash impossible
 # no weights, no private keys/certs (test suites regenerate ephemeral
 # throwaway TLS certs on demand)
 SKIP_SUFFIXES = (".noempack", ".gguf", ".safetensors", ".pem", ".key",

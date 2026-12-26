@@ -125,7 +125,7 @@ u32 syscall_entry(u32 esp){
             /* app IPC cap 128; kernel-spawned service cells (net,
              * ai/llm/embed) return socket data / embedding vectors
              * in larger internal messages. Apps stay capped. */
-            if(c>128&&principal!=PR_NET&&principal!=PR_AI&&principal!=PR_RENDERER){
+            if(c>128&&principal!=PR_NET&&principal!=PR_AI&&principal!=PR_RENDERER&&principal!=PR_AGENT){
                 result=-7; break;
             }
             if(c>IPC_MAX_MSG){ result=-7; break; }
