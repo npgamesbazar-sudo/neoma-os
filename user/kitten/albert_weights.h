@@ -1,0 +1,27 @@
+/* generated weight offsets (float index) */
+#define W_WORD_EMB 0 /* 22784 floats */
+#define W_POS_EMB 22784 /* 65536 floats */
+#define W_TOK_EMB 88320 /* 256 floats */
+#define W_EMB_LN_W 88576 /* 128 floats */
+#define W_EMB_LN_B 88704 /* 128 floats */
+#define W_MAP_W 88832 /* 98304 floats */
+#define W_MAP_B 187136 /* 768 floats */
+#define W_Q_W 187904 /* 589824 floats */
+#define W_Q_B 777728 /* 768 floats */
+#define W_K_W 778496 /* 589824 floats */
+#define W_K_B 1368320 /* 768 floats */
+#define W_V_W 1369088 /* 589824 floats */
+#define W_V_B 1958912 /* 768 floats */
+#define W_DENSE_W 1959680 /* 589824 floats */
+#define W_DENSE_B 2549504 /* 768 floats */
+#define W_ATTN_LN_W 2550272 /* 768 floats */
+#define W_ATTN_LN_B 2551040 /* 768 floats */
+#define W_FFN_W 2551808 /* 1572864 floats */
+#define W_FFN_B 4124672 /* 2048 floats */
+#define W_FFN_OUT_W 4126720 /* 1572864 floats */
+#define W_FFN_OUT_B 5699584 /* 768 floats */
+#define W_FULL_LN_W 5700352 /* 768 floats */
+#define W_FULL_LN_B 5701120 /* 768 floats */
+#define W_PROJ_W 5701888 /* 98304 floats */
+#define W_PROJ_B 5800192 /* 128 floats */
+#define W_TOTAL_FLOATS 5800320

@@ -3,7 +3,12 @@
  *   whisper-tiny-en -> English ASR (user/whisper.h, MIT weights pack
  *                      mapped RO shared at USER_SHARED_VA)
  *   g2p-dict        -> English formant TTS (user/tts.h + user/g2p.h,
- *                      CMUdict-derived dictionary blob RO shared)
+ *                      CMUdict-derived dictionary blob RO shared;
+ *                      always-available fallback, no model pack)
+ *   kitten-nano     -> KittenTTS nano native TTS (user/kitten/,
+ *                      own C StyleTTS2-class runtime, no ONNX;
+ *                      single SHA-256-section-verified pack RO
+ *                      shared, chunked synth, 8 voices, speed)
  * The cell holds only the ai-agent principal (READ+EXEC+IPC): no
  * objects, no network, no kernel memory. Microphone gating, sensor
  * indicator and audit live in kernel voice_cmd.c (sensor_start
@@ -17,7 +22,9 @@
  *         (kernel waits for "ACK <req> <seq>" every 4 chunks),
  *         "AUDEND <req>" -> "TXT <req> <utf8>"... "END <req> <ticks>"
  *         or "ERR <req> <code>"
- *   TTS:  "SAY <req> <text>" -> "PCM <req> <seq> <pcm16...>"...
+ *   TTS:  "SAY <req> <text>" (formant) or
+ *         "SAY <req> <voice> <speed_milli> <text>" (kitten)
+ *         -> "PCM <req> <seq> <pcm16...>"...
  *         "END <req> <samples> <rate> <ticks>" or "ERR <req> <code>".
  *         "STOP <req>" during synthesis aborts (barge-in); END then
  *         reports samples actually sent.
@@ -27,6 +34,7 @@
 #include "whisper.h"
 #include "g2p.h"
 #include "tts.h"
+#include "kitten/kitten.h"
 
 #define VOICE_MAX_SAMPLES (30*16000)
 #define VOICE_ARENA_OFF 0x1000u
@@ -34,7 +42,10 @@
 /* All mutable state in the arena: code pages are read-only. */
 struct voice_state {
     char name[32];
-    int mode; /* 1=asr 2=tts */
+    int mode; /* 1=asr 2=formant tts 3=kitten tts */
+    struct kitten_state kitten;
+    unsigned char *arena_base; unsigned arena_cap, arena_used;
+    void *arena_root;
     Whisper *whisper;
     const unsigned char *dict;
     unsigned dict_len;
@@ -98,6 +109,34 @@ static void send_err(int req,int code){
     send_retry(v_peer,msg,pos);
 }
 
+/* Kitten runtime hooks: STOP poll (mid-chunk barge-in) + arena
+ * allocator for the int8 prepared-weight cache (x86_64 VNNI path;
+ * i686 cell compiles it out and runs fp32). */
+int kitten_stop_poll(void){
+    if(v_stop) return 1;
+    /* drain queued spawn PINGs so STOP behind them is seen */
+    for(int i=0;i<8;i++){
+        char msg[64];
+        int m=svc_recv(msg,sizeof msg-1,0);
+        if(m<=0) break;
+        msg[m]=0;
+        if(v_starts(msg,"STOP")){ v_stop=1; break; }
+    }
+    return v_stop;
+}
+void *kitten_arena_alloc(size_t n){
+    struct voice_state *vs=VS();
+    unsigned off=(vs->arena_used+15u)&~15u;
+    if(off+n>vs->arena_cap) return NULL;
+    vs->arena_used=off+(unsigned)n;
+    return vs->arena_base+off;
+}
+void *kitten_arena_root(size_t n){
+    struct voice_state *vs=VS();
+    if(!vs->arena_root) vs->arena_root=kitten_arena_alloc(n);
+    return vs->arena_root;
+}
+
 /* ---- TTS output streaming ---- */
 static int tts_cb(void *ctx,const short *pcm,int n){
     (void)ctx;
@@ -130,6 +169,28 @@ static void handle_say(int sender,char *msg){
     int req=v_parse_int(&p);
     while(*p==' ') p++;
     v_peer=sender; v_req=req; v_stop=0; v_pcm_seq=0; v_pcm_sent=0;
+    if(v_mode==3){
+        /* SAY <req> <voice> <speed_milli> <text> */
+        char voice[32]; int vi=0;
+        while(*p&&*p!=' '&&vi<31) voice[vi++]=*p++;
+        voice[vi]=0;
+        int speed_milli=v_parse_int(&p);
+        while(*p==' ') p++;
+        if(speed_milli<=0) speed_milli=1000;
+        int t0=ticks();
+        int rc=kitten_speak(&VS()->kitten,voice,speed_milli/1000.0f,
+                            p,tts_cb,0);
+        if(rc!=0&&rc!=-2){ send_err(req,rc); return; }
+        if(rc==-2) v_stop=1;
+        char out[96]; int pos=0;
+        append_str(out,&pos,"END "); append_int(out,&pos,req);
+        out[pos++]=' '; append_int(out,&pos,(int)v_pcm_sent);
+        out[pos++]=' '; append_int(out,&pos,16000);
+        out[pos++]=' '; append_int(out,&pos,ticks()-t0);
+        out[pos++]=' '; append_int(out,&pos,v_stop?1:0);
+        send_retry(sender,out,pos);
+        return;
+    }
     if(v_mode!=2){ send_err(req,-20); return; }
     int t0=ticks();
     int rc=tts_speak_ex(p,v_dict,v_dict_len,tts_cb,0,&VS()->stop,
@@ -273,12 +334,34 @@ __attribute__((used)) static void cell_main(void){
             print("[voice] g2p dictionary rejected - not started\n");
             exit(10);
         }
+    }else if(!strcmp(v_name,"kitten-nano")){
+        v_mode=3;
+        unsigned need=kitten_demand_needed();
+        if(need>cfg->demand_cap){
+            print("[voice] kitten arena exceeds quota\n"); exit(11);
+        }
+        int rc=kitten_init(&VS()->kitten,pack,cfg->pack_len,
+                           (void*)USER_DEMAND_VA,cfg->demand_cap);
+        if(rc!=0){
+            print("[voice] kitten pack rejected code ");
+            print_int(rc); print(" - service not started\n");
+            exit(10);
+        }
+        print("[voice] kitten cpu vnni=");
+        print_int(kitten_cpu_vnni());
+        print(" ssse3="); print_int(kitten_cpu_ssse3());
+        print("\n");
+        VS()->arena_base=(unsigned char*)(USER_DEMAND_VA+need);
+        VS()->arena_cap=cfg->demand_cap-need;
+        VS()->arena_used=0;
     }else{
         print("[voice] unknown voice pack '"); print(v_name);
         print("'\n"); exit(12);
     }
     print("[voice] service ready: "); print(v_name);
-    print(v_mode==1?" (asr en, ring 3)\n":" (tts en formant, ring 3)\n");
+    print(v_mode==1?" (asr en, ring 3)\n":
+          v_mode==3?" (tts en kitten-nano native, ring 3)\n":
+                    " (tts en formant, ring 3)\n");
     for(;;){
         char *msg=VS()->msg;
         int n=svc_recv(msg,1599,1000);
