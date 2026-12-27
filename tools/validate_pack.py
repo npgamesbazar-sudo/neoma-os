@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Validate a .noempack's structure before install (ai pull pre-check).
 
-Python mirror of the loader validation in user/packrt.h (ring-3
-cells) and tools/host_runtime/{llm,embed}_host.c, fuzz-hardened in
-v1.6 "Many Minds" (pre-fix loaders crashed on mutated packs: u64
-offset+length wraparound, unchecked tokenizer offsets/id spaces,
-tensor dims/length unchecked vs config), plus embedded manifest
-UTF-8/JSON parsing which the C loaders ignore. The kernel runs the
-same structural checks (cell caps below, no manifest JSON parse, no
-CRC - the cell verifies CRCs at load) in the `ai pull` install path
-after SHA-256 verification and before the pack enters the store:
+Python mirror of the loader validation in runtime/llm_host.c /
+runtime/embed_host.c (fuzz-hardened, see fuzz/README.md), plus embedded
+manifest UTF-8/JSON parsing which the C loaders ignore. Use after
+download + SHA-256 check, before writing a pack into the model store:
 a hash proves provenance, this proves the parser can survive it.
 
 Usage: validate_pack.py [--crc] PACK...
@@ -17,14 +12,14 @@ Exit 0 iff every pack is valid. --crc also verifies tensor CRC32s.
 """
 import binascii
 import json
+import mmap
+import os
 import math
 import struct
 import sys
 
-# Cell caps (user/packrt.h): tighter than the host prototype limits
-# where fixed ring-3 state arrays demand it.
-MAX = dict(layers=128, hidden=8192, ffn=65536, heads=256, head_dim=256,
-           vocab=262144, ctx=131072, tensors=320, merges=1048576,
+MAX = dict(layers=128, hidden=16384, ffn=65536, heads=256, head_dim=512,
+           vocab=1048576, ctx=131072, tensors=2048, merges=1048576,
            token_len=1024)
 
 
@@ -42,8 +37,17 @@ def overlap(a_off, a_len, b_off, b_len):
 
 
 def validate(path, check_crc=False):
-    d = open(path, "rb").read()
-    n = len(d)
+    # mmap, not read(): converters self-validate packs up to ~1 GB and
+    # must not need the whole pack in RAM.
+    n = os.path.getsize(path)
+    if n < 128:
+        raise Bad("bad magic / too small")
+    with open(path, "rb") as f:
+        d = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    return _validate(d, n, check_crc)
+
+
+def _validate(d, n, check_crc=False):
     if n < 128 or d[:8] != b"NOEMPACK":
         raise Bad("bad magic / too small")
     (version, hdr_size, arch, layers, hidden, ffn, heads, kv, head_dim,
@@ -95,6 +99,8 @@ def validate(path, check_crc=False):
             or overlap(dir_off, dir_len, man_off, man_len)
             or overlap(tok_off, tok_len, man_off, man_len)):
         raise Bad("section bounds/overlap")
+    if man_len > (16 << 20):
+        raise Bad("manifest too large")
     if man_len:
         try:
             json.loads(d[man_off:man_off + man_len].decode("utf-8"))

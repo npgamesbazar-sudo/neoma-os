@@ -13,7 +13,11 @@
  * validator/approval path as typed intentions). Speech out only
  * on explicit user action; `voice stop`/GUI stop = barge-in.
  * Nepali speech is NOT shipped (no permissive profile-fitting
- * model; see docs/MODELS.md v1.8 path). Voice cloning not shipped. */
+ * model; see docs/MODELS.md v1.8 path). Voice cloning not shipped.
+ * v1.8.1: Kitten nano native TTS (kitten-nano pack, user/kitten/)
+ * is the default speak engine when installed (router rank 60);
+ * formant+g2p-dict remains the pack-absent fallback. Same cell,
+ * same ai-agent principal, no new rights. */
 #include "kernel.h"
 #include "syscall.h"
 #include "tls.h"
@@ -85,6 +89,17 @@ static int wait_msg(int pid,char *buf,u32 max,u32 timeout_ticks){
         if((i32)(ticks-deadline)>=0) return -1;
         sleep_ticks(2);
     }
+}
+/* Enqueue with retry: spawn PINGs can fill the cell's 8-deep IPC
+ * queue, and a silently dropped SAY/AUD hangs the command until
+ * its deadline. Bounded by cell death. */
+static int enqueue_retry(int pid,const char *msg,u32 len){
+    while(ipc_enqueue(pid,my_pid(),msg,len)!=0){
+        if(tasks[pid].state==TASK_DEAD||
+           tasks[pid].state==TASK_UNUSED) return -1;
+        sleep_ticks(2);
+    }
+    return 0;
 }
 static int voice_spawn(const char *pack,u32 demand_cap){
     if(!pack_find(pack)){
@@ -209,7 +224,7 @@ static int voice_listen(void){
     audit_log(PR_AI,"voice listen started",1);
     char msg[1600];
     int mlen=snprintf(msg,sizeof msg,"AUD 1 %u",n);
-    ipc_enqueue(pid,my_pid(),msg,(u32)mlen);
+    if(enqueue_retry(pid,msg,(u32)mlen)!=0){ voice_kill(pid); kfree(pcm); sensor_stop(RIGHT_MIC); return -1; }
     char buf[1600];
     int rc=wait_msg(pid,buf,sizeof buf,100*120);
     if(rc<0||strncmp(buf,"RDY",3)){
@@ -243,7 +258,7 @@ static int voice_listen(void){
     }
     kfree(pcm);
     if(aborted){ voice_kill(pid); sensor_stop(RIGHT_MIC); return -1; }
-    ipc_enqueue(pid,my_pid(),"AUDEND 1",8);
+    enqueue_retry(pid,"AUDEND 1",8);
     pending_transcript[0]=0;
     u32 tlen=0; int done=0, silence=0, err=0;
     u32 deadline=ticks+100*1800; /* TCG ASR is batch, not realtime */
@@ -303,28 +318,43 @@ static int wav_write_header(u32 samples){
     u8 sec[512]; memset(sec,0,sizeof sec); memcpy(sec,h,44);
     return ata_write(AUDIO_LBA,1,sec);
 }
-static int voice_speak(const char *text){
+static int voice_speak_ex(const char *text,const char *voice,
+                          int speed_milli,int force_formant,
+                          int stop_after_ms){
     if(!text||!*text){ kprintf("usage: voice speak <text>\n"); return -1; }
-    int pid=voice_spawn("g2p-dict",16u*1024*1024);
+    int kitten=!force_formant&&pack_find("kitten-nano")!=NULL;
+    const char *engine=kitten?"kitten-nano":"g2p-dict";
+    int pid=voice_spawn(engine,kitten?128u*1024*1024:16u*1024*1024);
     if(pid<0) return -1;
     audit_log(PR_USER,"voice speak requested",1);
+    kprintf("[voice] speak engine=%s voice=%s speed=%d\n",engine,
+            kitten?voice:"formant",speed_milli);
     voice_stop_flag=0;
     char msg[1600];
-    int mlen=snprintf(msg,sizeof msg,"SAY 1 %s",text);
+    int mlen=kitten?
+        snprintf(msg,sizeof msg,"SAY 1 %s %d %s",voice,speed_milli,text):
+        snprintf(msg,sizeof msg,"SAY 1 %s",text);
     if(mlen>1599) mlen=1599;
-    ipc_enqueue(pid,my_pid(),msg,(u32)mlen);
+    if(enqueue_retry(pid,msg,(u32)mlen)!=0){ voice_kill(pid); return -1; }
     /* Buffer PCM in RAM (ata_write per sector is too slow to drain
      * the 8-deep IPC queue live), bulk-write WAV after END. */
     u8 *pcmbuf=kmalloc(AUDIO_MAX_BYTES);
     if(!pcmbuf){ voice_kill(pid); return -1; }
     u32 samples=0;
-    int done=0, err=0, stopped=0, stop_sent=0;
-    u32 deadline=ticks+100*600;
+    int done=0, err=0, stopped=0, stop_sent=0, synth_ticks=0;
+    /* TCG fp32 kitten synth is batch, not realtime: long deadline */
+    u32 deadline=ticks+100*(kitten?1800:600);
+    u32 stop_at=stop_after_ms>0?ticks+(u32)stop_after_ms/10:0;
     char buf[1600];
     while(!done&&(i32)(ticks-deadline)<0){
+        if(stop_at&&(i32)(ticks-stop_at)>=0) voice_stop_flag=1;
         if(voice_stop_flag&&!stop_sent){
-            ipc_enqueue(pid,my_pid(),"STOP 1",6);
-            stop_sent=1; stopped=1;
+            /* retry until queued: spawn PINGs can fill the cell
+             * IPC queue (8 deep) and a dropped STOP would hang
+             * barge-in until synth completes */
+            if(ipc_enqueue(pid,my_pid(),"STOP 1",6)==0){
+                stop_sent=1; stopped=1;
+            }
         }
         int r=wait_msg(pid,buf,sizeof buf,100*30);
         if(r==-2) break;
@@ -341,13 +371,28 @@ static int voice_speak(const char *text){
             }
         }else if(!strncmp(buf,"END 1 ",6)){
             if(stop_sent) stopped=1;
+            /* END 1 <samples> <rate> <ticks> <stopped> */
+            const char *p=buf+6; int f[4]={0,0,0,0};
+            for(int i=0;i<4;i++){ while(*p==' ')p++;
+                while(*p>='0'&&*p<='9') f[i]=f[i]*10+(*p++-'0'); }
+            synth_ticks=f[2]; if(f[3]) stopped=1;
             done=1;
         }else if(!strncmp(buf,"ERR ",4)){ err=1; done=1; }
     }
     voice_kill(pid);
+    if(!err&&done&&stopped&&!samples){
+        /* barge-in before first chunk streamed: honest stopped
+         * outcome, not a synthesis failure */
+        kprintf("[voice] spoke 0 samples (stopped before first "
+                "chunk)\n");
+        audit_log(PR_USER,"voice speak stopped",1);
+        kfree(pcmbuf);
+        return 0;
+    }
     if(err||!done||!samples){
         kprintf("[voice] synthesis failed (%s)\n",
-                err?"cell error":done?"no audio":"timeout/death");
+                err?"cell error (unknown voice?)":done?"no audio":
+                "timeout/death");
         audit_log(PR_USER,"voice speak failed",0);
         kfree(pcmbuf);
         return -1;
@@ -364,9 +409,10 @@ static int voice_speak(const char *text){
     }
     kfree(pcmbuf);
     wav_write_header(samples);
-    kprintf("[voice] spoke %u samples (%u.%us @16kHz%s) -> WAV at "
-            "LBA %u (%u bytes)\n",samples,samples/16000,
-            (samples%16000)*10/16000,stopped?", stopped":"",
+    kprintf("[voice] spoke %u samples (%u.%us @16kHz%s, synth "
+            "%u.%02us) -> WAV at LBA %u (%u bytes)\n",samples,
+            samples/16000,(samples%16000)*10/16000,
+            stopped?", stopped":"",synth_ticks/100,synth_ticks%100,
             AUDIO_LBA,44+samples*2);
     if(obj_find("voice-output"))
         obj_delete(PR_USER,"voice-output");
@@ -387,7 +433,8 @@ static void voice_task_listen(void *arg){
     (void)arg; voice_listen(); voice_busy=0;
 }
 static void voice_task_speak(void *arg){
-    (void)arg; voice_speak(voice_speak_buf); voice_busy=0;
+    (void)arg; voice_speak_ex(voice_speak_buf,"Bella",1000,0,0);
+    voice_busy=0;
 }
 void voice_gui_listen(void){
     if(voice_busy){ kprintf("[voice] already running\n"); return; }
@@ -403,7 +450,8 @@ void voice_gui_speak(const char *text){
     voice_speak_buf[sizeof voice_speak_buf-1]=0;
     voice_busy=1;
     if(task_create("voice-speak",voice_task_speak,NULL,PR_USER)<0){
-        voice_busy=0; voice_speak(voice_speak_buf);
+        voice_busy=0;
+        voice_speak_ex(voice_speak_buf,"Bella",1000,0,0);
     }
 }
 
@@ -422,8 +470,11 @@ void voice_command(char *rest){
     if(!sub||!strcmp(sub,"status")){
         const struct pack_entry *a=pack_find("whisper-tiny-en");
         const struct pack_entry *t=pack_find("g2p-dict");
-        kprintf("voice: asr whisper-tiny-en %s | tts formant+g2p %s\n",
+        const struct pack_entry *k=pack_find("kitten-nano");
+        kprintf("voice: asr whisper-tiny-en %s | tts kitten-nano %s"
+                " | tts formant+g2p %s\n",
                 a?"installed":"not installed",
+                k?"installed":"not installed",
                 t?"installed":"not installed");
         kprintf("  mic grant=%s session=%s (default-deny; "
                 "indicator in top bar)\n",
@@ -436,7 +487,26 @@ void voice_command(char *rest){
         return;
     }
     if(!strcmp(sub,"listen")){ voice_listen(); return; }
-    if(!strcmp(sub,"speak")){ voice_speak(p); return; }
+    if(!strcmp(sub,"speak")){
+        /* voice speak [--voice NAME] [--speed MILLI] [--formant]
+         *             [--stop-after-ms N] <text> */
+        const char *voice="Bella";
+        int speed=1000, formant=0, stop_ms=0;
+        for(;;){
+            while(*p==' ') p++;
+            if(!strncmp(p,"--voice ",8)){ p+=8; voice=next_tok2(&p); }
+            else if(!strncmp(p,"--speed ",8)){
+                p+=8; speed=atoi(next_tok2(&p));
+            }else if(!strncmp(p,"--formant",9)){ p+=9; formant=1; }
+            else if(!strncmp(p,"--stop-after-ms ",16)){
+                p+=16; stop_ms=atoi(next_tok2(&p));
+            }else break;
+            if(!voice) voice="Bella";
+        }
+        while(*p==' ') p++;
+        voice_speak_ex(p,voice,speed,formant,stop_ms);
+        return;
+    }
     if(!strcmp(sub,"stop")){
         voice_stop_request();
         if(voice_cell_pid>=0)
@@ -470,6 +540,7 @@ void voice_command(char *rest){
         }else kprintf("usage: voice mic grant [secs]|revoke\n");
         return;
     }
-    kprintf("usage: voice status|listen|speak <text>|stop|confirm|"
+    kprintf("usage: voice status|listen|speak [--voice NAME] "
+            "[--speed MILLI] [--formant] <text>|stop|confirm|"
             "mic grant [secs]|mic revoke\n");
 }

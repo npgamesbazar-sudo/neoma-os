@@ -189,9 +189,18 @@ static const struct catalogue_entry catalogue[]={
   "cmudict-pruned (own G2P + formant synth, docs/VOICE_TTS.md)",
   "cmudict-pruned",
   "d36386394360b767e8476de8c9c08e43055ce4ca5bd405b519f1898a2f8be94e",0,0},
+ /* v1.8.1 Kitten native: own C StyleTTS2-class runtime in the
+  * voice cell (user/kitten/), no ONNX. Rank 60 > formant 40, so
+  * the speak router picks kitten when installed; formant stays
+  * the pack-absent fallback. RAM 128 = 18 MiB pack frames +
+  * ~110 MiB demand (fp32 weights + bounded chunk scratch). */
+ {"kitten-nano","speak","apache-2.0","int8/fp16",17926716,18,128,60,0,0,1,NULL,
+  "https://huggingface.co/KittenML/kitten-tts-nano-0.8",
+  "nano-0.8-nkit1",
+  "150e373f0afaad8c3a0cdfbfb621a4df678c8246686ae5ec23a3bc52cb0d7274",0,0},
  {"kokoro-82m","speak","apache-2.0","-",0,88,143,50,0,0,0,
-  "gated: no ONNX runtime yet; v1.7 ships formant TTS (g2p-dict), "
-  "KittenTTS-micro catalogued in models/kitten-tts-micro.pack.json",
+  "gated: quality target, native port queued; v1.8.1 ships "
+  "Kitten nano native (kitten-nano) + formant fallback (g2p-dict)",
   "https://huggingface.co/hexgrad/Kokoro-82M",
   "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL,0,0},
  {"ngo-nepali-asr-v2-q4","transcribe","mit","q4_k",0,452,900,0,0,0,0,

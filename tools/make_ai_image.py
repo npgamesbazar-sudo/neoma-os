@@ -5,7 +5,7 @@ Packs are NOT in git (weights are large; licences Apache-2.0/MIT
 with NOTICE in docs/MODELS.md). v1.6 "Many Minds" + v1.7 voice packs: the default is
 ONE full sparse AI image bundling every pack (135M Q8/Q4, MiniLM,
 360M, Qwen2.5-Coder, Qwen3-0.6B, bge-small, whisper-tiny-en,
-g2p-dict; ~1.28 GiB of packs) —
+g2p-dict, kitten-nano; ~1.30 GiB of packs) —
 Sush's decision 2026-12-25. Bundling is not loading: the in-OS
 router RAM budgets govern what actually loads per profile, and
 `ai pull` remains for future optional models. This builder takes
@@ -19,7 +19,7 @@ copy of noema.img. A hash mismatch aborts the build.
 Regenerate packs from pinned sources with tools/convert_pack.py /
 tools/gguf_to_pack.py (see docs/MODELS.md for exact provenance).
 Usage: make_ai_image.py [core.img] [out.img] [pack ...]
-Default packs: all nine (full image). Pass pack names to build a
+Default packs: all ten (full image). Pass pack names to build a
 subset image instead.
 """
 import hashlib
@@ -69,6 +69,10 @@ PACKS = {
     "g2p-dict": ("models/g2p-dict.pack.json",
                  "g2p.dict.bin",
                  "speak", "dict", 0, 0, 8),
+    # v1.8.1 Kitten nano native TTS (single NKIT1 blob).
+    "kitten-nano": ("models/kitten-nano.pack.json",
+                    "kitten-nano.noemvoice",
+                    "speak", "int8/fp16", 15000000, 0, 128),
 }
 
 

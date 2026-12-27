@@ -133,17 +133,30 @@ build/llm_service.ubin build/embed_service.ubin: build/%.ubin: user/%.c user/pac
 	@test $$(stat -c%s $@) -le 262144 || { echo "user program $* exceeds 256 KiB code pages"; exit 1; }
 	@echo "user cell $*: $$(stat -c%s $@) bytes (SSE pack service)"
 
-# Voice cell (v1.7): Whisper ASR + formant TTS/G2P, SSE float,
-# blob on disk extent LBA 10240 hash-verified (kernel slot full).
-build/voice_service.ubin: user/voice_service.c user/whisper.h user/tts.h user/g2p.h user/packrt.h user/libnoema.h kernel/syscall.h user/user.ld | build
+# Voice cell (v1.7 ASR/formant + v1.8.1 Kitten native TTS):
+# SSE float, blob on disk extent LBA 10240 hash-verified (kernel
+# slot full). Kitten modules (user/kitten/) compile freestanding
+# with their own shim headers; no malloc/OpenMP, arena state.
+KITTEN_SRCS = user/kitten/kitten.c user/kitten/albert.c \
+              user/kitten/textenc.c user/kitten/predictor.c \
+              user/kitten/f0n.c user/kitten/decoder.c \
+              user/kitten/generator.c user/kitten/gen_int8.c \
+              user/kitten/g2p_port.c
+KITTEN_OBJS = $(KITTEN_SRCS:user/kitten/%.c=build/kitten_%.u.o)
+build/kitten_%.u.o: user/kitten/%.c user/kitten/kitten.h | build
+	$(CC) -m32 -march=pentium4 -O2 -ffast-math -std=gnu17 -Wall -Wextra -ffreestanding \
+	      -fno-pie -fno-stack-protector -fno-builtin -fno-math-errno \
+	      -msse -msse2 -mfpmath=sse -nostdinc \
+	      -Iuser/kitten/shim -Iuser/kitten -c $< -o $@
+build/voice_service.ubin: user/voice_service.c user/whisper.h user/tts.h user/g2p.h user/packrt.h user/libnoema.h user/kitten/kitten.h kernel/syscall.h user/user.ld $(KITTEN_OBJS) | build
 	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding \
 	      -fno-pie -fno-stack-protector -fno-builtin -fno-math-errno \
 	      -msse -msse2 -mfpmath=sse -nostdinc -Ikernel -Iuser \
 	      -c $< -o build/voice_service.u.o
-	$(LD) $(LDFLAGS) -T user/user.ld build/voice_service.u.o -o build/voice_service.u.elf
+	$(LD) $(LDFLAGS) -T user/user.ld build/voice_service.u.o $(KITTEN_OBJS) -o build/voice_service.u.elf
 	$(OBJCOPY) -O binary build/voice_service.u.elf $@
 	@test $$(stat -c%s $@) -le 262144 || { echo "voice_service exceeds 256 KiB code pages"; exit 1; }
-	@echo "user cell voice_service: $$(stat -c%s $@) bytes (SSE voice)"
+	@echo "user cell voice_service: $$(stat -c%s $@) bytes (SSE voice+kitten)"
 
 build/voice_hash.h: build/voice_service.ubin tools/gen_voice_hash.py | build
 	python3 tools/gen_voice_hash.py build/voice_service.ubin $@

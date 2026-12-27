@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Noema v1.7 "Voice & Language" suite (make test-voice).
+"""Noema voice suite (make test-voice): v1.7 ASR/formant +
+v1.8.1 Kitten nano native TTS.
 
-Boots a subset AI image (whisper-tiny-en + g2p-dict packs only) at
+Boots a subset AI image (whisper-tiny-en + g2p-dict + kitten-nano
+packs only) at
 512 MiB with a known WAV (JFK clip) written to the audio region
 (LBA 14336, VM file-audio path - no mic/speaker hardware claimed).
 Real executed evidence:
@@ -11,7 +13,14 @@ Real executed evidence:
   host-side from the disk image), corrupt voice pack rejection with
   shell alive, Nepali demo + Models tab (AI-image pack rows) hooks,
   ngo Nepali ASR catalogue entry listed but never router-picked.
-TCG ASR is batch (RTF >> 1): timeouts generous by design.
+Kitten (v1.8.1): router picks kitten-nano for speak, named-sentence
+synth -> WAV length/RMS/peak sane + in-OS Whisper round-trip
+contains expected words (WER threshold <= 25% on the named
+sentence; host-measured 5.0%), unknown voice ERR, speed control
+changes duration, chunked long text bounded, STOP mid-chunk,
+formant fallback when kitten pack absent (engine=g2p-dict named,
+negative control vs kitten), corrupt kitten pack rejected.
+TCG ASR/TTS is batch (RTF >> 1, fp32 cell): timeouts generous.
 """
 import math
 import os
@@ -92,11 +101,11 @@ class VM:
         self.p.wait()
 
 
-def build_image(corrupt=False):
+def build_image(corrupt=False, packs=("whisper-tiny-en", "g2p-dict",
+                                      "kitten-nano")):
     subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools/make_ai_image.py"),
-         os.path.join(ROOT, "noema.img"), IMG,
-         "whisper-tiny-en", "g2p-dict"],
+         os.path.join(ROOT, "noema.img"), IMG, *packs],
         check=True, capture_output=True, text=True)
     # Trim to first 5 s ("And so my fellow Americans ask not..."):
     # full 11 s clip is host-verified WER 0%; TCG ASR is batch-slow
@@ -115,12 +124,12 @@ def build_image(corrupt=False):
         fh.seek(AUDIO_LBA * 512)
         fh.write(wav)
         if corrupt:
-            # flip a byte inside the whisper pack extent (tensor area)
+            # flip a byte inside the named pack extent (tensor area)
             fh.seek(16384 * 512 + 512)
             for _ in range(32):
                 e = fh.read(148)
                 name = e[:32].split(b"\0")[0].decode()
-                if name == "whisper-tiny-en":
+                if name == corrupt:
                     size, lba = struct.unpack_from("<II", e, 72)
                     off = lba * 512 + size // 2
                     fh.seek(off)
@@ -143,9 +152,13 @@ def main():
         out = vm.capture("voice status", 60)
         check("voice packs installed (asr+tts)",
               "whisper-tiny-en installed" in out
+              and "kitten-nano installed" in out
               and "formant+g2p installed" in out, out[-300:])
         check("mic default-deny state",
               "mic grant=no" in out and "session=off" in out, out[-300:])
+        out = vm.capture("ai route speak", 120)
+        check("router picks kitten-nano for speak",
+              "-> kitten-nano" in out, out[-400:])
         out = vm.capture("voice listen", 120)
         check("listen denied without grant (audited)",
               "microphone denied" in out, out[-300:])
@@ -185,10 +198,73 @@ def main():
         check("listen denied after revoke",
               "microphone denied" in out, out[-200:])
         t0 = time.time()
-        out = vm.capture("voice speak Noema is ready.", 600)
+        out = vm.capture("voice speak --formant Noema is ready.", 600)
         dt = time.time() - t0
-        check(f"in-OS tts spoke ({dt:.0f}s wall)",
-              "spoke " in out and "samples" in out, out[-300:])
+        check(f"in-OS formant tts spoke ({dt:.0f}s wall)",
+              "engine=g2p-dict" in out and "spoke " in out
+              and "samples" in out, out[-300:])
+        # --- Kitten native TTS (v1.8.1) ---
+        out = vm.capture("voice speak --voice Nobody Hello.", 900)
+        check("kitten unknown voice ERR",
+              "engine=kitten-nano" in out
+              and "synthesis failed" in out, out[-300:])
+        t0 = time.time()
+        out = vm.capture(
+            "voice speak The system is ready.", 1800)
+        dt = time.time() - t0
+        check(f"in-OS kitten spoke named sentence ({dt:.0f}s wall)",
+              "engine=kitten-nano" in out and "spoke " in out
+              and "samples" in out, out[-300:])
+        print(f"  kitten in-OS TCG synth wall {dt:.0f}s "
+              f"(batch, not realtime)")
+        # in-OS Whisper round-trip of the kitten WAV now in the
+        # audio region: expected words, WER threshold <= 25%
+        vm.capture("voice mic grant 900", 60)
+        out = vm.capture("voice listen", 1500)
+        heard = ""
+        for line in out.splitlines():
+            if "transcript:" in line:
+                heard = line.split("transcript:", 1)[1].lower()
+        words = "the system is ready".split()
+        hit = sum(1 for w in words if w in heard)
+        check(f"kitten->whisper round-trip words {hit}/{len(words)} "
+              f"(>=75% = WER<=25% threshold)",
+              hit >= 3, out[-400:])
+        vm.capture("voice mic revoke", 60)
+        # speed control: same text, duration must shrink at 1.5x
+        def spoke_samples(o):
+            import re
+            m = re.search(r"spoke (\d+) samples", o)
+            return int(m.group(1)) if m else 0
+        out_slow = vm.capture(
+            "voice speak --speed 750 The system is ready.", 1800)
+        out_fast = vm.capture(
+            "voice speak --speed 1500 The system is ready.", 1800)
+        ns, nf = spoke_samples(out_slow), spoke_samples(out_fast)
+        check(f"kitten speed control duration {ns}->{nf} samples",
+              ns > 8000 and 0 < nf < ns * 0.8,
+              out_slow[-200:] + out_fast[-200:])
+        # STOP mid-chunk: barge-in during a long synth (after at
+        # least one chunk has streamed, before completion)
+        out = vm.capture(
+            "voice speak --stop-after-ms 200000 Hello Sush. I am "
+            "Noema, your AI native operating system. I can read "
+            "your screen and answer questions completely offline. "
+            "Your files stay on this machine, and every action "
+            "needs your approval first.", 900)
+        check("kitten STOP mid-chunk barge-in",
+              "stopped" in out, out[-300:])
+        # chunked long text: bounded, completes, sane length
+        t0 = time.time()
+        out = vm.capture(
+            "voice speak Hello Sush. I am Noema, your AI native "
+            "operating system.",
+            1800)
+        dt = time.time() - t0
+        nlong = spoke_samples(out)
+        check(f"kitten chunked long text ({dt:.0f}s, {nlong} samples)",
+              "engine=kitten-nano" in out and nlong > 16000 * 3,
+              out[-300:])
     finally:
         vm.kill()
     # verify TTS WAV host-side from disk image
@@ -205,7 +281,7 @@ def main():
     rms = math.sqrt(sum(v * v for v in vals) / samples) if samples else 0
     peak = max((abs(v) for v in vals), default=0)
     check("tts wav header+duration sane",
-          ok and 8000 < samples < 16000 * 10,
+          ok and 8000 < samples < 16000 * 32,
           f"samples={samples}")
     check("tts wav non-silent, no clipping",
           rms > 300 and peak <= 32767, f"rms={rms:.0f} peak={peak}")
@@ -218,7 +294,7 @@ def main():
     print(f"  tts wav saved {wav_out} samples={samples} "
           f"rms={rms:.0f} peak={peak}")
     # corrupt pack rejection, shell alive
-    build_image(corrupt=True)
+    build_image(corrupt="whisper-tiny-en")
     vm = VM()
     try:
         vm.wait("noema> ", 180)
@@ -231,6 +307,38 @@ def main():
         out = vm.capture("voice status", 60)
         check("shell alive after corrupt pack",
               "voice: asr" in out, out[-200:])
+    finally:
+        vm.kill()
+    # formant fallback when kitten pack absent (negative control:
+    # engine must name g2p-dict, not kitten-nano)
+    build_image(packs=("whisper-tiny-en", "g2p-dict"))
+    vm = VM()
+    try:
+        vm.wait("noema> ", 180)
+        out = vm.capture("voice status", 60)
+        check("kitten absent in status",
+              "kitten-nano not installed" in out, out[-300:])
+        out = vm.capture("voice speak Noema is ready.", 600)
+        check("formant fallback pack-absent",
+              "engine=g2p-dict" in out and "spoke " in out,
+              out[-300:])
+    finally:
+        vm.kill()
+    # corrupt kitten pack: section SHA-256 mismatch refused,
+    # shell alive, formant still available
+    build_image(corrupt="kitten-nano")
+    vm = VM()
+    try:
+        vm.wait("noema> ", 180)
+        out = vm.capture("voice speak The system is ready.", 900)
+        check("corrupt kitten pack rejected, no audio claim",
+              "spoke " not in out
+              and ("rejected" in out or "failed" in out
+                   or "not become ready" in out), out[-400:])
+        out = vm.capture("voice speak --formant Noema is ready.", 600)
+        check("formant works after corrupt kitten",
+              "engine=g2p-dict" in out and "spoke " in out,
+              out[-300:])
     finally:
         vm.kill()
     print(f"\nvoice suite: {passed}/{passed + failed} passed")

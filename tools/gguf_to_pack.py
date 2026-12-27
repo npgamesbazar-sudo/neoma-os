@@ -61,9 +61,28 @@ KV_TYPES = {0: ("B", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2),
             10: ("Q", 8), 11: ("q", 8), 12: ("d", 8)}
 
 
+# Input-hardening caps (fuzz/CONVERTER_FUZZ.md): GGUF files are
+# untrusted. Caps are generous vs real models (Qwen3 vocab 151,936,
+# merges ~151k, chat templates tens of KB).
+MAX_KV = 100000
+MAX_GGUF_TENSORS = 100000
+MAX_KEY_LEN = 1024
+MAX_STR_LEN = 1 << 20          # metadata string value (chat template)
+MAX_ARR_STR_LEN = 8192         # token / merge strings
+MAX_ARRAY_LEN = 1100000
+MAX_DIM = 1 << 24
+MAX_HEADER_BYTES = 1 << 30
+
+
 class GGUF:
+    """Hardened GGUF parser: every read bounds-checked against file
+    size, counts/string lengths capped before allocation, duplicate
+    KV/tensor names rejected, tensor spans exact and non-overlapping."""
     def __init__(self, path):
         self.path = path
+        self.size = cp.file_size(path, "GGUF")
+        if self.size < 24:
+            raise ValueError("GGUF: file too small")
         self.f = open(path, "rb")
         self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
         self.off = 0
@@ -76,52 +95,97 @@ class GGUF:
             raise ValueError(f"unsupported GGUF version {self.version}")
         n_tensors = self._u64()
         n_kv = self._u64()
+        if n_tensors > MAX_GGUF_TENSORS:
+            raise ValueError(f"GGUF: {n_tensors} tensors over cap")
+        if n_kv > MAX_KV:
+            raise ValueError(f"GGUF: {n_kv} metadata KV over cap")
         self.meta = {}
         for _ in range(n_kv):
-            key = self._str()
-            self.meta[key] = self._value(self._u32())
+            key = self._str(MAX_KEY_LEN, "metadata key")
+            if key in self.meta:
+                raise ValueError(f"GGUF: duplicate metadata key {key!r}")
+            self.meta[key] = self._value(self._u32(), key)
         self.tensors = {}   # name -> (dims_gguf, type, offset)
         self.tensor_order = []
         for _ in range(n_tensors):
-            name = self._str()
+            name = self._str(MAX_KEY_LEN, "tensor name")
+            if name in self.tensors:
+                raise ValueError(f"GGUF: duplicate tensor {name!r}")
             nd = self._u32()
+            if nd > 4:
+                raise ValueError(f"GGUF tensor {name}: ndims {nd}")
             dims = [self._u64() for _ in range(nd)]
+            if any(d > MAX_DIM for d in dims):
+                raise ValueError(f"GGUF tensor {name}: dims {dims}")
             typ = self._u32()
             off = self._u64()
             self.tensors[name] = (dims, typ, off)
             self.tensor_order.append(name)
-        align = int(self.meta.get("general.alignment", 32))
+        if self.off > MAX_HEADER_BYTES:
+            raise ValueError("GGUF: header/metadata over size cap")
+        align = self.meta.get("general.alignment", 32)
+        if not cp._is_int(align) or align < 1 or align > 4096 \
+                or align & (align - 1):
+            raise ValueError(f"general.alignment={align!r}: want "
+                             "power of two in [1,4096]")
         self.data_start = (self.off + align - 1) // align * align
+        if self.data_start > self.size:
+            raise ValueError("GGUF: data_start beyond end of file")
+        self._check_tensor_spans()
+
+    def _need(self, n, what):
+        if n < 0 or self.off > self.size or n > self.size - self.off:
+            raise ValueError(f"GGUF: truncated {what} at offset {self.off} "
+                             f"(file {self.size} bytes)")
 
     def _u32(self):
+        self._need(4, "u32")
         v, = struct.unpack_from("<I", self.mm, self.off)
         self.off += 4
         return v
 
     def _u64(self):
+        self._need(8, "u64")
         v, = struct.unpack_from("<Q", self.mm, self.off)
         self.off += 8
         return v
 
-    def _str(self):
+    def _str(self, max_len, what):
         n = self._u64()
-        v = self.mm[self.off:self.off + n].decode("utf-8")
+        if n > max_len:
+            raise ValueError(f"GGUF {what}: string length {n} over cap")
+        self._need(n, what)
+        try:
+            v = self.mm[self.off:self.off + n].decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"GGUF {what}: invalid UTF-8") from e
         self.off += n
         return v
 
-    def _value(self, t):
+    def _value(self, t, key):
         if t == 8:
-            return self._str()
+            return self._str(MAX_STR_LEN, f"metadata {key}")
         if t == 9:
             et = self._u32()
             n = self._u64()
+            if n > MAX_ARRAY_LEN:
+                raise ValueError(f"GGUF metadata {key}: array length "
+                                 f"{n} over cap")
             if et == 8:
-                return [self._str() for _ in range(n)]
+                return [self._str(MAX_ARR_STR_LEN, f"metadata {key}[]")
+                        for _ in range(n)]
+            if et not in KV_TYPES:
+                raise ValueError(f"GGUF metadata {key}: array elem type "
+                                 f"{et}")
             fmt, sz = KV_TYPES[et]
+            self._need(n * sz, f"metadata {key} array")
             vals = list(struct.unpack_from(f"<{n}{fmt}", self.mm, self.off))
             self.off += n * sz
             return vals
+        if t not in KV_TYPES:
+            raise ValueError(f"GGUF metadata {key}: value type {t}")
         fmt, sz = KV_TYPES[t]
+        self._need(sz, f"metadata {key}")
         v, = struct.unpack_from("<" + fmt, self.mm, self.off)
         self.off += sz
         return v
@@ -131,17 +195,47 @@ class GGUF:
         elems = 1
         for d in dims:
             elems *= d
+            if elems > 2 * self.size:
+                raise ValueError(f"GGUF tensor {name}: dims {dims} "
+                                 "larger than file")
         if typ in BLOCK:
             be, bb = BLOCK[typ]
-            assert elems % be == 0, (name, elems)
+            if elems % be:
+                raise ValueError(f"GGUF tensor {name}: {elems} elems "
+                                 f"not multiple of block {be}")
             return elems // be * bb
         if typ in ELEM:
             return elems * ELEM[typ]
         raise ValueError(f"{name}: unsupported ggml type "
                          f"{typ} ({GGML_NAMES.get(typ, '?')})")
 
+    def _check_tensor_spans(self):
+        spans = []
+        for name in self.tensor_order:
+            dims, typ, off = self.tensors[name]
+            if off > self.size:
+                raise ValueError(f"GGUF tensor {name}: offset beyond EOF")
+            if typ not in BLOCK and typ not in ELEM:
+                continue    # unmapped exotic type; convert() rejects
+                            # it if the tensor is actually mapped
+            length = self.tensor_bytes_len(name)
+            start = self.data_start + off
+            if start > self.size or length > self.size - start:
+                raise ValueError(f"GGUF tensor {name}: span beyond EOF "
+                                 f"(truncated file?)")
+            if length:
+                spans.append((start, start + length, name))
+        spans.sort()
+        for (s0, e0, n0), (s1, e1, n1) in zip(spans, spans[1:]):
+            if s1 < e0:
+                raise ValueError(f"GGUF: tensors {n0} and {n1} overlap")
+
     def tensor_slice(self, name, byte0, byte1):
         _, _, off = self.tensors[name]
+        total = self.tensor_bytes_len(name)
+        if not 0 <= byte0 <= byte1 <= total:
+            raise ValueError(f"GGUF tensor {name}: slice "
+                             f"[{byte0},{byte1}) of {total} bytes")
         start = self.data_start + off
         return self.mm[start + byte0:start + byte1]
 
@@ -149,9 +243,10 @@ class GGUF:
 def dequant_q6_k(raw, count):
     """ggml Q6_K: 256 elems / 210 B = ql[128] qh[64] scales[16]i8 d f16.
     Layout per ggml dequantize_row_q6_K (two 128-elem halves)."""
+    if len(raw) % 210 or len(raw) // 210 * 256 != count:
+        raise ValueError(f"Q6_K chunk {len(raw)} bytes for {count} elems")
     arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
     nb = arr.shape[0]
-    assert nb * 256 == count, (nb, count)
     ql = arr[:, :128].reshape(nb, 2, 64).astype(np.int32)
     qh = arr[:, 128:192].reshape(nb, 2, 32).astype(np.int32)
     sc = arr[:, 192:208].copy().view(np.int8).reshape(nb, 2, 8).astype(np.float32)
@@ -174,6 +269,8 @@ def dequant_q6_k(raw, count):
 def dequant_chunk(gg, name, row0, row1, cols):
     """Rows [row0,row1) of a 2D tensor as float32 (any supported type)."""
     _, typ, off = gg.tensors[name]
+    if cols < 1 or not 0 <= row0 <= row1:
+        raise ValueError(f"{name}: bad row range [{row0},{row1}) cols {cols}")
     count = (row1 - row0) * cols
     if typ in BLOCK:
         be, bb = BLOCK[typ]
@@ -186,6 +283,8 @@ def dequant_chunk(gg, name, row0, row1, cols):
         if typ == GGML_Q6_K:
             return dequant_q6_k(raw, count)
         # Q4_1: block = f16 d, f16 m, 16 nibble bytes; x=(nib)*d+m
+        if len(raw) % 20:
+            raise ValueError(f"{name}: Q4_1 chunk {len(raw)} bytes")
         arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 20)
         d = arr[:, :2].copy().view(np.float16).reshape(-1).astype(np.float32)
         m = arr[:, 2:4].copy().view(np.float16).reshape(-1).astype(np.float32)
@@ -249,10 +348,21 @@ def build_tokenizer(gg):
         raise ValueError(f"tokenizer.ggml.model={model!r}: only gpt2 "
                          "byte-BPE supported (llama/SPM needs a decoder)")
     tokens = meta.get("tokenizer.ggml.tokens")
-    if not tokens:
-        raise ValueError("no tokenizer.ggml.tokens in GGUF metadata")
+    if not isinstance(tokens, list) or not tokens or any(
+            not isinstance(x, str) for x in tokens):
+        raise ValueError("tokenizer.ggml.tokens missing/not a string list")
     vocab = len(tokens)
-    types = meta.get("tokenizer.ggml.token_type") or [1] * vocab
+    if vocab > cp.MAX_VOCAB:
+        raise ValueError(f"tokenizer vocab {vocab} over cap")
+    if len(set(tokens)) != vocab:
+        raise ValueError("tokenizer.ggml.tokens: duplicate tokens")
+    types = meta.get("tokenizer.ggml.token_type")
+    if types is None:
+        types = [1] * vocab
+    if not isinstance(types, list) or len(types) != vocab or any(
+            not cp._is_int(x) or not 0 <= x <= 6 for x in types):
+        raise ValueError("tokenizer.ggml.token_type: want int list "
+                         "matching vocab, values 0..6")
     # ggml token types: 1 normal, 2 unknown, 3 control, 4 user-defined,
     # 5 unused, 6 byte
     special_ids = {i for i, t in enumerate(types) if t in (3, 4)}
@@ -263,23 +373,36 @@ def build_tokenizer(gg):
     token_bytes, byte_token_id = [], [0xFFFFFFFF] * 256
     for i, tok in enumerate(tokens):
         if i in special_ids:
-            token_bytes.append(tok.encode("utf-8"))
+            tb = tok.encode("utf-8")
         else:
             try:
-                token_bytes.append(bytes(dec[ch] for ch in tok))
+                tb = bytes(dec[ch] for ch in tok)
             except KeyError as e:
                 raise ValueError(f"token {i} {tok!r}: char {e} not in "
                                  "GPT-2 byte alphabet") from e
+        if len(tb) > cp.MAX_TOKEN_LEN:
+            raise ValueError(f"token {i} is {len(tb)} bytes over cap")
+        token_bytes.append(tb)
     for i, tb in enumerate(token_bytes):
         if len(tb) == 1 and i not in special_ids:
             byte_token_id[tb[0]] = i
     missing = [b for b in range(256) if byte_token_id[b] == 0xFFFFFFFF]
+    if any(byte_token_id[b] == 0xFFFFFFFF for b in (0xEF, 0xBF, 0xBD)):
+        raise ValueError("tokenizer lacks U+FFFD byte tokens")
     if missing:
         print(f"  note: no single-byte token for {len(missing)} bytes "
               f"(runtime substitutes U+FFFD)")
     tok_id = {t: i for i, t in enumerate(tokens)}
+    merges_raw = meta.get("tokenizer.ggml.merges")
+    if merges_raw is None:
+        merges_raw = []
+    if not isinstance(merges_raw, list) or any(
+            not isinstance(x, str) for x in merges_raw):
+        raise ValueError("tokenizer.ggml.merges: not a string list")
+    if len(merges_raw) > cp.MAX_MERGES:
+        raise ValueError(f"{len(merges_raw)} merges over cap")
     merges = []
-    for line in meta.get("tokenizer.ggml.merges") or []:
+    for line in merges_raw:
         parts = line.split(" ")
         if len(parts) != 2:
             raise ValueError(f"bad merge line {line!r}")
@@ -315,6 +438,28 @@ def inspect(gg):
 
 def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
             unpermute_rope=None):
+    """Convert, self-validate the emitted pack, and never leave a
+    partial/stale pack behind on failure."""
+    try:
+        result = _convert(gg, out_path, quant, licence, source_url,
+                          unpermute_rope)
+        import validate_pack as vp
+        try:
+            vp.validate(out_path)
+        except vp.Bad as e:
+            raise ValueError(f"converter emitted invalid pack: {e}") from e
+        return result
+    except BaseException:
+        for p in (out_path, out_path + ".manifest.json"):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        raise
+
+
+def _convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
+             unpermute_rope=None):
     meta = gg.meta
     arch = meta.get("general.architecture")
     if arch not in ("llama", "qwen2", "qwen3"):
@@ -325,32 +470,62 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
         # archs like llama; qwen2/qwen3 use NEOX rotate-half in
         # llama.cpp, so their GGUF rows are already HF layout.
         unpermute_rope = arch == "llama"
+    if quant not in cp.QUANTS:
+        raise ValueError(f"quant {quant!r}")
     licence = licence or meta.get("general.license")
     if not licence:
         raise ValueError("no general.license in GGUF and no --licence "
                          "declared; refusing to guess")
+    if not isinstance(licence, str) or len(licence) > 256:
+        raise ValueError(f"licence {licence!r}: not a short string")
     if licence.lower() not in ("apache-2.0", "mit"):
         print(f"  WARNING: licence {licence!r} is not Apache-2.0/MIT — "
               "do not bundle this pack in Noema images (plan rule)")
-    n_layers = int(meta[f"{arch}.block_count"])
-    hidden = int(meta[f"{arch}.embedding_length"])
-    ffn = int(meta[f"{arch}.feed_forward_length"])
-    heads = int(meta[f"{arch}.attention.head_count"])
-    kv_heads = int(meta.get(f"{arch}.attention.head_count_kv", heads))
-    head_dim = int(meta.get(f"{arch}.attention.key_length",
-                            meta.get(f"{arch}.rope.dimension_count",
-                                     hidden // heads)))
-    max_ctx = int(meta.get(f"{arch}.context_length", 2048))
-    rope_theta = float(meta.get(f"{arch}.rope.freq_base", 10000.0))
-    eps = float(meta.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5))
+    name_meta = meta.get("general.name")
+    if name_meta is not None and (not isinstance(name_meta, str)
+                                  or len(name_meta) > 1024):
+        raise ValueError("general.name: not a short string")
+
+    def meta_int(key, lo, hi, default=None):
+        return cp.req_int(meta, key, lo, hi, default=default)
+
+    n_layers = meta_int(f"{arch}.block_count", 1, cp.MAX_LAYERS)
+    hidden = meta_int(f"{arch}.embedding_length", 32, cp.MAX_HIDDEN)
+    ffn = meta_int(f"{arch}.feed_forward_length", 32, cp.MAX_FFN)
+    heads = meta_int(f"{arch}.attention.head_count", 1, cp.MAX_HEADS)
+    kv_heads = meta_int(f"{arch}.attention.head_count_kv", 1, heads,
+                        default=heads)
+    if heads % kv_heads or hidden % 32 or ffn % 32:
+        raise ValueError("attention/hidden/ffn dims out of range")
+    if f"{arch}.attention.key_length" in meta:
+        head_dim = meta_int(f"{arch}.attention.key_length", 2,
+                            cp.MAX_HEAD_DIM)
+    elif f"{arch}.rope.dimension_count" in meta:
+        head_dim = meta_int(f"{arch}.rope.dimension_count", 2,
+                            cp.MAX_HEAD_DIM)
+    else:
+        if hidden % heads:
+            raise ValueError("embedding_length % head_count != 0")
+        head_dim = hidden // heads
+        if not 2 <= head_dim <= cp.MAX_HEAD_DIM:
+            raise ValueError(f"head_dim {head_dim} out of range")
+    if head_dim % 2 or heads * head_dim > 32768 \
+            or (heads * head_dim) % 32 or kv_heads * head_dim > 32768:
+        raise ValueError("attention dims out of range")
+    max_ctx = meta_int(f"{arch}.context_length", 1, cp.MAX_CTX,
+                       default=2048)
+    rope_theta = cp.req_float(meta, f"{arch}.rope.freq_base", 0, 1e9,
+                              default=10000.0)
+    eps = cp.req_float(meta, f"{arch}.attention.layer_norm_rms_epsilon",
+                       0, 1, default=1e-5)
     tok = build_tokenizer(gg)
     vocab = len(tok[0])
     if f"{arch}.vocab_size" in meta and \
-            int(meta[f"{arch}.vocab_size"]) != vocab:
+            meta_int(f"{arch}.vocab_size", 1, cp.MAX_VOCAB) != vocab:
         raise ValueError(f"{arch}.vocab_size != tokenizer token count")
     tok_id = tok[4]
-    bos = int(meta.get("tokenizer.ggml.bos_token_id", 0))
-    eos = int(meta.get("tokenizer.ggml.eos_token_id", 0))
+    bos = meta_int("tokenizer.ggml.bos_token_id", 0, vocab - 1, default=0)
+    eos = meta_int("tokenizer.ggml.eos_token_id", 0, vocab - 1, default=0)
     im_start = tok_id.get("<|im_start|>", 0)
     im_end = tok_id.get("<|im_end|>", 0)
     has_head = "output.weight" in gg.tensors
@@ -368,17 +543,27 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
         print(f"  note: ignoring {len(extra)} unmapped GGUF tensors: "
               f"{sorted(extra)[:8]}")
 
+    exp = cp.expected_shapes(
+        arch_code,
+        dict(layers=n_layers, hidden=hidden, ffn=ffn, heads=heads,
+             kv_heads=kv_heads, head_dim=head_dim, vocab=vocab,
+             ctx=max_ctx),
+        flags, tied=0 if has_head else 1)
     qdtype, qblock_bytes, qquantize = cp.QUANTS[quant]
     # plan: (canon, src, shape[rows,cols]|[n], dtype_out, stored_len, mode)
     plan, modes = [], collections.Counter()
     for canon, src in mapping:
         dims, typ, _ = gg.tensors[src]
         shape = list(reversed(dims))  # GGUF ne[] is cols-first
+        if tuple(shape) != exp[canon]:
+            raise ValueError(f"{src}: shape {shape}, want "
+                             f"{list(exp[canon])} from config")
         elems = 1
         for d in shape:
             elems *= d
         if len(shape) == 2:
-            assert shape[1] % 32 == 0, f"{src} cols {shape[1]} % 32 != 0"
+            if shape[1] % 32:
+                raise ValueError(f"{src} cols {shape[1]} % 32 != 0")
             permute = unpermute_rope and canon[3:] in (".q", ".k")
             if typ == GGML_Q8_0:
                 plan.append((canon, src, shape, cp.DTYPE_Q8_0,
@@ -445,6 +630,9 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
         offsets.append(cur)
         cur = cp.align(cur + entry[4])
     total_size = offsets[-1] + plan[-1][4]
+    if total_size > 4 * (gg.size + len(tok_bytes)
+                         + len(manifest_bytes) + (1 << 20)):
+        raise ValueError(f"pack size {total_size} implausible vs source")
 
     crcs = []
     with open(out_path, "wb") as out:
@@ -462,7 +650,9 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
                 # pack row (h, half, i) <- GGUF row (h, i*2+half)
                 rows, cols = shape
                 n_head = heads if canon.endswith(".q") else kv_heads
-                assert rows == n_head * head_dim, (canon, rows)
+                if rows != n_head * head_dim:
+                    raise ValueError(f"{canon}: rows {rows} != "
+                                     f"{n_head}*{head_dim}")
                 row_order = []
                 for h in range(n_head):
                     for half in range(2):
@@ -497,6 +687,9 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
                 while remaining:
                     chunk = gg.tensor_slice(src, pos,
                                             pos + min(remaining, 1 << 20))
+                    if not chunk:
+                        raise ValueError(f"{src}: short read at {pos} "
+                                         "(truncated GGUF?)")
                     out.write(chunk)
                     crc = binascii.crc32(chunk, crc)
                     pos += len(chunk)
@@ -513,7 +706,9 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
                     out.write(data)
                     crc = binascii.crc32(data, crc)
                     written += len(data)
-            assert written == stored_len, (canon, written, stored_len)
+            if written != stored_len:
+                raise ValueError(f"{canon}: wrote {written} of "
+                                 f"{stored_len} bytes")
             crcs.append(crc & 0xFFFFFFFF)
         out.seek(dir_offset)
         for (canon, src, shape, dtype, stored_len, mode, _perm), off, crc in \
@@ -523,7 +718,6 @@ def convert(gg, out_path, quant="q8_0", licence=None, source_url=None,
                                 canon.encode("ascii"), *dims,
                                 len(shape), dtype, 0, off, stored_len,
                                 crc, 0, 0)
-            assert len(entry) == cp.DIRENT_SIZE
             out.write(entry)
         header = struct.pack(
             "<8s2I I 8I 2f 5I Q2I 4Q",
@@ -568,14 +762,18 @@ def main(argv):
                     help="GGUF q/k rows are not RoPE-permuted "
                          "(qwen2/qwen3 default)")
     a = ap.parse_args(argv[1:])
-    gg = GGUF(a.gguf)
-    if a.inspect:
-        inspect(gg)
-        return 0
-    if not a.out:
+    if not a.inspect and not a.out:
         ap.error("out pack path required (or --inspect)")
-    convert(gg, a.out, a.quant, a.licence, a.source_url,
-            unpermute_rope=a.unpermute_rope)
+    try:
+        gg = GGUF(a.gguf)
+        if a.inspect:
+            inspect(gg)
+            return 0
+        convert(gg, a.out, a.quant, a.licence, a.source_url,
+                unpermute_rope=a.unpermute_rope)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
