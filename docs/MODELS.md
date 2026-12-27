@@ -163,9 +163,17 @@ Bundled in the full AI image alongside the seven model packs:
   own G2P + Klatt-style formant synthesizer (user/tts.h,
   docs/VOICE_TTS.md), host round-trip WER 21.1% (Whisper-tiny
   judge). Robotic but intelligible; English only.
-- Still gated: KittenTTS-micro (Apache-2.0, 40 MB ONNX — no
-  native ONNX runtime yet; catalogue entry
-  models/kitten-tts-micro.pack.json), Kokoro, SmolVLM-256M
+- `kitten-nano` (task speak, Apache-2.0, 17,926,716 B NKIT1
+  pack SHA-256 150e373f…): KittenTTS nano native C runtime in
+  the voice cell (user/kitten/, docs/VOICE_TTS.md), 8 voices,
+  speed control, chunked synth. Host WER 10.9% multi-sentence
+  int8-all vs ONNX 9.9%; host RTF ~0.25 int8 VNNI, in-OS i686
+  fp32/TCG batch. Router rank 60: speak picks kitten when
+  installed, formant g2p-dict is the pack-absent fallback.
+- Still gated: KittenTTS-micro (Apache-2.0, 40 MB ONNX —
+  different decoder width, native port not done; catalogue
+  entry models/kitten-tts-micro.pack.json), Kokoro-82M
+  (quality target, queued), SmolVLM-256M
   (vision), SmolLM2-360M Q8 pack not built.
 - Nepali speech deferred honestly: ngo-nepali-asr-v2 (MIT,
   WER 14.3% on Piper Nepali demo host-side) is a catalogue entry

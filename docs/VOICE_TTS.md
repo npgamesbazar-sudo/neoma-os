@@ -1,21 +1,51 @@
-# Noema v1.7 voice: shipped formant TTS + gated Kitten pack
+# Noema voice TTS: Kitten nano native (v1.8.1) + formant fallback (v1.7)
 
-## Reality check / decision
+## v1.8.1: Kitten nano native TTS shipped
 
-KittenTTS micro is a 40 MB ONNX StyleTTS2-class graph (Apache-2.0,
-host-measured RTF 0.33 at 2 threads idle, round-trip WER 2.6% in prep).
-A native ring-3 ONNX runtime for it is out of scope for v1.7, so it
-ships as a **gated catalogue pack** (`models/kitten-tts-micro.pack.json`)
-with explicit ungate criteria — it must not be presented as runnable
-in-OS until a graph-runtime cell exists and is verified in-guest.
+KittenTTS **nano** (Apache-2.0, 0.8 family) now runs natively in
+the ring-3 voice cell — no ONNX runtime. `user/kitten/` is an own
+C reimplementation of the StyleTTS2-class graph (ALBERT text
+encoder, text_encoder, duration/F0/energy predictor, decoder,
+iSTFTNet generator), golden-tested module by module against the
+ONNX graph in prep, with own CMUdict G2P front-end (the reference
+phonemizer espeak-ng is GPL and does not ship) and number
+expansion. Pack `kitten-nano` is a single 17,926,716 B blob
+(NKIT1: NKTP1 int8/fp16 model 14.08 MB + NKTV1 8 voices 1.64 MB +
+NKTG1 G2P 2.21 MB), section SHA-256 verified in-cell before
+dequantize, whole-pack SHA-256 pinned in
+`models/kitten-nano.pack.json`, RO-shared from the model store,
+weights never in git/tarball. Same voice cell, same ai-agent
+principal, no new rights; voice cloning is not included.
 
-The voice that actually ships in v1.7 is Noema's own speech
-synthesizer: CMUdict G2P + Klatt-style formant synthesis in
-freestanding C (`user/g2p.h`, `user/tts.h`). It is robotic, but it is
-genuinely intelligible speech, verified by ASR round-trip below —
-not beeps and not a simulation. The same G2P is the front-end the
-Kitten pack would need later (its reference phonemizer, espeak-ng, is
-GPL and must not ship).
+`voice speak [--voice NAME] [--speed MILLI] [--formant] <text>`
+picks kitten-nano when installed (speak router rank 60), else the
+formant fallback. Voices: Bella/Jasper/Luna/Bruno/Rosie/Hugo/
+Kiki/Leo (aliases for expr-voice-{2,3,4,5}-{f,m}); unknown voice
+is an error. Synthesis is clause-chunked at word boundaries
+(T2 target <=256 frames, hard cap 384, bounded scratch ~34 MB),
+pause-trimmed, crossfaded, peak-limited to 0.92, decimated
+24k->16k in-cell; STOP barge-in is polled between ALBERT layers,
+decoder blocks, generator resblocks and chunks.
+
+Measured quality (host, Whisper-tiny round-trip): multi-sentence
+WER int8-all 10.9% vs ONNX 9.9% (+1 word, prep harness); the
+landed driver on "Hello Sush. I am Noema, your AI native
+operating system. I can read your screen and answer questions
+completely offline." = 5.0% (1/20, Noema->Noma). Host RTF ~0.25
+int8 VNNI (x86_64); the i686 cell dispatches CPUID: SSSE3 int8
+(pmaddubsw, 7-bit activations, host WER-verified 5.0% same
+sentence) where present, else fp32 fallback. Default QEMU TCG
+CPU (qemu64) has neither VNNI nor SSSE3, so in-OS TCG synthesis
+is batch, not realtime: measured 203 s synth for 1.8 s audio
+("Noema is ready.", RTF ~113) in-guest; KVM/hardware with
+SSSE3+ expected far faster, near host. Kitten **micro** remains a gated catalogue entry
+(`models/kitten-tts-micro.pack.json`, different decoder width);
+Kokoro-82M is the queued quality target, still gated.
+
+The v1.7 formant synthesizer (CMUdict G2P + Klatt-style, 
+`user/g2p.h`, `user/tts.h`) remains the always-available
+fallback when the kitten pack is absent: robotic but genuinely
+intelligible, verified below.
 
 ## Measured intelligibility (host, 2026-12-25)
 

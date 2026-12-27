@@ -146,8 +146,11 @@ The `g2p-dict` TTS dictionary pack (v1.7) is pruned from CMUdict
 and custom entries by tools/voice/gen_g2p.py. The formant
 synthesizer (user/tts.h) is original Noema code.
 
-## KittenTTS (Apache-2.0, gated catalogue entry only)
+## KittenTTS (Apache-2.0)
 
-KittenTTS micro is catalogued (models/kitten-tts-micro.pack.json)
-but NOT bundled or run in v1.7: it is a 40 MB ONNX graph and
-Noema has no native ONNX runtime yet. Host measurements only.
+KittenTTS nano 0.8 weights (KittenML, Apache-2.0 legacy 0.8
+family) ship as the `kitten-nano` pack (models/kitten-nano.pack.json),
+run by Noema's own native C runtime (user/kitten/) — no ONNX
+runtime, no espeak-ng. KittenTTS micro remains a gated catalogue
+entry only (models/kitten-tts-micro.pack.json). KittenTTS 2
+flagship weights (Stellon Community License) are excluded.

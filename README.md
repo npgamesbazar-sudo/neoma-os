@@ -223,7 +223,7 @@ help                     # everything else
 | Signed updates | ✅ Ed25519-verified bundles from slave disk, downgrade/tamper rejection, backup slot + `update rollback`, audited |
 | Fuzzing/audit | ✅ ASan/UBSan host fuzz: 2000 mutated TLS flights + 200 Ed25519 forgeries + 600 mutated WASM modules, zero crashes (`tools/fuzz_parsers.py`, `docs/AUDIT.md. Icons are [Lucide](https://lucide.dev) (ISC; Feather-derived MIT) and the UI font is Liberation Sans (OFL 1.1) — see docs/THIRD_PARTY.md`) |
 | Hardware breadth | ✅ AHCI/SATA (DMA) + virtio-blk storage backends behind one interface, USB HID keyboard/mouse via UHCI, virtio-tablet absolute pointer (modern transport), ACPI S5 poweroff + reset on BIOS and UEFI; `hw` / `hw diag` commands |
-| Voice & language | ✅ **v1.7**: UTF-8/Devanagari shaping + Romanized IME + EN/NE UI; Whisper-tiny.en ASR + formant TTS/G2P in ring-3 voice cell (disk-extent blob, hash-verified), mic default-deny + sensor indicator + audit + confirm-before-intent, AI Assistant Mic/Speak/Stop + Permissions/Models/Audit tabs, ai-services permission layer (116 tests). English speech only; Nepali read/type; VM WAV file-audio; TCG batch |
+| Voice & language | ✅ **v1.7**: UTF-8/Devanagari shaping + Romanized IME + EN/NE UI; Whisper-tiny.en ASR + Kitten nano native TTS (v1.8.1, 8 voices) with formant TTS/G2P fallback in ring-3 voice cell (disk-extent blob, hash-verified), mic default-deny + sensor indicator + audit + confirm-before-intent, AI Assistant Mic/Speak/Stop + Permissions/Models/Audit tabs, ai-services permission layer (116 tests). English speech only; Nepali read/type; VM WAV file-audio; TCG batch |
 | SMP, xHCI/EHCI, virtio-gpu, NVMe | 🔜 roadmap |
 
 Full detail: `docs/ARCHITECTURE.md`. Phase-by-phase status against the
