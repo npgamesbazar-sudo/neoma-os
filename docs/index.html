@@ -13,7 +13,7 @@
 <header class="masthead">
   <div class="wrap">
     <a class="wordmark" href="./">Noema<span class="dot">.</span></a>
-    <span class="edition">Operating system · v1.8.1 · Dec 2026</span>
+    <span class="edition">Operating system · v1.8.3 · Dec 2026</span>
     <nav aria-label="Site">
       <a href="#demo">Live demo</a>
       <a href="#idea">The idea</a>
@@ -46,7 +46,7 @@
       </p>
       <div class="cta-row">
         <a class="btn signal" href="#demo">Boot it in your browser</a>
-        <a class="btn" href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.8.1">Download v1.8.1</a>
+        <a class="btn" href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.8.3">Download v1.8.3</a>
       </div>
     </div>
     <div class="hero-side">
@@ -65,11 +65,12 @@
         <tr><th>Language &amp; voice</th><td>UTF-8 + Devanagari shaping, Romanized-Nepali IME, EN/NE UI · English ASR + native Kitten TTS in a ring-3 voice cell · mic default-deny with live indicator</td></tr>
         <tr><th>Browser</th><td>CSS, images, forms, QuickJS JavaScript, AI sidebar</td></tr>
         <tr><th>Disk image</th><td>16 MiB core · 1328 MiB sparse full AI image (all models bundled) · installs to a second disk</td></tr>
-        <tr><th>Verified</th><td>194/194 main · 22/22 hardware · 48/48 AI · 30/30 voice · 89/89 browser · ai-services 116 · agent cargo 36/36</td></tr>
+        <tr><th>Verified</th><td>198/198 main · 33/33 robot · 22/22 hardware · 48/48 AI · 30/30 voice · 89/89 browser · ai-services 116 · audit 30/30</td></tr>
         <tr><th>1.7.1 KV8</th><td>Int8 KV cache: Qwen3-0.6B at 465 MiB (ctx 1024) / 523 MiB (ctx 2048); needs ≥561 MiB total RAM — a 512 MiB-total machine still routes SmolLM2-360M. Long-context perplexity +2.37%.</td></tr>
         <tr><th>1.7.2 FXSAVE</th><td>Per-cell x87/SSE state saved and restored eagerly (FXSAVE/FXRSTOR) on every switch between user cells — the five SSE cells (AI, LLM, embeddings, voice, browser renderer) no longer share XMM/MXCSR state across preemption. Verified by a two-cell isolation diagnostic with a negative control.</td></tr>
         <tr><th>1.8.0 Obscura</th><td>Obscura-class Rust agent-browser core (zero external crates, no_std) in its own ring-3 cell with IPC-only rights: bounded HTML parsing, accessibility snapshots with [ref=eN], cited [sN] markdown, SSRF/tracker policy verdicts on agent navigation, concealed-injection flagging, and kernel-CSPRNG single-use approval tokens bound to action + origin. Extraction-grade parser, not HTML5-complete; no V8, no stealth.</td></tr>
         <tr><th>1.8.1 Kitten</th><td>Native Kitten TTS in the ring-3 voice cell — all modules native C, no ONNX runtime, own CMUdict G2P, 8 voices, speed control, chunked synthesis with trim/crossfade/peak normalization, SHA-256-verified 17.9 MB pack, formant fallback when the pack is absent. Host Whisper round-trip WER 5.0% on the named sentence; in-OS under QEMU TCG synthesis is batch, not realtime.</td></tr>
+        <tr><th>1.8.3 Tranche + Robert</th><td>Per-cell rights ceilings intersected with principal grants, default tick/syscall budgets with audited kills, approval expiry with requester-bound single-use stamps across intent/plan/browser/download. Robert robot cell in ring 3: approval-gated held motion, ESTOP latch, obstacle refusal, audit-logged, virtual body labelled, COM2 serial loopback evidence — not a physical Uno; USB CDC-ACM still missing, so a bare Uno on USB is unreachable.</td></tr>
       </table>
     </div>
   </div>
@@ -366,7 +367,7 @@ make test-voice                   <span class="cm"># 19-check voice suite (mic g
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/blob/main/docs/ARCHITECTURE.md">Architecture</a></li>
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/blob/main/docs/AUDIT.md">Security audit</a></li>
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/blob/main/docs/ROADMAP.md">Roadmap</a></li>
-          <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.8.1">Download v1.8.1</a></li>
+          <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/releases/tag/v1.8.3">Download v1.8.3</a></li>
           <li><a href="https://github.com/npgamesbazar-sudo/neoma-os/releases">All releases</a></li>
         </ul>
       </div>
@@ -381,8 +382,8 @@ make test-voice                   <span class="cm"># 19-check voice suite (mic g
       </div>
     </div>
     <div class="colophon">
-      <span>Noema OS 1.8.1 Kitten · kernel 576 KB · core image 16 MiB</span>
-      <span>194/194 main · 22/22 hardware · 9/9 UEFI · 15/15 release · 48/48 AI · 30/30 voice · 89/89 browser · ai-services 116 · agent cargo 36/36</span>
+      <span>Noema OS 1.8.3 Tranche + Robert · kernel 585 KB · core image 16 MiB</span>
+      <span>198/198 main · 33/33 robot · 22/22 hardware · 9/9 UEFI · 15/15 release · 48/48 AI · 30/30 voice · 89/89 browser · ai-services 116 · audit 30/30</span>
       <span>Built from scratch. No Linux underneath.</span>
     </div>
   </div>
