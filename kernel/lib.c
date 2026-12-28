@@ -2,6 +2,7 @@
  * (those would pull in libgcc helpers we deliberately do not link). */
 #include "kernel.h"
 
+
 size_t strlen(const char*s){ size_t n=0; while(s[n]) n++; return n; }
 char *strcpy(char*d,const char*s){ char*r=d; while((*d++=*s++)){} return r; }
 char *strncpy(char*d,const char*s,size_t n){

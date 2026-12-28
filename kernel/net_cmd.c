@@ -1299,6 +1299,6 @@ void net_command(char*rest){
         kprintf("net: service restarted as cell %d\n",service_pid);
         return;
     }
-    kprintf("usage: net status|interfaces|ip|dhcp|dns <name>|ping [host]|"
+    kprintf("usage: net status|interfaces|ip|dhcp|dns|ping|"
             "udp|tcp|http|sockets|routes|arp|diag|start|stop|restart\n");
 }

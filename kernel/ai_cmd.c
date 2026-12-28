@@ -564,8 +564,7 @@ static void ai_status(void){
     console_set_color(COL_VIOLET);
     kprintf("Noema local AI service\n");
     console_set_color(COL_FG);
-    kprintf("  engine       transformer inference in ring-3 cell %d "
-            "(%s weights, KV cache, SSE float)\n",
+    kprintf("  engine       transformer in ring-3 cell %d (%s, KV, SSE)\n",
             service_alive()?service_pid:-1,
             service_kind==2?"Q8_0/Q4_0 pack, RO shared":"int8");
     kprintf("  cpu          SSE %s, no GPU assumed or used\n",
@@ -611,9 +610,8 @@ static void ai_status(void){
                     "model params vocab tokenizer)\n");
         }
     }
-    kprintf("  app access   WASM apps need the AI capability "
-            "(grant app ai 60), one request in flight each, "
-            "per-cell token quota (ai quota)\n");
+    kprintf("  app access   WASM apps need AI capability "
+            "(grant app ai 60), per-cell quota (ai quota)\n");
 }
 static int diag_check_ai(const char*what,int pass){
     console_set_color(pass?COL_GREEN:COL_RED);
@@ -800,8 +798,8 @@ static int plan_validate_execute(const char*text,const char*source){
     }
     if(pending_plan_count>0){
         approval_stamp_set(&pending_plan_stamp,approval_deadline_tick(0));
-        kprintf("ai plan: %d sensitive step(s) held - "
-                "'ai plan approve' to run, 'ai plan cancel' to discard\n",
+        kprintf("ai plan: %d sensitive step(s) held: "
+                "'ai plan approve' / 'ai plan cancel'\n",
                 pending_plan_count);
     }
     return count;
@@ -845,10 +843,10 @@ static void ai_plan_command(char*rest){
     char prompt[512];
     if(service_kind==2){
         snprintf(prompt,sizeof prompt,
-                 "Reply with ONLY a numbered plan, one step per line, "
-                 "using only these verbs: search, read, summarize, "
-                 "open, health, list-objects, ping, create-note, "
-                 "delete. Example:\n1. search security\n"
+                 "Reply ONLY a numbered plan, one step/line, verbs: "
+                 "search, read, summarize, open, health, "
+                 "list-objects, ping, create-note, delete.\n"
+                 "Example:\n1. search security\n"
                  "2. read security-model\nIntention: %.160s",rest);
     }else
     snprintf(prompt,sizeof prompt,
@@ -1638,8 +1636,8 @@ void ai_command(char*rest){
         return;
     }
     if(!strcmp(sub,"diag")){ ai_diag(); return; }
-    kprintf("usage: ai status|models|info <m>|load <m|auto>|unload|"
-            "ask <q>|explain <object>|search <q>|chat|plan <intention>|"
-            "route <task> [ram]|pull|remove|verify|bench [tok]|quota|"
+    kprintf("usage: ai status|models|info|load|unload|"
+            "ask|explain|search|chat|plan|"
+            "route|pull|remove|verify|bench|quota|"
             "embed|context [clear]|memory|cancel|diag\n");
 }

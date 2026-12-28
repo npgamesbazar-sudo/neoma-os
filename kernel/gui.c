@@ -1096,9 +1096,8 @@ static struct window*create_window(int type,const char*title,int x,int y,
         }
         if(type==APP_AI){
             strcpy(win->ai_text,
-                "Noema: Ask me anything, or state an intention - "
-                "open an app, search your objects, or check the "
-                "system. Sensitive actions always ask first.\n");
+                "Noema: ask anything or state an intention. "
+                "Sensitive actions always ask first.\n");
         }
         focus_window(win->id);
         return win;
@@ -1888,8 +1887,8 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
         y+=64;
     }
     draw_ui_wrap(main_x,y+8,main_w,F_CAP,
-                 "The AI assistant can never change these silently: "
-                 "grants it proposes wait for your confirmation.",
+                 "AI never changes these silently; grants "
+                 "wait for confirmation.",
                  COL_DIM,3);
 }
 static void GUI_COLD settings_click(struct window*w,int lx,int ly,int cw,int ch){
@@ -2123,10 +2122,9 @@ static void GUI_COLD draw_browser(struct window*w,int cx,int cy,int cw,int ch){
     if(count==0){
         draw_icon(ICON_BROWSER,cx+24,page_y+24,28,COL_DIM);
         draw_ui_wrap(cx+68,page_y+24,page_w-96,F_BODY,
-                     "Real Web: CSS layout, images, forms, cookies, "
-                     "tabs, JavaScript in an isolated renderer cell, "
-                     "and a local AI sidebar. Type a URL, a search, "
-                     "a question, or a task above.",0x475569,4);
+                     "Real Web: CSS, images, forms, cookies, tabs, "
+                     "JS renderer cell, AI sidebar. Type URL, "
+                     "search, question or task.",0x475569,4);
     }
     draw_scrollbar(cx+page_w-10,page_y+8,page_h-16,total_h,page_h,
                    scroll);
@@ -2823,8 +2821,8 @@ static void GUI_COLD ai_confirm(struct window*w,int yes){
         cap_grant(w->ai_pending_principal,w->ai_pending_right,3600);
         audit_log(PR_USER,"desktop confirmed sensitive grant",1);
         snprintf(line,sizeof line,
-                 "Noema: granted %s for 1 hour. Revoke any time in "
-                 "Permissions; indicator lights while in use.\n",
+                 "Noema: granted %s 1 hour. Revoke in Permissions; "
+                 "indicator lights in use.\n",
                  w->ai_pending_arg);
         ai_append(w,line);
         gui_notify("Sensitive permission granted (1h)");
@@ -2947,9 +2945,8 @@ static void GUI_COLD draw_ai_permissions(struct window*w,int cx,int cy,int cw,in
         draw_ui_text(cx+46,card_y+14,F_BOLD,
                      "Confirm sensitive permission",COL_TEXT);
         snprintf(buf,sizeof buf,
-                 "Grant %s to AI services for 1 hour? Use is "
-                 "audit-logged, the top-bar indicator lights while "
-                 "live, and revoking here stops it instantly.",
+                 "Grant %s to AI 1 hour? Audit-logged, indicator "
+                 "lights, revoke stops it.",
                  w->ai_pending_arg);
         draw_ui_wrap(cx+46,card_y+36,cw-62,F_CAP,buf,COL_DIM,2);
         draw_button(cx+cw-300,card_y+62,140,32,"Cancel",0);
@@ -3016,10 +3013,9 @@ static void GUI_COLD draw_ai_models(struct window*w,int cx,int cy,int cw,int ch)
     int rows=ai_model_row_count();
     if(rows==0){
         draw_ui_wrap(cx,cy+32,cw,F_BODY,
-            "No packs installed (core image). Build the AI image or "
-            "use the approval-gated pull: ai pull <name> <url> confirm. "
-            "Catalogue is Apache-2.0/MIT only; hash mismatch "
-            "quarantines a pack.",COL_DIM,4);
+            "No packs installed. Build AI image or: "
+            "ai pull <name> <url> confirm (Apache-2.0/MIT, "
+            "hash-verified).",COL_DIM,4);
         return;
     }
     for(int i=0;i<rows;i++){
@@ -3034,8 +3030,8 @@ static void GUI_COLD draw_ai_models(struct window*w,int cx,int cy,int cw,int ch)
         if(i<rows-1) fill_rect(cx,y+AI_MODEL_ROW_H-6,cw,1,COL_EDGE);
     }
     snprintf(buf,sizeof buf,
-             "%d installed, %u MiB free in pack store. Verify = full "
-             "SHA-256 check. Installs need confirmation (ai pull).",
+             "%d installed, %u MiB free. Verify = SHA-256. "
+             "Installs need confirm (ai pull).",
              pack_count(),pack_store_free_mib());
     draw_ui_wrap(cx,cy+ch-36,cw,F_CAP,buf,COL_DIM,2);
 }
@@ -3087,9 +3083,8 @@ static void GUI_COLD draw_ai_audit(struct window*w,int cx,int cy,int cw,int ch){
     if(rows==0)
         draw_ui_text(cx,cy+32,F_BODY,"Audit journal is empty.",COL_DIM);
     snprintf(buf,sizeof buf,
-             "%u entries total, 128-entry kernel ring. Grants, "
-             "denials, sensor sessions and expiries are recorded; "
-             "nothing here can be cleared from the desktop.",
+             "%u entries, 128-entry ring. Grants/denials/"
+             "sensors/expiries recorded; cannot clear here.",
              audit_count());
     draw_ui_wrap(cx,cy+ch-36,cw,F_CAP,buf,COL_DIM,2);
 }
@@ -3112,9 +3107,8 @@ static void GUI_COLD draw_ai_placeholder(struct window*w,int cx,int cy,int cw){
         what=buf;
     }else{
         snprintf(buf,sizeof buf,
-                 "%u audit entries, hash-chained. The read-only "
-                 "log view lands here; there is no clear button "
-                 "by design.",audit_count());
+                 "%u audit entries, hash-chained, read-only; "
+                 "no clear button by design.",audit_count());
         what=buf;
     }
     fill_rounded(cx,cy,cw,120,12,COL_PANEL2);
@@ -3299,9 +3293,8 @@ static void GUI_COLD ai_click(struct window*w,int lx,int ly,int cw,int ch){
                 w->ai_pending_principal=PR_AI;
                 strncpy(w->ai_pending_arg,"Microphone",
                         sizeof w->ai_pending_arg-1);
-                ai_append(w,"Noema: microphone is off by default. "
-                            "Confirm to grant for 1 hour; the top-bar "
-                            "indicator lights while it is live.\n");
+                ai_append(w,"Noema: mic off by default. Confirm "
+                            "1-hour grant; indicator lights while live.\n");
             }
             dirty=1; return;
         }
@@ -4845,8 +4838,8 @@ GUI_COLD void gui_command(char*rest){
         kprintf("desktop: window %d %s\n",id,sub);
         return;
     }
-    kprintf("usage: desktop status|theme [name|next|list]|open <app>|close|"
-            "focus|minimize|maximize|move|resize <id> ...|demo|ask <text>|"
-            "browse <url>|launcher|notify <text>|diag|nepali-demo|"
+    kprintf("usage: desktop status|theme|open|close|"
+            "focus|min|max|move|resize|demo|ask|"
+            "browse|launcher|notify|diag|nepali-demo|"
             "ime roman|off|lang en|ne\n");
 }

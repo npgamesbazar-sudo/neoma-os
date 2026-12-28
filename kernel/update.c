@@ -120,8 +120,8 @@ void install_command(char*rest){
         audit_log(PR_USER,"install verification",0);
         return;
     }
-    kprintf("install: complete and verified. The slave disk now boots "
-            "Noema standalone (BIOS; add esp.img for UEFI).\n");
+    kprintf("install: complete. Slave disk boots Noema "
+            "(BIOS; esp.img for UEFI).\n");
     audit_log(PR_USER,"install complete",1);
 }
 
@@ -135,8 +135,8 @@ static void update_status(void){
     kprintf("\nupdate: signing key ");
     for(int i=0;i<8;i++) kprintf("%02x",update_pubkey[i]);
     kprintf("... (Ed25519, build-time key)\n");
-    kprintf("update: bundle medium = primary slave disk, "
-            "commands: update apply-disk | update rollback\n");
+    kprintf("update: bundle on slave disk; "
+            "update apply-disk | rollback\n");
 }
 
 static int copy_sectors(int src_drive,u32 src_lba,int dst_drive,

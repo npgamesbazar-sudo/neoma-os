@@ -199,15 +199,12 @@ static const struct catalogue_entry catalogue[]={
   "nano-0.8-nkit1",
   "150e373f0afaad8c3a0cdfbfb621a4df678c8246686ae5ec23a3bc52cb0d7274",0,0},
  {"kokoro-82m","speak","apache-2.0","-",0,88,143,50,0,0,0,
-  "gated: quality target, native port queued; v1.8.1 ships "
-  "Kitten nano native (kitten-nano) + formant fallback (g2p-dict)",
+  "gated: quality target, native port queued; Kitten ships",
   "https://huggingface.co/hexgrad/Kokoro-82M",
   "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL,0,0},
  {"ngo-nepali-asr-v2-q4","transcribe","mit","q4_k",0,452,900,0,0,0,0,
-  "no large-ASR cell yet; accurate Nepali (local WER 14% on TTS "
-  "clip, FLEURS 31.7%) but slow on CPU (host RTF ~15) and "
-  ">768 MiB resident - host companion / large-RAM only, "
-  "never router-picked on 256/512/768 profiles",
+  "experimental: accurate Nepali (WER 14%) but slow, "
+  ">768 MiB; host/large-RAM only, never router-picked",
   "https://huggingface.co/nepalgetonline/ngo-nepali-asr-v2",
   "b4a5ef1f56d7614e7e1d7948151effb3d46cdac9",NULL,0,0},
  {"smolvlm-256m-q4","describe","apache-2.0","q4_0",0,138,286,50,0,0,0,
@@ -359,8 +356,8 @@ void pack_print_models(void){
                     e->licence,e->revision);
         }
     }else{
-        kprintf("installed packs: none (core image; build the AI image "
-                "or ai pull <name> <mirror-url> confirm)\n");
+        kprintf("installed packs: none (build AI image or "
+                "ai pull <name> <url> confirm)\n");
     }
     kprintf("catalogue (planned, Apache-2.0/MIT only):\n");
     for(int i=0;i<CATALOGUE_COUNT;i++){
@@ -1030,8 +1027,7 @@ int pack_pull_command(char*args){
     char*name=next_arg(&p);
     if(!name){
         kprintf("usage: ai pull <name> <mirror-url> [sha256hex] confirm\n"
-                "       (ai models lists the catalogue; download is "
-                "hash-verified and needs explicit confirm)\n");
+                "       (ai models = catalogue; hash-verified, confirm)\n");
         return -1;
     }
     const struct catalogue_entry*c=catalogue_find(name);
@@ -1067,8 +1063,8 @@ int pack_pull_command(char*args){
         if(!c->runtime_ready)
             kprintf("  WARNING    runtime not ready: %s\n",c->blocker);
     }else{
-        kprintf("  WARNING    not in catalogue: licence/provenance "
-                "unknown, your hash is the only trust anchor\n");
+        kprintf("  WARNING    not in catalogue: licence unknown, "
+                "your hash is the anchor\n");
     }
     kprintf("  url        %s\n",url?url:"(none - supply a mirror URL; "
             "packs are not hosted by Noema)");

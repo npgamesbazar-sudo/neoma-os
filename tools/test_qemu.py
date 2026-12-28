@@ -373,7 +373,7 @@ def main():
     check("boot diagnostics passed",
           b"all checks passed" in vm.buf)
     check("graphical framebuffer up", b"VESA" in vm.buf)
-    vm.cmd("help", "Say what you want")
+    vm.cmd("help", "Intentions:")
     vm.cmd("ls", "welcome")
     vm.cmd("do find files about security", "security-model",
            name="intent: semantic search")

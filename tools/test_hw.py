@@ -130,7 +130,7 @@ def main():
            name="hw diagnostics (HID parser + ACPI)")
     vm.cmd("write sata-note persisted-on-sata", "saved 'sata-note'")
     vm.cmd("sync", "synced to disk", name="object sync on SATA")
-    vm.cmd("install confirm-erase-slave", "install: complete and verified",
+    vm.cmd("install confirm-erase-slave", "install: complete. Slave disk boots",
            timeout=120, name="installer clones to second SATA disk")
     vm.proc.stdin.write(b"poweroff\n")
     vm.proc.stdin.flush()

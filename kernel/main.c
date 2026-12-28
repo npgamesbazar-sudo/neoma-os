@@ -43,7 +43,7 @@ void kmain(struct boot_info*bi){
     console_set_color(COL_ACCENT);
     kprintf("NOEMA 1.7 \"Voice & Language\" - intention-native operating system\n");
     console_set_color(COL_DIM);
-    kprintf("capability-secured cells | semantic object store | open local AI models | native desktop\n\n");
+    kprintf("capability cells | object store | local AI | desktop\n\n");
     console_set_color(COL_FG);
 
     char detail[96];

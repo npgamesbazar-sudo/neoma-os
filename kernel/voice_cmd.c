@@ -297,8 +297,8 @@ static int voice_listen(void){
     obj_create(PR_USER,"voice-transcript","voice asr transcript",
                pending_transcript);
     audit_log(PR_AI,"voice transcript stored",1);
-    kprintf("[voice] stored as object voice-transcript; "
-            "run it as an intention only after: voice confirm\n");
+    kprintf("[voice] stored as voice-transcript; "
+            "run only after: voice confirm\n");
     return 0;
 }
 

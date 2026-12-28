@@ -268,25 +268,16 @@ int diag_run(int verbose){
 static void cmd_help(void){
     heading("Noema intent console");
     kprintf(
-"Say what you want (natural language goes to the AI broker):\n"
-"  do find files about security     do summarize architecture\n"
-"  do create a note called x saying hello\n"
-"  do how healthy is the system     do automate a health check every 10 seconds\n"
-"Direct commands:\n"
-"  ls | cat <obj> | write <obj> <text> | tag <obj> <tags> | find <query>\n"
-"  delete <obj> | sync              persist objects to disk\n"
-"  caps | grant ai write 60 | revoke ai write | audit | approve\n"
-"  ps | spawn [seconds] | kill <id> | sandbox   (ring-3 isolation demo)\n"
-"  sysinfo | mem | health | diag | pci | disk | net [ping] | uptime\n"
-"  wasm [list|info|load|run|start|stop|diag]   WASM app runtime\n"
-            "  ai [status|models|load|ask|chat|plan|remember|diag]       local AI service\n"
-"  voice [status|listen|speak <text>|stop|confirm|mic grant|mic revoke]  speech (en) + mic gate\n"
-"  robot [ping|forward|scan|stop|estop|approve]  robot cell\n"
-"  desktop [status|open <app>|demo|ask|diag]   graphical desktop\n"
-"  browser [open <url>|tab|ai|agent|cookies|history|diag]  AI web browser\n"
-"  net [status|dhcp|dns|ping|tcp|udp|http|https|tlsdiag|diag] network\n"
-"  install | update [status|apply-disk|rollback]  installer + signed updates\n"
-"  about | clear | echo <text> | reboot | halt\n");
+"Intentions: do find files about security | do summarize architecture\n"
+"  do create a note called x saying hello | do how healthy is the system\n"
+"Commands:\n"
+"  ls|cat|write|tag|find|delete <obj>  sync  caps  grant/revoke  audit  approve\n"
+"  ps|spawn|kill|sandbox  sysinfo|mem|health|diag|pci|disk|uptime\n"
+"  wasm [list|info|load|run|start|stop|diag]  ai [status|models|load|ask|chat|plan|diag]\n"
+"  voice [status|listen|speak|stop|confirm|mic grant|mic revoke]\n"
+"  robot [ping|forward|scan|stop|estop|approve]  desktop [status|open|demo|ask|diag]\n"
+"  browser [open|tab|ai|agent|cookies|history|diag]  net [status|dhcp|dns|ping|tcp|udp|http|https|diag]\n"
+"  install  update [status|apply-disk|rollback]  about|clear|echo|reboot|halt\n");
 }
 static void cmd_about(void){
     console_set_color(COL_ACCENT);

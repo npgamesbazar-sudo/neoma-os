@@ -72,7 +72,7 @@ def main():
     check("installer boot ready", vm.expect("Noema is ready", 40))
     vm.cmd("install", "Type exactly: install confirm-erase-slave",
            name="installer requires explicit confirmation")
-    vm.cmd("install confirm-erase-slave", "install: complete and verified",
+    vm.cmd("install confirm-erase-slave", "install: complete. Slave disk boots",
            timeout=120, name="installer clones system to slave disk")
     vm.stop()
 

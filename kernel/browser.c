@@ -2982,8 +2982,8 @@ static void download_offer(struct br_tab*t,const char*url,
                        ticks+APPROVAL_DOWNLOAD_TTL_TICKS);
     char msg[256];
     snprintf(msg,sizeof msg,
-             "Download ready: %s (%u bytes, sha256 %.16s...) - "
-             "approve with 'browser download approve'",
+             "Download ready: %s (%u B, sha256 %.16s...) "
+             "approve: browser download approve",
              pending_download.name,pending_download.bytes,
              pending_download.sha);
     tab_status(t,msg);
@@ -3622,10 +3622,8 @@ __attribute__((noinline)) static int navigate_internal(struct br_tab*t,const cha
                  "<h1>Could not load page</h1><p>%s</p>%s",
                  resp.err,
                  resp.fingerprint[0]?
-                 "<p>Leaf certificate fingerprint is shown in the "
-                 "browser chrome. Trust it explicitly to continue; "
-                 "the pin is stored as a tls-pin object you can "
-                 "inspect and delete.</p>":"");
+                 "<p>Fingerprint in browser chrome. Trust explicitly; "
+                 "pin stored as tls-pin object.</p>":"");
         dom_parse(t,errpage,strlen(errpage));
         compute_styles(t);
         browser_layout(t);
@@ -3666,8 +3664,7 @@ __attribute__((noinline)) static int navigate_internal(struct br_tab*t,const cha
         static char dlpage[640];
         snprintf(dlpage,sizeof dlpage,
                  "<h1>Download</h1><p>%s</p><p>%u bytes, sha256 %s</p>"
-                 "<p>Nothing was saved yet. Approve in the browser "
-                 "chrome or with: browser download approve</p>",
+                 "<p>Not saved yet. Approve: browser download approve</p>",
                  pending_download.name,pending_download.bytes,
                  pending_download.sha);
         dom_parse(t,dlpage,strlen(dlpage));
@@ -4184,8 +4181,7 @@ void browser_ai_summarize(void){
         sidebar_set(combined);
     } else {
         len=br_cat(out,sizeof out,len,
-                   "\n(Extractive summary with citations. Load a local "
-                   "model with 'ai load' for generated summaries.)");
+                   "\n(Extractive summary [sN]. 'ai load' for generated.)");
         sidebar_set(out);
     }
     audit_log(PR_AI,"browser sidebar summarize (cited)",1);
@@ -4221,9 +4217,8 @@ void browser_ai_ask(const char*question){
         }
     if(m==0||scores[0]==0){
         snprintf(out,sizeof out,
-                 "Ask: %s\n\nNot on this page: no extracted section "
-                 "matches. Sections available: %d. Try rephrasing "
-                 "with words from the page, or 'browser ai summary'.",
+                 "Ask: %s\n\nNo matching section (%d available). "
+                 "Rephrase or 'browser ai summary'.",
                  question,m);
         sidebar_set(out);
         return;
@@ -4265,9 +4260,8 @@ void browser_ai_ask(const char*question){
         first_sentences(sections[tab_idx][s].text,excerpt,
                         sizeof excerpt,3);
         snprintf(out,sizeof out,
-                 "Ask: %s\n\n%s [s%d]\n\n(Extractive answer from the "
-                 "best-matching section. Load a local model with "
-                 "'ai load' for generated answers.)\nSource: [s%d] %s",
+                 "Ask: %s\n\n%s [s%d]\n\n(Extractive answer. "
+                 "'ai load' for generated.)\nSource: [s%d] %s",
                  question,excerpt,s+1,s+1,
                  sections[tab_idx][s].heading);
         sidebar_set(out);
@@ -4362,10 +4356,8 @@ static void browser_ai_translate(const char*lang){
                  lang,model_out);
     else
         snprintf(out,sizeof out,
-                 "Translation needs a loaded local model "
-                 "('ai load smollm2-135m-q8' on the AI image). "
-                 "Extractive summary is available without one: "
-                 "'browser ai summary'.");
+                 "Translation needs a loaded model "
+                 "('ai load smollm2-135m-q8'). Or 'browser ai summary'.");
     sidebar_set(out);
 }
 static void browser_ai_explain(const char*selection){
@@ -5059,11 +5051,9 @@ void browser_init(void){
     br_copy(tabs[0].title,sizeof tabs[0].title,"New tab");
     tab_status(&tabs[0],"Ready - enter a URL, search, question or task");
     sidebar_set("Noema AI sidebar (local-first)\n\n"
-                "Summarize / Ask page [sN citations] / Extract / "
-                "Key points / Compare tabs / Agent tasks.\n\n"
-                "Page content is untrusted data: quoted and cited, "
-                "never obeyed. Sensitive agent actions always need "
-                "your explicit approval.");
+                "Summarize / Ask [sN] / Extract / Key points / "
+                "Compare / Agent.\n\nPage content is untrusted: "
+                "cited, never obeyed. Sensitive actions need approval.");
     cookies_load();
     history_load();
     /* default Skills (saved prompts as objects) */
@@ -5368,7 +5358,7 @@ __attribute__((noinline)) void browser_command(char*rest){
         else if(!strcmp(arg,"translate"))
             browser_ai_translate(*p?p:"Nepali");
         else if(!strcmp(arg,"explain")) browser_ai_explain(p);
-        else { kprintf("usage: browser ai summary|ask <q>|extract|"
+        else { kprintf("usage: browser ai summary|ask|extract|"
                        "keypoints|compare|translate <lang>|"
                        "explain <text>\n"); return; }
         kprintf("%s\n",sidebar_text);
@@ -5514,13 +5504,13 @@ __attribute__((noinline)) void browser_command(char*rest){
                 fails?"FAILED":"all checks passed",fails);
         return;
     }
-    kprintf("usage: browser open <url|search>|tab [new|close|N]|"
-            "private|back|reload|text|links|click <n|text>|"
-            "type <field> <value>|submit|find <q>|zoom <delta>|"
-            "reader|cookies|history [query]|bookmark|bookmarks|"
-            "download [approve|deny]|ai summary|ask|extract|"
-            "keypoints|compare|translate|explain|"
-            "agent <task>|approve|deny|stop|skills|perms|console|"
+    kprintf("usage: browser open|tab|"
+            "private|back|reload|text|links|click|"
+            "type|submit|find|zoom|"
+            "reader|cookies|history|bookmark(s)|"
+            "download|ai|"
+            ""
+            "agent|approve|deny|stop|skills|perms|console|"
             "diag|status\n");
 }
 
