@@ -385,6 +385,16 @@ def main():
            "held for you", name="AI write held (no WRITE capability)")
     vm.cmd("approve", "note 'shopping' saved", name="user approval executes held action")
     vm.cmd("cat shopping", "buy oat milk")
+    # approval expiry: ttl command governs held actions (tranche 2+3)
+    vm.cmd("approval ttl 1", "approval ttl set to 1 s",
+           name="approval ttl command")
+    vm.cmd("do create a note called ttltest saying too late",
+           "held for you", name="held action armed with 1s ttl")
+    time.sleep(1.6)
+    vm.cmd("approve", "approval expired/requester gone",
+           name="expired approval dropped, nothing executed")
+    vm.cmd("approval ttl 120", "approval ttl set to 120 s",
+           name="approval ttl restored")
     vm.cmd("caps", "ai-agent", name="capability table")
     vm.cmd("sandbox", "DENIED by capability gate",
            name="sandbox app cell write denied", timeout=20)

@@ -612,6 +612,7 @@ int pack_spawn_service(const char*name,int*is_embed_out){
     opts.demand_va=USER_DEMAND_VA;
     opts.demand_size=USER_DEMAND_SIZE;
     opts.demand_cap=demand_cap;
+    opts.rights_ceiling=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
     const u8*blob=is_embed?user_embed_service_start:user_llm_service_start;
     u32 blob_len=is_embed?
         (u32)(user_embed_service_end-user_embed_service_start):
@@ -652,6 +653,7 @@ int pack_spawn_voice(const char*name,const u8*blob,u32 blob_len,
     opts.demand_va=USER_DEMAND_VA;
     opts.demand_size=USER_DEMAND_SIZE;
     opts.demand_cap=demand_cap;
+    opts.rights_ceiling=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
     int pid=task_create_user2("voice-service",blob,blob_len,PR_AI,&opts);
     if(pid>=0) audit_log(PR_AI,"voice cell spawned",1);
     return pid;

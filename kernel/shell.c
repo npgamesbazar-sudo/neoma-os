@@ -73,6 +73,23 @@ static int diag_check(const char*name,int pass){
     kprintf("%s\n",name);
     return pass?0:1;
 }
+/* audit scan for diag negative controls: an entry with this exact
+ * action+allowed flag among the newest `window` entries */
+int diag_audit_seen(const char*action,int allowed,int window){
+    int n=0;
+    for(int i=0;i<window;i++){
+        char buf[44]; int al=-1;
+        if(audit_at(i,NULL,NULL,&al,buf,sizeof buf)!=0) break;
+        if(al==allowed&&strcmp(buf,action)==0) n++;
+    }
+    return n;
+}
+static int diag_spawn_wait(const char*name,const u8*blob,u32 len,
+                           struct cell_spawn*o){
+    int id=task_create_user2(name,blob,len,PR_APP,o),w=0;
+    while(id>0&&tasks[id].state!=TASK_DEAD&&w++<500) sleep_ticks(1);
+    return id>0&&tasks[id].state==TASK_DEAD?tasks[id].exit_code:-1;
+}
 int diag_run(int verbose){
     int fails=0;
     if(verbose) heading("self-diagnostics");
@@ -171,6 +188,65 @@ int diag_run(int verbose){
             kprintf("       diagxmm exits a=%d b=%d c=%d (42 = pass)\n",
                     ea,eb,ec);
     } else if(verbose) kprintf("  [skip] SSE state test (no SSE or not from shell)\n");
+    /* per-cell rights ceiling + budgets (merge tranche item 2).
+     * Negative controls: diagcell exits 42 only if obj_create is
+     * DENIED; here PR_APP is temporarily granted WRITE, so only the
+     * spawn-time ceiling (READ) can deny it - without ceiling
+     * enforcement the create succeeds and diagcell exits 3. Budget
+     * cells are workers that would run forever without enforcement. */
+    if(current_task && current_task->id!=0){
+        u32 saved=cap_rights_of(PR_APP);
+        cap_grant(PR_APP,RIGHT_WRITE,0);
+        struct cell_spawn o; memset(&o,0,sizeof o);
+        o.rights_ceiling=RIGHT_READ;
+        int ec=diag_spawn_wait("diagceil",user_diagcell_start,
+            (u32)(user_diagcell_end-user_diagcell_start),&o);
+        if(!(saved&RIGHT_WRITE)) cap_revoke(PR_APP,RIGHT_WRITE);
+        obj_delete(PR_USER,"__diag_pwned__");
+        fails+=diag_check("rights ceiling denies beyond manifest",
+            ec==42&&diag_audit_seen("ceiling: create object",0,32));
+        /* budget/quota: worker would run forever without enforcement */
+        static const struct {int budget;int exit;const char*audit,*name;}
+        bk[2]={{1,-14,"syscall budget exceeded","syscall budget kill audited"},
+               {0,-13,"cell quota exhausted - reaped",
+                "tick quota kill audited once"}};
+        for(int i=0;i<2;i++){
+            memset(&o,0,sizeof o);
+            if(bk[i].budget) o.syscall_budget=5; else o.quota_ticks=5;
+            u32 ac0=audit_count();
+            ec=diag_spawn_wait("diagbudget",user_worker_start,
+                (u32)(user_worker_end-user_worker_start),&o);
+            int seen=diag_audit_seen(bk[i].audit,0,(int)(audit_count()-ac0));
+            fails+=diag_check(bk[i].name,ec==bk[i].exit&&seen==1);
+        }
+    } else if(verbose) kprintf("  [skip] ceiling/budget tests (not from shell)\n");
+    /* approval stamp: fresh passes once; expired/wrong-generation
+     * denied + audited (tranche item 3) */
+    {
+        struct approval_stamp st;
+        approval_stamp_set(&st,approval_deadline_tick(0));
+        int fresh=approval_stamp_check(&st,"diag approval")==0;
+        int replay=approval_stamp_check(&st,"diag approval")!=0;
+        approval_stamp_set(&st,approval_deadline_tick(0));
+        st.expiry_tick=1;
+        int expired=approval_stamp_check(&st,"diag approval")!=0&&
+            diag_audit_seen("approval expired: diag approval",0,8);
+        approval_stamp_set(&st,approval_deadline_tick(0));
+        st.requester_generation^=0xFFFFu;
+        int wrong=approval_stamp_check(&st,"diag approval")!=0&&
+            diag_audit_seen("approval requester gone: diag approval",0,8);
+        fails+=diag_check("approval expiry+requester binding",
+                          fresh&&replay&&expired&&wrong);
+    }
+    /* robot cell safety (virtual body): obstacle refusal, lease
+     * expiry, ESTOP latch, malformed/unknown refusal. Approval
+     * gating lives in robot_cmd.c above the cell and is covered
+     * by shell-level tests (tools/test_robot.py). Placed after the
+     * tranche items 2+3 diag blocks on rebase; both preserved. */
+    if(current_task && current_task->id!=0){
+        fails+=diag_check("robot cell safety (virtual body lease/estop/obstacle)",
+                          robot_diag()==0);
+    } else if(verbose) kprintf("  [skip] robot cell test (run 'diag' from shell)\n");
     /* disk */
     if(ata_sectors()){
         u8 sector[512];
@@ -205,6 +281,7 @@ static void cmd_help(void){
 "  wasm [list|info|load|run|start|stop|diag]   WASM app runtime\n"
             "  ai [status|models|load|ask|chat|plan|remember|diag]       local AI service\n"
 "  voice [status|listen|speak <text>|stop|confirm|mic grant|mic revoke]  speech (en) + mic gate\n"
+"  robot [ping|forward|scan|stop|estop|approve]  robot cell\n"
 "  desktop [status|open <app>|demo|ask|diag]   graphical desktop\n"
 "  browser [open <url>|tab|ai|agent|cookies|history|diag]  AI web browser\n"
 "  net [status|dhcp|dns|ping|tcp|udp|http|https|tlsdiag|diag] network\n"
@@ -241,9 +318,9 @@ static void rights_str(u32 rights,char*out){
         {RIGHT_READ,"READ"},{RIGHT_WRITE,"WRITE"},{RIGHT_EXEC,"EXEC"},
         {RIGHT_NET,"NET"},{RIGHT_SYS,"SYS"},{RIGHT_CLOUD,"CLOUD"},
         {RIGHT_INPUT,"INPUT"},{RIGHT_IPC,"IPC"},{RIGHT_AI,"AI"},
-        {RIGHT_GUI,"GUI"}};
+        {RIGHT_GUI,"GUI"},{RIGHT_ROBOT,"ROBOT"}};
     out[0]=0;
-    for(int i=0;i<10;i++) if(rights&table[i].bit){
+    for(int i=0;i<11;i++) if(rights&table[i].bit){
         if(out[0]) strcat(out," ");
         strcat(out,table[i].name);
     }
@@ -257,13 +334,14 @@ static int parse_right(const char*s,u32*out){
         {"gui",RIGHT_GUI},{"network",RIGHT_NET},{"mic",RIGHT_MIC},
         {"camera",RIGHT_CAMERA},{"screen",RIGHT_SCREEN},
         {"screen-ctrl",RIGHT_SCREEN_CTRL},
-        {"voice-clone",RIGHT_VOICE_CLONE}};
-    for(int i=0;i<16;i++) if(strcasecmp(s,table[i].name)==0){ *out=table[i].bit; return 0; }
+        {"voice-clone",RIGHT_VOICE_CLONE},{"robot",RIGHT_ROBOT}};
+    for(int i=0;i<17;i++) if(strcasecmp(s,table[i].name)==0){ *out=table[i].bit; return 0; }
     return -1;
 }
 static int parse_principal(const char*s){
     if(strcasecmp(s,"ai")==0||strcasecmp(s,"ai-agent")==0) return PR_AI;
     if(strcasecmp(s,"app")==0||strcasecmp(s,"sandbox")==0) return PR_APP;
+    if(strcasecmp(s,"robot")==0||strcasecmp(s,"robot-cell")==0) return PR_ROBOT;
     return -1;
 }
 
@@ -282,12 +360,14 @@ static void shell_exec(char*line){
     else if(!strcmp(cmd,"do")||!strcmp(cmd,"intent")||!strcmp(cmd,"ask"))
         intent_handle(rest);
     else if(!strcmp(cmd,"approve")) intent_approve_pending();
+    else if(!strcmp(cmd,"approval")) approval_ttl_command(rest);
     else if(!strcmp(cmd,"automations")) automations_print();
     else if(!strcmp(cmd,"wasm")) wasm_command(rest);
     else if(!strcmp(cmd,"install")) install_command(rest);
     else if(!strcmp(cmd,"update")) update_command(rest);
     else if(!strcmp(cmd,"ai")) ai_command(rest);
     else if(!strcmp(cmd,"voice")) voice_command(rest);
+    else if(!strcmp(cmd,"robot")) robot_command(rest);
     else if(!strcmp(cmd,"desktop")||!strcmp(cmd,"gui")) gui_command(rest);
     else if(!strcmp(cmd,"browser")||!strcmp(cmd,"web")) browser_command(rest);
     else if(!strcmp(cmd,"health")) health_print();

@@ -112,9 +112,12 @@ static int spawn_service(const struct ai_model*m){
         if(chunk>512) chunk=512;
         memcpy(preload+AI_MODEL_OFFSET+s*512,sector,chunk);
     }
-    int pid=task_create_user_arena("ai-service",user_ai_service_start,
-        (u32)(user_ai_service_end-user_ai_service_start),
-        preload,AI_MODEL_OFFSET+model_len,AI_ARENA_SIZE,PR_AI);
+    struct cell_spawn opts; memset(&opts,0,sizeof opts);
+    opts.preload=preload; opts.preload_len=AI_MODEL_OFFSET+model_len;
+    opts.arena_size=AI_ARENA_SIZE;
+    opts.rights_ceiling=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
+    int pid=task_create_user2("ai-service",user_ai_service_start,
+        (u32)(user_ai_service_end-user_ai_service_start),PR_AI,&opts);
     kfree(preload);
     return pid;
 }
@@ -632,6 +635,7 @@ struct plan_step {
 };
 static struct plan_step pending_plan[PLAN_MAX_STEPS];
 static int pending_plan_count;
+static struct approval_stamp pending_plan_stamp;
 
 static int plan_verb_info(const char*verb,int*sensitive){
     static const struct { const char*verb; int sensitive; } verbs[]={
@@ -782,7 +786,9 @@ static int plan_validate_execute(const char*text,const char*source){
         return -1;
     }
     kprintf("ai plan (%s): %d step(s) validated\n",source,count);
-    pending_plan_count=0;
+    if(pending_plan_count>0)
+        audit_log(PR_AI,"held plan replaced",0);
+    pending_plan_count=0; pending_plan_stamp.expiry_tick=0;
     for(int i=0;i<count;i++){
         kprintf("  %d. %s %s%s\n",i+1,steps[i].verb,steps[i].arg,
                 steps[i].sensitive?"  [sensitive: needs approval]":"");
@@ -792,10 +798,12 @@ static int plan_validate_execute(const char*text,const char*source){
             plan_execute_step(&steps[i]);
         }
     }
-    if(pending_plan_count>0)
+    if(pending_plan_count>0){
+        approval_stamp_set(&pending_plan_stamp,approval_deadline_tick(0));
         kprintf("ai plan: %d sensitive step(s) held - "
                 "'ai plan approve' to run, 'ai plan cancel' to discard\n",
                 pending_plan_count);
+    }
     return count;
 }
 static void ai_plan_command(char*rest){
@@ -803,6 +811,12 @@ static void ai_plan_command(char*rest){
     if(!strcmp(rest,"approve")){
         if(pending_plan_count==0){
             kprintf("ai plan: nothing held for approval\n");
+            return;
+        }
+        if(approval_stamp_check(&pending_plan_stamp,"held plan")!=0){
+            pending_plan_count=0;
+            kprintf("ai plan: approval expired/requester gone - "
+                    "held step(s) dropped, nothing executed\n");
             return;
         }
         kprintf("ai plan: approved by user, executing %d step(s)\n",
@@ -817,7 +831,7 @@ static void ai_plan_command(char*rest){
         kprintf("ai plan: %d held step(s) discarded, nothing executed\n",
                 pending_plan_count);
         audit_log(PR_USER,"plan cancelled",1);
-        pending_plan_count=0;
+        pending_plan_count=0; pending_plan_stamp.expiry_tick=0;
         return;
     }
     if(!*rest){
@@ -1076,6 +1090,15 @@ static void ai_diag(void){
         pending_plan_count=0;
         fails+=diag_check_ai("sensitive plan step held for approval",
                              rc==1&&held);
+        for(int i=0;i<2;i++){
+            rc=plan_validate_execute("1. delete welcome","diag");
+            if(i) pending_plan_stamp.requester_generation^=0xFFFFu;
+            else pending_plan_stamp.expiry_tick=1;
+            ai_plan_command("approve");
+            fails+=diag_check_ai(i?"wrong-requester plan denied":
+                                 "expired plan approval: no exec",
+                rc==1&&pending_plan_count==0&&obj_find("welcome")!=NULL);
+        }
     }
     /* remember/forget roundtrip */
     {

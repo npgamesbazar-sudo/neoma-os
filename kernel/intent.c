@@ -27,12 +27,58 @@ static void plan_header(const char*intent,const char*cap_name,u32 right){
 /* ---- held action awaiting user approval ---- */
 static struct {
     int valid; int kind;              /* 1=create note 2=delete 3=cleanup */
+    struct approval_stamp stamp;      /* expiry + requester binding */
     char name[OBJ_NAME_MAX];
     char content[512];
 } pending;
 
+/* ---- approval expiry (shared with browser agent token) ---- */
+static int approval_ttl_secs=APPROVAL_TTL_DEFAULT_SECS;
+u32 approval_deadline_tick(int cap_secs){
+    int secs=approval_ttl_secs;
+    if(cap_secs>0&&secs>cap_secs) secs=cap_secs;
+    return ticks+(u32)secs*100;
+}
+int approval_expired(u32 deadline_tick){
+    return (i32)(ticks-deadline_tick)>=0;
+}
+void approval_ttl_command(char*args){
+    /* `approval ttl <secs>` 1..600; audited, non-persistent */
+    while(*args==' ') args++;
+    char*num=NULL;
+    if(!strncmp(args,"ttl",3)&&(args[3]==' '||!args[3])){
+        num=args+3;
+        while(*num==' ') num++;
+        if(!*num) num=NULL;
+    }
+    if(!num){
+        kprintf("approval ttl is %d s (usage: approval ttl <1-600>)\n",
+                approval_ttl_secs);
+        return;
+    }
+    int secs=atoi(num);
+    if(secs<1||secs>600){
+        kprintf("approval ttl must be 1..600 seconds\n");
+        return;
+    }
+    approval_ttl_secs=secs;
+    audit_log(PR_USER,"approval ttl changed",1);
+    kprintf("approval ttl set to %d s (until reboot)\n",secs);
+}
+static void pending_arm(int kind){
+    if(pending.valid&&!approval_expired(pending.stamp.expiry_tick))
+        audit_log(PR_AI,"held approval superseded",0);
+    pending.valid=1; pending.kind=kind;
+    approval_stamp_set(&pending.stamp,approval_deadline_tick(0));
+}
+
 int intent_approve_pending(void){
     if(!pending.valid){ kprintf("nothing is waiting for approval\n"); return -1; }
+    if(approval_stamp_check(&pending.stamp,"held AI action")!=0){
+        pending.valid=0;
+        kprintf("approval expired/requester gone; dropped. ask again.\n");
+        return -1;
+    }
     int kind=pending.kind;
     pending.valid=0;
     audit_log(PR_USER,"approved held AI action",1);
@@ -260,7 +306,7 @@ void intent_handle(char*sentence){
             int rc=obj_delete(PR_AI,o->name);
             kprintf(rc==0?"deleted '%s' (I hold WRITE right now).\n":"delete failed.\n",o->name);
         } else {
-            pending.valid=1; pending.kind=2;
+            pending_arm(2);
             strncpy(pending.name,o->name,sizeof pending.name-1);
             audit_log(PR_AI,"delete object (held for approval)",0);
             console_set_color(COL_AMBER);
@@ -305,7 +351,7 @@ void intent_handle(char*sentence){
             kprintf(rc==0?"saved (I hold WRITE right now). 'sync' persists it.\n"
                          :"save failed (rc=%d)\n",rc);
         } else {
-            pending.valid=1; pending.kind=1;
+            pending_arm(1);
             strncpy(pending.name,name,sizeof pending.name-1);
             strncpy(pending.content,content,sizeof pending.content-1);
             audit_log(PR_AI,"create note (held for approval)",0);
@@ -325,7 +371,7 @@ void intent_handle(char*sentence){
             audit_log(PR_AI,"compact heap",1);
             kprintf("heap compacted, %u bytes merged.\n",merged);
         } else {
-            pending.valid=1; pending.kind=3;
+            pending_arm(3);
             audit_log(PR_AI,"compact heap (held for approval)",0);
             console_set_color(COL_AMBER);
             kprintf("that needs SYS, which I do not hold. type 'approve' to run it.\n");

@@ -43,6 +43,8 @@
 #define SYS_NET_FRAME_RECV 33 /* (buf, max) -> frame len or 0; service only */
 #define SYS_NET_LINK    34  /* (net_link_info*) -> 0; service only */
 #define SYS_HTTPS_GET   35  /* (https_args*) -> bytes or negative; NET */
+#define SYS_ROBOT_SEND  36  /* (buf, len<=128) -> sent; robot principal + RIGHT_ROBOT */
+#define SYS_ROBOT_RECV  37  /* (buf, max, timeout_ticks) -> line len/0; robot only */
 struct https_args {
     unsigned int url;           /* user pointer */
     unsigned int url_len;

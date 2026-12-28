@@ -35,6 +35,18 @@ u32 syscall_entry(u32 esp){
     int principal=t?t->principal:PR_APP;
     i32 result=-1;
 
+    /* per-cell syscall budget (merge tranche item 2). Exit/yield/sleep
+     * are exempt so a cell can always leave or block voluntarily;
+     * every other gate crossing counts. Breach kills + audits. */
+    if(t&&t->syscall_budget&&num!=SYS_EXIT&&num!=SYS_YIELD&&
+       num!=SYS_SLEEP&&++t->syscall_used>t->syscall_budget){
+        t->exit_code=-14;             /* syscall budget exceeded */
+        audit_log(principal,"syscall budget exceeded",0);
+        task_set_dead(t);
+        regs[7]=(u32)-14;
+        return sched_switch(esp,0);
+    }
+
     switch(num){
         case SYS_EXIT:
             if(t){ t->exit_code=(int)a; task_set_dead(t); }
@@ -67,7 +79,7 @@ u32 syscall_entry(u32 esp){
         case SYS_OBJ_READ: {
             char name[OBJ_NAME_MAX];
             if(copy_from_user_str(t,name,a,sizeof name)<0){ result=-1; break; }
-            if(!cap_check(principal,RIGHT_READ,"read object")){ result=-3; break; }
+            if(!cap_check_cell(t,RIGHT_READ,"read object")){ result=-3; break; }
             struct object*o=obj_find(name);
             if(!o){ result=-2; break; }
             u32 n=o->len<c?o->len:c;
@@ -82,15 +94,21 @@ u32 syscall_entry(u32 esp){
                copy_from_user_str(t,content,b,sizeof content)<0){
                 result=-1; break;
             }
+            if(!cap_check_cell(t,RIGHT_WRITE,"create object")){
+                result=-3; break;
+            }
             result=obj_create(principal,name,"app object",content);
             break;
         }
         case SYS_NET_PING:
+            if(!cap_check_cell(t,RIGHT_NET,"network ping")){
+                result=-3; break;
+            }
             result=net_ping_as(principal);
             break;
         case SYS_INPUT_READ: {
             /* line-buffered, kernel-echoed input; app never touches devices */
-            if(!cap_check(principal,RIGHT_INPUT,"read keyboard input")){
+            if(!cap_check_cell(t,RIGHT_INPUT,"read keyboard input")){
                 result=-3; break;
             }
             u32 max=b>256?256:b;
@@ -121,7 +139,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_IPC_SEND: {
-            if(!cap_check(principal,RIGHT_IPC,"ipc send")){ result=-3; break; }
+            if(!cap_check_cell(t,RIGHT_IPC,"ipc send")){ result=-3; break; }
             /* app IPC cap 128; kernel-spawned service cells (net,
              * ai/llm/embed) return socket data / embedding vectors
              * in larger internal messages. Apps stay capped. */
@@ -154,7 +172,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_IPC_RECV: {
-            if(!cap_check(principal,RIGHT_IPC,"ipc receive")){ result=-3; break; }
+            if(!cap_check_cell(t,RIGHT_IPC,"ipc receive")){ result=-3; break; }
             if(!t||b==0||!user_range_ok(t,a,b,1)){ result=-1; break; }
             u32 deadline=ticks+c;
             for(;;){
@@ -182,7 +200,7 @@ u32 syscall_entry(u32 esp){
             result=t?t->ipc_last_sender:-1;
             break;
         case SYS_IPC_FIND: {
-            if(!cap_check(principal,RIGHT_IPC,"ipc find peer")){ result=-3; break; }
+            if(!cap_check_cell(t,RIGHT_IPC,"ipc find peer")){ result=-3; break; }
             char name[32];
             if(b>=sizeof name||copy_from_user(t,name,a,b)!=0){
                 result=-1; break;
@@ -203,11 +221,12 @@ u32 syscall_entry(u32 esp){
             char prompt[260];
             if(copy_from_user(t,prompt,a,b)!=0){ result=-1; break; }
             prompt[b]=0;
+            if(!cap_check_cell(t,RIGHT_AI,"ai ask")){ result=-3; break; }
             result=ai_kernel_ask(principal,t?t->id:-1,prompt,b,c,70,0);
             break;
         }
         case SYS_AI_RECV: {
-            if(!cap_check(principal,RIGHT_AI,"ai receive")){ result=-3; break; }
+            if(!cap_check_cell(t,RIGHT_AI,"ai receive")){ result=-3; break; }
             if(!t||b==0||!user_range_ok(t,a,b,1)){ result=-1; break; }
             char chunk[128];
             int done=0;
@@ -220,7 +239,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_GUI_CREATE: {
-            if(!cap_check(principal,RIGHT_GUI,"create window")){
+            if(!cap_check_cell(t,RIGHT_GUI,"create window")){
                 result=-3; break;
             }
             char title[40];
@@ -233,7 +252,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_GUI_DRAW: {
-            if(!cap_check(principal,RIGHT_GUI,"draw window")){
+            if(!cap_check_cell(t,RIGHT_GUI,"draw window")){
                 result=-3; break;
             }
             struct gui_draw_args args;
@@ -247,7 +266,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_GUI_IMAGE: {
-            if(!cap_check(principal,RIGHT_GUI,"draw image")){
+            if(!cap_check_cell(t,RIGHT_GUI,"draw image")){
                 result=-3; break;
             }
             struct gui_image_args args;
@@ -267,7 +286,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_GUI_POLL: {
-            if(!cap_check(principal,RIGHT_GUI,"poll window events")){
+            if(!cap_check_cell(t,RIGHT_GUI,"poll window events")){
                 result=-3; break;
             }
             if(!user_range_ok(t,c,16,1)){ result=-1; break; }
@@ -277,26 +296,26 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_GUI_CLOSE: {
-            if(!cap_check(principal,RIGHT_GUI,"close window")){
+            if(!cap_check_cell(t,RIGHT_GUI,"close window")){
                 result=-3; break;
             }
             result=gui_sys_close(t?t->id:-1,(int)a);
             break;
         }
         case SYS_SOCK_CREATE:
-            if(!cap_check(principal,RIGHT_NET,"socket create")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket create")){
                 result=-3; break;
             }
             result=net_sock_create(t?t->id:-1,(int)a);
             break;
         case SYS_SOCK_CONNECT:
-            if(!cap_check(principal,RIGHT_NET,"socket connect")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket connect")){
                 result=-3; break;
             }
             result=net_sock_connect(t?t->id:-1,(int)a,b,(u16)c);
             break;
         case SYS_SOCK_SEND: {
-            if(!cap_check(principal,RIGHT_NET,"socket send")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket send")){
                 result=-3; break;
             }
             if(c>1024){ result=-7; break; }
@@ -306,7 +325,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_SOCK_RECV: {
-            if(!cap_check(principal,RIGHT_NET,"socket receive")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket receive")){
                 result=-3; break;
             }
             u32 max=c&0xFFFF;
@@ -322,31 +341,31 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_SOCK_CLOSE:
-            if(!cap_check(principal,RIGHT_NET,"socket close")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket close")){
                 result=-3; break;
             }
             result=net_sock_close(t?t->id:-1,(int)a);
             break;
         case SYS_SOCK_BIND:
-            if(!cap_check(principal,RIGHT_NET,"socket bind")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket bind")){
                 result=-3; break;
             }
             result=net_sock_bind(t?t->id:-1,(int)a,(u16)b);
             break;
         case SYS_SOCK_LISTEN:
-            if(!cap_check(principal,RIGHT_NET,"socket listen")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket listen")){
                 result=-3; break;
             }
             result=net_sock_listen(t?t->id:-1,(int)a);
             break;
         case SYS_SOCK_ACCEPT:
-            if(!cap_check(principal,RIGHT_NET,"socket accept")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket accept")){
                 result=-3; break;
             }
             result=net_sock_accept(t?t->id:-1,(int)a,(int)b);
             break;
         case SYS_SOCK_SENDTO: {
-            if(!cap_check(principal,RIGHT_NET,"socket sendto")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket sendto")){
                 result=-3; break;
             }
             struct sock_io_args args;
@@ -363,7 +382,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_SOCK_RECVFROM: {
-            if(!cap_check(principal,RIGHT_NET,"socket recvfrom")){
+            if(!cap_check_cell(t,RIGHT_NET,"socket recvfrom")){
                 result=-3; break;
             }
             struct sock_io_args args;
@@ -391,7 +410,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_DNS_RESOLVE: {
-            if(!cap_check(principal,RIGHT_NET,"dns resolve")){
+            if(!cap_check_cell(t,RIGHT_NET,"dns resolve")){
                 result=-3; break;
             }
             char name[128];
@@ -405,7 +424,7 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_HTTPS_GET: {
-            if(!cap_check(principal,RIGHT_NET,"https fetch")){
+            if(!cap_check_cell(t,RIGHT_NET,"https fetch")){
                 result=-3; break;
             }
             struct https_args args;
@@ -434,7 +453,8 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_NET_FRAME_SEND: {
-            if(principal!=PR_NET){
+            if(principal!=PR_NET||
+               (t&&t->rights_ceiling&&!(t->rights_ceiling&RIGHT_NET))){
                 audit_log(principal,"raw frame send",0);
                 result=-3; break;
             }
@@ -446,7 +466,8 @@ u32 syscall_entry(u32 esp){
             break;
         }
         case SYS_NET_FRAME_RECV: {
-            if(principal!=PR_NET){
+            if(principal!=PR_NET||
+               (t&&t->rights_ceiling&&!(t->rights_ceiling&RIGHT_NET))){
                 audit_log(principal,"raw frame receive",0);
                 result=-3; break;
             }
@@ -468,6 +489,50 @@ u32 syscall_entry(u32 esp){
             struct net_link_info info;
             virtio_link_info(&info);
             result=copy_to_user(t,a,&info,sizeof info)==0?0:-1;
+            break;
+        }
+        case SYS_ROBOT_SEND: {
+            /* Robot body link: only the robot principal, and only
+             * while it holds RIGHT_ROBOT (revocable/expirable via
+             * the normal capability path). Allowed use is audited
+             * per command in robot_cmd.c, not per syscall, so the
+             * 128-entry audit ring is not flooded by line traffic;
+             * denials are audited here. */
+            if(principal!=PR_ROBOT ||
+               !(cap_rights_of(principal)&RIGHT_ROBOT)){
+                audit_log(principal,"robot serial send",0);
+                result=-3; break;
+            }
+            if(b==0||b>128){ result=-7; break; }
+            u8 line[128];
+            if(copy_from_user(t,line,a,b)!=0){ result=-1; break; }
+            result=robot_serial_send(line,b);
+            break;
+        }
+        case SYS_ROBOT_RECV: {
+            if(principal!=PR_ROBOT ||
+               !(cap_rights_of(principal)&RIGHT_ROBOT)){
+                audit_log(principal,"robot serial receive",0);
+                result=-3; break;
+            }
+            if(b==0||b>128||!user_range_ok(t,a,b,1)){
+                result=-1; break;
+            }
+            char line[128];
+            u32 len=0;
+            u32 deadline=ticks+c;
+            for(;;){
+                int ch=robot_serial_poll();
+                if(ch>=0){
+                    if(len<b) line[len++]=(char)ch;
+                    if(ch=='\n') break;
+                    continue;
+                }
+                if((i32)(ticks-deadline)>=0) break;
+                sleep_ticks(1);
+            }
+            if(len&&copy_to_user(t,a,line,len)!=0) result=-1;
+            else result=(i32)len;
             break;
         }
         default:

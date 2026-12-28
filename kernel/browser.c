@@ -2955,11 +2955,14 @@ static void page_plain_text(struct br_tab*t,char*out,int max){
 
 /* ---------------- downloads (approved, hashed, disk region) ------ */
 struct br_download { char name[96]; char url[320]; u32 bytes;
-                     char sha[65]; int pending; };
+                     char sha[65]; int pending;
+                     struct approval_stamp stamp; };
 static struct br_download pending_download;
 static u8 download_buf[128*1024];
 static void download_offer(struct br_tab*t,const char*url,
                            const u8*data,int len){
+    if(pending_download.pending)
+        audit_log(PR_AI,"pending download replaced",0);
     memset(&pending_download,0,sizeof pending_download);
     br_copy(pending_download.url,sizeof pending_download.url,url);
     const char*slash=strrchr(url,'/');
@@ -2975,6 +2978,8 @@ static void download_offer(struct br_tab*t,const char*url,
     noema_sha256_final(&ctx,digest);
     br_hex32(digest,pending_download.sha);
     pending_download.pending=1;
+    approval_stamp_set(&pending_download.stamp,
+                       ticks+APPROVAL_DOWNLOAD_TTL_TICKS);
     char msg[256];
     snprintf(msg,sizeof msg,
              "Download ready: %s (%u bytes, sha256 %.16s...) - "
@@ -2986,6 +2991,11 @@ static void download_offer(struct br_tab*t,const char*url,
 }
 static int download_approve(void){
     if(!pending_download.pending) return -1;
+    if(approval_stamp_check(&pending_download.stamp,
+                            "browser download")!=0){
+        pending_download.pending=0;
+        return -1;   /* expired/requester gone: nothing stored */
+    }
     /* write to download region with header sector */
     u8 header[512]; memset(header,0,sizeof header);
     memcpy(header,"NOED",4);
@@ -3188,6 +3198,8 @@ __attribute__((noinline)) static void renderer_spawn(struct br_tab*t){
     opts.demand_size=64u*1024*1024;
     opts.demand_cap=32u*1024*1024;
     opts.stack_size=1024*1024;
+    opts.rights_ceiling=RIGHT_IPC;   /* broker IPC only, even if granted more */
+    opts.syscall_budget=4000000;     /* per tab lifetime; quota_ticks 0 */
     int pid=task_create_user2("renderer",renderer_blob,
                               (u32)renderer_blob_len,PR_RENDERER,&opts);
     if(pid<0){ js_log("[js] renderer cell spawn failed"); return; }
@@ -3439,6 +3451,9 @@ static int agent_cell_run(int cmd,const char*arg,char*out,int max,
     opts.demand_size=16u*1024*1024;
     opts.demand_cap=12u*1024*1024;
     opts.stack_size=512*1024;
+    opts.rights_ceiling=RIGHT_IPC;
+    opts.quota_ticks=30000;          /* 300 s running CPU per agent task */
+    opts.syscall_budget=1000000;
     int pid=task_create_user2("agent-cell",agent_blob,
                               (u32)agent_blob_len,PR_AGENT,&opts);
     if(pid<0){ audit_log(PR_AGENT,"agent cell spawn failed",0);
@@ -4490,6 +4505,7 @@ struct br_agent_task {
     u32 audit_chain;
     int audit_entries;
     char pending_token[40];
+    struct approval_stamp pending_stamp;
     char pending_origin[160];
     struct br_action pending;
     int has_pending;
@@ -4713,6 +4729,8 @@ static int agent_propose(struct br_action*a,int node,int form){
         return agent_execute(a,node,form);
     }
     if(decision==1){
+        if(agent.has_pending)
+            audit_log(PR_AI,"agent approval replaced",0);
         agent.pending=*a;
         agent.has_pending=1;
         { struct br_url pu;
@@ -4724,6 +4742,8 @@ static int agent_propose(struct br_action*a,int node,int form){
         agent.pending_form=form;
         agent_make_token(a,agent.pending_token,
                          sizeof agent.pending_token);
+        approval_stamp_set(&agent.pending_stamp,
+            approval_deadline_tick(AGENT_TOKEN_TTL_CAP_SECS));
         char msg[320];
         snprintf(msg,sizeof msg,
                  "agent APPROVAL NEEDED: %s %s (%s). "
@@ -4758,6 +4778,14 @@ void browser_agent_approve(void){
         agent.has_pending=0;
         audit_log(PR_AI,"agent approval token missing",0);
         return;
+    }
+    if(approval_stamp_check(&agent.pending_stamp,"agent action")!=0){
+        br_copy(agent_status,sizeof agent_status,
+                "agent: approval expired/requester gone - dropped, "
+                "re-request needed");
+        agent.has_pending=0;
+        agent.pending_token[0]=0;
+        return;   /* stamp check audited the denial (single entry) */
     }
     { struct br_url pu; char now_origin[160]="";
       if(br_url_parse(cur_tab()->url,&pu)==0)
@@ -5599,6 +5627,31 @@ __attribute__((noinline)) int browser_diag(void){
     a.type=ACT_SUBMIT; a.provenance=PROV_USER;
     fails+=diag_line("validator: submit always approval",
                      agent_validate(&a,reason,sizeof reason)==1);
+    memset(&a,0,sizeof a);
+    a.type=ACT_PAY; a.provenance=PROV_MODEL;
+    int steps_before=agent.steps_used;
+    int prop=agent_propose(&a,-1,-1);
+    agent.pending_stamp.expiry_tick=1;
+    browser_agent_approve();
+    fails+=diag_line("expired agent approval dropped",
+                     prop==1&&!agent.has_pending&&
+                     agent.steps_used==steps_before&&
+                     br_contains_ci(agent_status,"expired"));
+    prop=agent_propose(&a,-1,-1);
+    browser_agent_approve();
+    fails+=diag_line("fresh agent approval still executes",
+                     prop==1&&!agent.has_pending&&
+                     agent.steps_used==steps_before+1);
+    { int saved_pending=pending_download.pending;
+      struct approval_stamp saved_stamp=pending_download.stamp;
+      pending_download.pending=1;
+      approval_stamp_set(&pending_download.stamp,
+                         ticks+APPROVAL_DOWNLOAD_TTL_TICKS);
+      pending_download.stamp.expiry_tick=1;
+      fails+=diag_line("expired download: no store",
+                       download_approve()!=0&&!pending_download.pending);
+      pending_download.pending=saved_pending;
+      pending_download.stamp=saved_stamp; }
     agent=saved_agent;
     br_copy(t->url,sizeof t->url,saved_url);
     /* price parser */

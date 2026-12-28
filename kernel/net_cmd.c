@@ -36,9 +36,11 @@ static int service_alive(void){
 int net_service_pid(void){ return service_alive()?service_pid:-1; }
 
 static int spawn_service(void){
-    return task_create_user("net-service",user_net_service_start,
-                            (u32)(user_net_service_end-
-                                  user_net_service_start),PR_NET);
+    struct cell_spawn opts; memset(&opts,0,sizeof opts);
+    opts.rights_ceiling=RIGHT_NET|RIGHT_IPC;
+    return task_create_user2("net-service",user_net_service_start,
+                             (u32)(user_net_service_end-
+                                   user_net_service_start),PR_NET,&opts);
 }
 void net_autoload(void){
     service_desired=1;

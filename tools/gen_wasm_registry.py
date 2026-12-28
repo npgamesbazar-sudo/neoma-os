@@ -6,6 +6,29 @@ app name/version/description/capabilities/limits."""
 import glob, os, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Manifest capability tokens -> kernel rights. The generated mask is
+# the app cell's spawn-time rights ceiling (merge tranche item 2):
+# effective rights = principal rights AND ceiling. READ is the
+# baseline every app cell already had via PR_APP. Unknown tokens fail
+# the build instead of silently widening or narrowing an app.
+CAP_RIGHTS = {
+    "read": "RIGHT_READ", "write": "RIGHT_WRITE", "exec": "RIGHT_EXEC",
+    "net": "RIGHT_NET", "sys": "RIGHT_SYS", "cloud": "RIGHT_CLOUD",
+    "input": "RIGHT_INPUT", "ipc": "RIGHT_IPC", "ai": "RIGHT_AI",
+    "gui": "RIGHT_GUI", "mic": "RIGHT_MIC", "camera": "RIGHT_CAMERA",
+    "screen": "RIGHT_SCREEN",
+}
+
+def ceiling_expr(caps, path):
+    rights = ["RIGHT_READ"]
+    for tok in caps.replace(",", " ").split():
+        tok = tok.strip().lower()
+        if tok not in CAP_RIGHTS:
+            sys.exit(f"{path}: unknown capability token {tok!r}")
+        if CAP_RIGHTS[tok] not in rights:
+            rights.append(CAP_RIGHTS[tok])
+    return "|".join(rights)
+
 apps = []
 for path in sorted(glob.glob(os.path.join(ROOT, "sdk/apps/*.manifest"))):
     fields = {}
@@ -17,6 +40,7 @@ for path in sorted(glob.glob(os.path.join(ROOT, "sdk/apps/*.manifest"))):
     for required in ("name", "version", "description", "memory_kb", "fuel"):
         if required not in fields:
             sys.exit(f"{path}: missing {required}")
+    fields["_ceiling"] = ceiling_expr(fields.get("capabilities", ""), path)
     apps.append(fields)
 
 os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
@@ -31,9 +55,9 @@ with open(os.path.join(ROOT, "build/wasm_registry.c"), "w") as f:
     for a in apps:
         caps = a.get("capabilities", "")
         sym = a["name"].replace("-", "_")
-        f.write('    { "%s", "%s", "%s", "%s", %s, %s, wasm_blob_%s_start, wasm_blob_%s_end },\n'
+        f.write('    { "%s", "%s", "%s", "%s", %s, %s, %s, wasm_blob_%s_start, wasm_blob_%s_end },\n'
                 % (a["name"], a["version"], a["description"], caps,
-                   a["memory_kb"], a["fuel"], sym, sym))
+                   a["memory_kb"], a["fuel"], a["_ceiling"], sym, sym))
     f.write("};\n")
     f.write(f"const int wasm_app_count = {len(apps)};\n")
 

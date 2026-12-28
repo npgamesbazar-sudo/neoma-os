@@ -56,9 +56,19 @@ static int launch_app(const struct wasm_app*app,int mode,u32 fuel,u32 mem_kb){
     memcpy(preload+WASM_MODULE_OFFSET,app->blob,blob_len);
     char task_name[20];
     snprintf(task_name,sizeof task_name,"wasm-%s",app->name);
-    int pid=task_create_user_data(task_name,user_wasmrt_start,
-                                  (u32)(user_wasmrt_end-user_wasmrt_start),
-                                  preload,preload_len,PR_APP);
+    /* manifest capabilities become the cell's rights ceiling: a later
+     * principal grant (e.g. grant app net) cannot widen an app that
+     * never declared net. Default budgets bound a runaway app cell
+     * even if its fuel accounting were bypassed; interactive apps
+     * block on input (not counted as running ticks). */
+    struct cell_spawn opts; memset(&opts,0,sizeof opts);
+    opts.preload=preload; opts.preload_len=preload_len;
+    opts.rights_ceiling=app->rights_ceiling;
+    opts.quota_ticks=6000;          /* 60 s of running CPU */
+    opts.syscall_budget=250000;
+    int pid=task_create_user2(task_name,user_wasmrt_start,
+                              (u32)(user_wasmrt_end-user_wasmrt_start),
+                              PR_APP,&opts);
     kfree(preload);
     if(pid>0){
         tasks[pid].wasm_mem_kb=mem_kb;
@@ -180,6 +190,27 @@ static void wasm_diag(void){
     cap_revoke(PR_APP,RIGHT_INPUT|RIGHT_IPC);
     if(saved_rights&RIGHT_INPUT) cap_grant(PR_APP,RIGHT_INPUT,0);
     if(saved_rights&RIGHT_IPC) cap_grant(PR_APP,RIGHT_IPC,0);
+    /* manifest ceiling vs principal grant: intruder declares no caps,
+     * so even with WRITE+NET granted to PR_APP its ceiling (READ)
+     * must deny both attempts, audited as ceiling denials. Without
+     * ceiling enforcement obj_create would succeed (allowed audit). */
+    {
+        u32 saved2=cap_rights_of(PR_APP);
+        cap_grant(PR_APP,RIGHT_WRITE|RIGHT_NET,0);
+        int rc2=diag_expect("manifest ceiling vs grant",
+                            "intruder",WASM_MODE_RUN,0,0);
+        int denied_create=diag_audit_seen("ceiling: create object",0,40);
+        int denied_ping=diag_audit_seen("ceiling: network ping",0,40);
+        if(!(saved2&RIGHT_WRITE)) cap_revoke(PR_APP,RIGHT_WRITE);
+        if(!(saved2&RIGHT_NET)) cap_revoke(PR_APP,RIGHT_NET);
+        obj_delete(PR_USER,"pwned");    /* cleanup if it leaked */
+        int pass2=(rc2==0&&denied_create&&denied_ping);
+        console_set_color(pass2?COL_GREEN:COL_RED);
+        kprintf("  [%s] ",pass2?"PASS":"FAIL");
+        console_set_color(COL_FG);
+        kprintf("ceiling denials audited (write+net)\n");
+        if(!pass2) fails++;
+    }
     /* concurrent independent apps + independent termination */
     const struct wasm_app*spinner=find_app("spinner");
     const struct wasm_app*hello=find_app("hello");
@@ -295,7 +326,7 @@ void wasm_command(char*rest){
         kprintf("  module       %u bytes, fnv1a %08x\n",len,fnv1a(a->blob,len));
         kprintf("  limits       memory %u KiB, fuel %u instructions\n",
                 a->memory_kb,a->fuel);
-        kprintf("  capabilities requested: %s (grants are separate: 'caps')\n",
+        kprintf("  capabilities requested: %s (rights ceiling; grants: 'caps')\n",
                 a->capabilities[0]?a->capabilities:"(none)");
         kprintf("  validate it with: wasm load %s\n",a->name);
         return;

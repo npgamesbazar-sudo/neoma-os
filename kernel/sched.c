@@ -65,12 +65,14 @@ static void cleanup_slot(struct task*t){
     t->is_user=0;
     memset(t->fpu_state,0,sizeof t->fpu_state);  /* no register residue */
 }
+static u32 task_generation_counter;
 static struct task *alloc_slot(void){
     for(int i=1;i<MAX_TASKS;i++){
         struct task*t=&tasks[i];
         if(t->state!=TASK_UNUSED && t->state!=TASK_DEAD) continue;
         cleanup_slot(t);
         memset(t,0,sizeof *t);
+        t->generation=++task_generation_counter;
         memcpy(t->fpu_state,fpu_clean_state,sizeof t->fpu_state);
         t->id=i;
         return t;
@@ -133,6 +135,11 @@ int task_create_user2(const char*name,const u8*blob,u32 blob_len,
     }
     strncpy(t->name,name,sizeof t->name-1);
     t->principal=principal;
+    if(opts){
+        t->rights_ceiling=opts->rights_ceiling;
+        t->quota_ticks=opts->quota_ticks;
+        t->syscall_budget=opts->syscall_budget;
+    }
     t->is_user=1;
     t->stack_base=stack;
     t->kernel_stack_top=(u32)stack+TASK_STACK_SIZE;
@@ -172,8 +179,17 @@ u32 sched_switch(u32 cur_esp,int is_timer){
             current_task->ticks_used++;
             if(current_task->quota_ticks &&
                current_task->ticks_used>current_task->quota_ticks &&
-               current_task->id>0)
-                task_set_dead(current_task);   /* quota exhausted: cell reaped */
+               current_task->id>0 &&
+               current_task->state!=TASK_DEAD){
+                /* quota exhausted: cell reaped, and the kill is
+                 * audited (merge audit gap: silent quota kills).
+                 * State guard keeps this to one entry, not one
+                 * per tick until the reaper runs. */
+                current_task->exit_code=-13;  /* tick quota exceeded */
+                audit_log(current_task->principal,
+                          "cell quota exhausted - reaped",0);
+                task_set_dead(current_task);
+            }
         }
         for(int i=1;i<MAX_TASKS;i++)
             if(tasks[i].state==TASK_SLEEPING &&

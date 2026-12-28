@@ -155,6 +155,15 @@ struct cell_spawn {
     const u32 *shared_frames; u32 shared_count; u32 shared_va;
     u32 demand_va, demand_size, demand_cap;
     u32 stack_size;                       /* 0 = 16 KiB default */
+    /* per-cell sandbox policy (merge tranche item 2): rights_ceiling
+     * 0 = no ceiling beyond the principal's rights; otherwise the
+     * cell's effective rights are principal rights AND ceiling, so a
+     * later principal grant cannot widen this cell. quota_ticks /
+     * syscall_budget 0 = unlimited (long-lived services); a breach
+     * kills the cell and is audited. */
+    u32 rights_ceiling;
+    u32 quota_ticks;
+    u32 syscall_budget;
 };
 int  cell_as_create(const u8*blob,u32 blob_len,const u8*preload,
                     u32 preload_len,u32 preload_off,struct cell_as*out);
@@ -204,9 +213,13 @@ struct task {
     u32 ticks_used;
     u32 wake_tick;
     u32 quota_ticks;        /* 0 = unlimited; enforced by scheduler accounting */
+    u32 rights_ceiling;     /* 0 = principal rights only; else AND mask */
+    u32 syscall_budget;     /* 0 = unlimited; counted in syscall_entry */
+    u32 syscall_used;
     int is_user;            /* ring-3 cell with its own address space */
     struct cell_as as;      /* valid when is_user */
     int exit_code;
+    u32 generation;         /* bumped per slot reuse; approval binding */
     u32 dead_tick;          /* reaping grace period starts here */
     struct ipc_msg ipc_queue[IPC_QUEUE_LEN];
     int ipc_head, ipc_tail, ipc_count;
@@ -265,6 +278,11 @@ int  pack_spawn_service(const char*name,int*is_embed_out);
 int  pack_spawn_voice(const char*name,const u8*blob,u32 blob_len,
                       u32 demand_cap); /* v1.7 voice cell */
 void voice_command(char*rest);         /* kernel/voice_cmd.c */
+void robot_command(char*rest);         /* kernel/robot_cmd.c */
+int  robot_diag(void);                 /* virtual-body safety sequence, fails */
+int  robot_serial_present(void);       /* arch.c: COM2 UART probe */
+int  robot_serial_send(const u8*buf,u32 len);
+int  robot_serial_poll(void);          /* -1 if none, else byte */
 void voice_gui_listen(void);
 void voice_gui_speak(const char*text);
 void voice_stop_request(void);
@@ -337,6 +355,7 @@ int  gui_sys_close(int owner_pid,int win_id);
 struct wasm_app {
     const char *name, *version, *description, *capabilities;
     u32 memory_kb, fuel;
+    u32 rights_ceiling;   /* generated from manifest capabilities */
     const u8 *blob, *blob_end;
 };
 extern const struct wasm_app wasm_apps[];
@@ -360,7 +379,7 @@ void sched_reap(void);
 __attribute__((regparm(2))) u32 sched_switch(u32 cur_esp,int is_timer); /* eax,edx -> eax, see entry.S */
 
 /* ---------- objects.c: capability security + object store ---------- */
-enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_AGENT, PR_COUNT };
+enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_AGENT, PR_ROBOT, PR_COUNT };
 #define RIGHT_READ  0x01
 #define RIGHT_WRITE 0x02
 #define RIGHT_EXEC  0x04
@@ -376,9 +395,15 @@ enum principal { PR_KERNEL=0, PR_USER, PR_AI, PR_APP, PR_NET, PR_RENDERER, PR_AG
 #define RIGHT_SCREEN 0x1000 /* sensitive: screen capture, redacted */
 #define RIGHT_SCREEN_CTRL 0x2000 /* sensitive: clicks/keys, per-action approval */
 #define RIGHT_VOICE_CLONE 0x4000 /* sensitive: named consent required */
+#define RIGHT_ROBOT 0x8000 /* sensitive: robot body serial (COM2), robot cell only */
 const char *principal_name(int p);
 void caps_init(void);
 bool cap_check(int principal,u32 right,const char*action); /* audits denials */
+/* per-cell check: principal rights AND the cell's spawn-time ceiling.
+ * Ceiling denials audit as "ceiling: <action>" so they are tellable
+ * apart from missing principal grants. PR_KERNEL/PR_USER direct user
+ * actions keep their existing bypass when no ceiling is set. */
+bool cap_check_cell(struct task*t,u32 right,const char*action);
 void cap_grant(int principal,u32 rights,u32 seconds);       /* 0 seconds = until revoked */
 void cap_revoke(int principal,u32 rights);
 u32  cap_rights_of(int principal);
@@ -505,6 +530,27 @@ extern struct boot_info *boot_info_ptr;
 /* ---------- intent.c: local intent engine (the AI broker's v0 brain) ---------- */
 void intent_handle(char*sentence);
 int  intent_approve_pending(void);         /* user approves a held AI action */
+/* Approval expiry (merge audit gap): approvals are decisions in
+ * context; after the TTL they fail closed as denials. Default
+ * 120 s held/GUI, browser agent token capped at 60 s. Shell
+ * `approval ttl <secs>` overrides for testing (audited, resets
+ * on reboot). Helpers live in kernel/intent.c. */
+#define APPROVAL_TTL_DEFAULT_SECS 120
+#define AGENT_TOKEN_TTL_CAP_SECS 60
+u32  approval_deadline_tick(int cap_secs);
+int  approval_expired(u32 deadline_tick);
+void approval_ttl_command(char*args);
+/* Approval stamp (tranche item 3): expiry (from approval_deadline_tick,
+ * so `approval ttl` governs every held action; downloads 300 s) plus
+ * requester pid/principal/slot-generation. Check is single-use;
+ * expired/requester-gone/missing denied+audited, executes nothing.
+ * Approver authority (user shell/GUI) unchanged. */
+#define APPROVAL_DOWNLOAD_TTL_TICKS 30000
+struct approval_stamp { u32 expiry_tick; int requester_pid;
+    int requester_principal; u32 requester_generation; };
+void approval_stamp_set(struct approval_stamp*st,u32 deadline_tick);
+int  approval_stamp_check(struct approval_stamp*st,const char*what);
+int  diag_audit_seen(const char*action,int allowed,int window);
 void automations_tick(void);               /* called by monitor cell */
 void automations_print(void);
 int  automations_stop_all(void);

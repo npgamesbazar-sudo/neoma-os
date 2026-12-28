@@ -39,6 +39,48 @@ int serial_poll_char(void){
     return -1;
 }
 
+/* ---------------- serial (COM2): robot body link ----------------
+ * Polled, no IRQ: the robot cell is the only consumer and it polls
+ * with a timeout, so COM2 needs no interrupt routing (IRQ3 stays
+ * masked). 115200 8n1, matching the Uno firmware. QEMU exposes this
+ * as the second -serial device, which can bridge to a host tty/Uno;
+ * on real hardware it is the second UART / a USB-serial adapter
+ * presented as a COM port. USB CDC-ACM is NOT implemented (usb.c is
+ * HID-only), so a bare Uno on USB cannot be reached this way yet. */
+#define COM2 0x2F8
+static int com2_state;              /* 0 unknown, 1 present+init, -1 absent */
+int robot_serial_present(void){
+    if(com2_state) return com2_state>0;
+    outb(COM2+7,0x5A);              /* scratch register probe */
+    int ok=inb(COM2+7)==0x5A;
+    if(ok){ outb(COM2+7,0xA5); ok=inb(COM2+7)==0xA5; }
+    if(!ok){ com2_state=-1; return 0; }
+    outb(COM2+1,0x00);              /* interrupts off: polled only */
+    outb(COM2+3,0x80);
+    outb(COM2+0,0x01);              /* 115200 baud */
+    outb(COM2+1,0x00);
+    outb(COM2+3,0x03);              /* 8n1 */
+    outb(COM2+2,0xC7);              /* FIFO on, clear */
+    outb(COM2+4,0x03);              /* DTR + RTS, no OUT2 (no IRQ) */
+    com2_state=1;
+    return 1;
+}
+int robot_serial_send(const u8*buf,u32 len){
+    if(!robot_serial_present()) return -2;
+    for(u32 i=0;i<len;i++){
+        int sent=0;
+        for(int spin=0;spin<100000;spin++)
+            if(inb(COM2+5)&0x20){ outb(COM2,buf[i]); sent=1; break; }
+        if(!sent) return -2;
+    }
+    return (int)len;
+}
+int robot_serial_poll(void){
+    if(!robot_serial_present()) return -1;
+    if(inb(COM2+5)&0x01) return inb(COM2);
+    return -1;
+}
+
 /* ---------------- input queue ---------------- */
 #define INQ_SIZE 256
 static volatile char inq[INQ_SIZE];

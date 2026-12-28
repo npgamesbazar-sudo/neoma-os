@@ -13,7 +13,7 @@ KERNEL_SRCS = kernel/lib.c kernel/console.c kernel/arch.c kernel/sched.c \
               kernel/shell.c kernel/main.c kernel/syscall.c kernel/wasm_cmd.c \
               kernel/ai_cmd.c kernel/gui.c kernel/virtio_net.c kernel/net_cmd.c \
               kernel/tls.c kernel/update.c kernel/acpi.c kernel/model_store.c \
-              kernel/browser.c kernel/voice_cmd.c \
+              kernel/browser.c kernel/voice_cmd.c kernel/robot_cmd.c \
               kernel/storage.c kernel/usb.c kernel/virtio_input.c
 KERNEL_OBJS = build/entry.o build/user_blobs.o build/wasm_registry.o \
               build/wasm_blobs.o build/model_registry.o \
@@ -41,6 +41,7 @@ USER_BINS   = $(USER_PROGS:%=build/%.ubin)
 #   LBA 1169..2320 signed-update backup slot (576 KiB, = kernel cap)
 #   LBA 2321..8191 core .noem model store
 #   LBA 8192..    object-store persistence region (payload < LBA 8306)
+#   LBA 8704..8831 robot cell (64 KiB cap, hash-verified; gap before agent)
 #   LBA 9216..10239 v1.8 Rust agent cell (512 KiB, hash-verified)
 #   LBA 10240..12287  v1.7 voice cell (1 MiB, hash-verified)
 #   LBA 12288..14335  v1.5 QuickJS renderer cell (1 MiB, hash-verified)
@@ -164,6 +165,21 @@ build/voice_hash.h: build/voice_service.ubin tools/gen_voice_hash.py | build
 build/voice_cmd.o: kernel/voice_cmd.c kernel/kernel.h kernel/syscall.h kernel/tls.h build/voice_hash.h | build
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 
+# Robot cell: disk extent LBA 8704 hash-verified (kernel slot budget;
+# embedded blob would cost ~3.4 KiB of ~13 KiB headroom).
+build/robot_service.ubin: user/robot_service.c user/libnoema.h kernel/syscall.h user/user.ld | build
+	$(CC) $(USER_CFLAGS) -c $< -o build/robot_service.u.o
+	$(LD) $(LDFLAGS) -T user/user.ld build/robot_service.u.o -o build/robot_service.u.elf
+	$(OBJCOPY) -O binary build/robot_service.u.elf $@
+	@test $$(stat -c%s $@) -le 65536 || { echo "robot_service exceeds 64 KiB extent"; exit 1; }
+	@echo "user cell robot_service: $$(stat -c%s $@) bytes (disk extent)"
+
+build/robot_hash.h: build/robot_service.ubin tools/gen_robot_hash.py | build
+	python3 tools/gen_robot_hash.py build/robot_service.ubin $@
+
+build/robot_cmd.o: kernel/robot_cmd.c kernel/kernel.h kernel/syscall.h kernel/tls.h build/robot_hash.h | build
+	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
+
 build/wasmrt.ubin: user/wasmrt.c user/libnoema.h kernel/syscall.h user/user.ld | build
 	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -nostdinc -Ikernel -Iuser -c $< -o build/wasmrt.u.o
 	$(LD) $(LDFLAGS) -T user/user.ld build/wasmrt.u.o -o build/wasmrt.u.elf
@@ -239,7 +255,7 @@ build/update_pubkey.h: tools/gen_update_key.py | build
 build/update.o: kernel/update.c kernel/kernel.h kernel/tls.h build/update_pubkey.h | build
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 
-noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin build/voice_service.ubin build/agent.ubin models/*.noem
+noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_registry.c build/renderer.ubin build/voice_service.ubin build/agent.ubin build/robot_service.ubin models/*.noem
 	dd if=/dev/zero of=$@ bs=512 count=$(IMAGE_SECTORS) status=none
 	dd if=build/stage1.bin of=$@ bs=512 seek=0 conv=notrunc status=none
 	dd if=build/stage2.bin of=$@ bs=512 seek=1 conv=notrunc status=none
@@ -248,6 +264,8 @@ noema.img: build/stage1.bin build/stage2.bin build/kernel.bin build/model_regist
 		dd if=build/agent.ubin of=$@ bs=512 seek=9216 conv=notrunc status=none; \
 		echo "agent cell written at LBA 9216"; \
 	fi
+	dd if=build/robot_service.ubin of=$@ bs=512 seek=8704 conv=notrunc status=none
+	@echo "robot cell written at LBA 8704"
 	dd if=build/voice_service.ubin of=$@ bs=512 seek=10240 conv=notrunc status=none
 	@echo "voice cell written at LBA 10240"
 	@if [ -s build/renderer.ubin ]; then \
@@ -340,6 +358,9 @@ test-voice: noema.img
 test: noema.img
 	python3 tools/test_qemu.py
 
+test-robot: noema.img
+	python3 -u tools/test_robot.py
+
 test-uefi: noema.img esp.img
 	python3 tools/test_uefi.py
 
@@ -364,4 +385,4 @@ audit-ai-services:
 clean:
 	rm -rf build noema.img esp.img noema-ai.img
 
-.PHONY: all run run-headless run-uefi run-ai run-ai-256 run-ai-768 ai-image test test-ai test-browser test-voice test-uefi test-release test-hw test-ai-services audit-ai-services clean
+.PHONY: test-robot all run run-headless run-uefi run-ai run-ai-256 run-ai-768 ai-image test test-ai test-browser test-voice test-uefi test-release test-hw test-ai-services audit-ai-services clean

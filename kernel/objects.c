@@ -14,11 +14,11 @@
 #include "kernel.h"
 
 /* ---------------- principals & capabilities ---------------- */
-static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox","net-service","renderer","agent-cell"};
+static const char *pr_names[PR_COUNT]={"kernel","user","ai-agent","app-sandbox","net-service","renderer","agent-cell","robot-cell"};
 const char *principal_name(int p){
     return (p>=0&&p<PR_COUNT)?pr_names[p]:"?";
 }
-#define RIGHT_BITS 15
+#define RIGHT_BITS 16
 static u32 cap_rights[PR_COUNT];
 static u32 cap_expiry[PR_COUNT][RIGHT_BITS];
 
@@ -29,13 +29,14 @@ static int bit_index(u32 right){
 void caps_init(void){
     memset(cap_rights,0,sizeof cap_rights);
     memset(cap_expiry,0,sizeof cap_expiry);
-    cap_rights[PR_KERNEL]=0x7FFF;
-    cap_rights[PR_USER]=0x7FFF;
+    cap_rights[PR_KERNEL]=0xFFFF;
+    cap_rights[PR_USER]=0xFFFF;
     cap_rights[PR_AI]=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
     cap_rights[PR_APP]=RIGHT_READ;
     cap_rights[PR_NET]=RIGHT_NET|RIGHT_IPC;
     cap_rights[PR_RENDERER]=RIGHT_IPC; /* JS renderer cells: IPC to broker only */
     cap_rights[PR_AGENT]=RIGHT_IPC;    /* Rust agent cell: IPC to broker only */
+    cap_rights[PR_ROBOT]=RIGHT_IPC|RIGHT_ROBOT; /* robot cell: IPC + COM2 body */
 }
 static void purge_expired(int p){
     for(int i=0;i<RIGHT_BITS;i++){
@@ -53,12 +54,22 @@ bool cap_check(int principal,u32 right,const char*action){
     if(cap_rights[principal]&right){
         if(right&(RIGHT_WRITE|RIGHT_NET|RIGHT_SYS|RIGHT_CLOUD|RIGHT_INPUT|
                   RIGHT_MIC|RIGHT_CAMERA|RIGHT_SCREEN|RIGHT_SCREEN_CTRL|
-                  RIGHT_VOICE_CLONE))
+                  RIGHT_VOICE_CLONE|RIGHT_ROBOT))
             audit_log(principal,action,1);
         return true;
     }
     audit_log(principal,action,0);
     return false;
+}
+bool cap_check_cell(struct task*t,u32 right,const char*action){
+    if(!t) return cap_check(PR_APP,right,action);
+    if(t->rights_ceiling && !(t->rights_ceiling&right)){
+        char buf[44]; memcpy(buf,"ceiling: ",9);
+        strncpy(buf+9,action,sizeof buf-10); buf[sizeof buf-1]=0;
+        audit_log(t->principal,buf,0);
+        return false;
+    }
+    return cap_check(t->principal,right,action);
 }
 void cap_grant(int principal,u32 rights,u32 seconds){
     cap_rights[principal]|=rights;
@@ -124,6 +135,34 @@ int audit_at(int newest_index,u32*tick,int*principal,int*allowed,
         strncpy(action,e->action,cap-1);
         action[cap-1]=0;
     }
+    return 0;
+}
+void approval_stamp_set(struct approval_stamp*st,u32 deadline_tick){
+    st->expiry_tick=deadline_tick;
+    st->requester_pid=current_task?current_task->id:0;
+    st->requester_principal=current_task?current_task->principal:PR_KERNEL;
+    st->requester_generation=current_task?current_task->generation:0;
+}
+static int stamp_fail(struct approval_stamp*st,const char*kind,
+                      const char*what){
+    char buf[44]; st->expiry_tick=0;
+    snprintf(buf,sizeof buf,"approval %s: %s",kind,what);
+    audit_log(PR_AI,buf,0);
+    return -1;
+}
+int approval_stamp_check(struct approval_stamp*st,const char*what){
+    if(!st->expiry_tick||approval_expired(st->expiry_tick))
+        return stamp_fail(st,st->expiry_tick?"expired":"missing",what);
+    if(st->requester_pid>0){
+        struct task*r=st->requester_pid<MAX_TASKS?
+                      &tasks[st->requester_pid]:NULL;
+        if(!r||r->state==TASK_UNUSED||r->state==TASK_DEAD||
+           r->principal!=st->requester_principal||
+           r->generation!=st->requester_generation)
+            return stamp_fail(st,"requester gone",what);
+    } else if(st->requester_generation)
+        return stamp_fail(st,"requester gone",what);
+    st->expiry_tick=0;    /* single-use */
     return 0;
 }
 void audit_print(int last_n){
