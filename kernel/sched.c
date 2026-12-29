@@ -158,7 +158,7 @@ int task_create_user2(const char*name,const u8*blob,u32 blob_len,
     t->esp=(u32)sp;
     t->state=TASK_READY;
     int id=t->id;
-    audit_log(principal,"user cell spawned (ring 3, own address space)",1);
+    audit_log(principal,"user cell spawned (ring 3)",1);
     irq_restore(f);
     return id;
 }

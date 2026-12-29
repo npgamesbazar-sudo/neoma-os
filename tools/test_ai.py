@@ -274,8 +274,8 @@ def main():
 
     vm = VM()
     try:
-        check("boot banner 1.7 Voice & Language",
-              vm.wait('NOEMA 1.7 "Voice & Language"', 60))
+        check("boot banner 1.9",
+              vm.wait("NOEMA 1.9 - intention-native", 60))
         check("router autoloads 360M chat at 512 MiB",
               b"router: chat -> pack 'smollm2-360m-q4'" in vm.buf
               or vm.wait("router: chat -> pack 'smollm2-360m-q4'", 300))

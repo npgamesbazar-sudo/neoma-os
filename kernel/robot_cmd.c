@@ -128,12 +128,20 @@ static void robot_hold(const char *line,const char *what,int switch_serial){
         audit_log(PR_USER,"robot held superseded",0);
     pending.valid=1;
     pending.switch_serial=switch_serial;
-    approval_stamp_set(&pending.stamp,
-                       approval_deadline_tick(ROBOT_APPROVAL_CAP_SECS));
     strncpy(pending.line,line,sizeof pending.line-1);
     pending.line[sizeof pending.line-1]=0;
     strncpy(pending.what,what,sizeof pending.what-1);
     pending.what[sizeof pending.what-1]=0;
+    { char canon[192];
+      snprintf(canon,sizeof canon,"%s|%s|%d",pending.line,
+               pending.what,pending.switch_serial);
+      if(approval_stamp_set_args(&pending.stamp,
+              approval_deadline_tick(ROBOT_APPROVAL_CAP_SECS),
+              canon)<0){
+          pending.valid=0;
+          kprintf("[robot] approval queue full, motion refused\n");
+          return;
+      } }
     audit_log(PR_USER,"robot motion held",0);
     int secs=(int)(pending.stamp.expiry_tick-ticks)/100;
     kprintf("[robot] '%s' held for approval: 'robot approve' within %d s\n",
@@ -145,7 +153,11 @@ static void robot_approve(void){
         kprintf("[robot] nothing held\n");
         return;
     }
-    if(approval_stamp_check(&pending.stamp,"held robot motion")!=0){
+    char canon[192];
+    snprintf(canon,sizeof canon,"%s|%s|%d",pending.line,
+             pending.what,pending.switch_serial);
+    if(approval_stamp_check_args(&pending.stamp,"held robot motion",
+                                 canon)!=0){
         pending.valid=0;
         audit_log(PR_USER,"robot approval expired",0);
         kprintf("[robot] approval expired, held motion dropped\n");

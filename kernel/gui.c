@@ -1,12 +1,12 @@
-/* Noema native graphical desktop - v1.3 "Aurora".
+/* Noema native graphical desktop - v1.9 design tokens v2.
  *
- * A professional, calm design system: semantic colour tokens (five
- * neutral themes), a proportional anti-aliased UI font (Liberation
- * Sans atlases in ui_font.h; monospace only in Terminal/Editor/code),
- * harmonised drawn icons, one floating bottom dock, a slim top bar,
- * and a clean empty desktop at boot. Content first, chrome recedes:
- * neutral surfaces dominate, accent is reserved for the primary
- * action, selection and focus.
+ * A professional, calm design system: flat neutral surfaces, one
+ * accent, small radii, dense aligned lists (tokens v2, v1.9).
+ * A proportional anti-aliased UI font (Liberation Sans atlases in
+ * ui_font.h; monospace only in Terminal/Editor/code), harmonised
+ * drawn icons, one floating bottom dock, a slim top bar, and a
+ * clean empty desktop at boot. Content first, chrome recedes:
+ * accent is reserved for the primary action, selection and focus.
  *
  * A kernel compositor + window manager on the VESA framebuffer:
  * double-buffered rendering, draggable/resizable/minimizable/
@@ -41,15 +41,16 @@
 #define GUI_COLD __attribute__((optimize("Os")))
 #define GUI_COLD_NOINLINE __attribute__((noinline,optimize("Os")))
 
-/* spacing/radius tokens: 4px grid; control 6, card 8, window 12,
- * dock 18, pill full. Content margin 20, label-to-control gap 8. */
+/* design tokens v2 (v1.9): 4px grid, spacing 4/8/12/16/24/32;
+ * radius control 6, card 8, window 10, dock 14, pill only for
+ * toggle switches + running indicator. Content margin 16. */
 #define MAX_WINDOWS 12
-#define TITLE_H 40
-#define TOP_H 32
-#define DOCK_H 64
-#define DOCK_ICON 44
-#define DOCK_GAP 8
-#define WORK_BOT ((int)scr_h-88)    /* top bar + floating dock area */
+#define TITLE_H 36
+#define TOP_H 28
+#define DOCK_H 56
+#define DOCK_ICON 40
+#define DOCK_GAP 6
+#define WORK_BOT ((int)scr_h-76)    /* dock top (scr_h-68) minus 8 */
 #define MAX_DRAW_CMDS 64
 #define GUI_MAX_W 1280
 #define GUI_MAX_H 1024
@@ -69,10 +70,11 @@ static const char *app_titles_ne[APP_COUNT]={
     "टर्मिनल","फाइलहरू","निगरानी","सेटिङहरू","सम्पादक",
     "क्याल्कुलेटर","AI सहायक","नेटवर्क","ब्राउजर","WASM एप"
 };
-/* harmonised icon tiles: one lightness/saturation family */
+/* flat muted app tiles: per-app hue desaturated ~35% toward grey,
+ * no gradient, no highlight (tokens v2) */
 static const u32 app_colors[APP_COUNT]={
-    0x3E5C76,0xC08A3E,0x4E7D5B,0x6B7280,0x5B7DB1,
-    0xB06A4A,0x6D5BD0,0x3E7D7A,0x3A6EA5,0x5A6472
+    0x465A6B,0xB08C5B,0x587761,0x6D727B,0x667C9D,
+    0x9D705B,0x655E7D,0x4D7674,0x496B8F,0x5D646D
 };
 
 struct draw_cmd {
@@ -153,7 +155,7 @@ struct theme {
     u32 panel,panel2,sunken;    /* window / raised / inset surfaces */
     u32 edge;                   /* borders and dividers */
     u32 text,dim;               /* primary / secondary text */
-    u32 accent,accent2,on_accent;
+    u32 accent,on_accent;  /* one accent; accent2/violet deleted v1.9 */
     u32 success,warn,danger;
     u32 shadow;
     int light;
@@ -161,46 +163,47 @@ struct theme {
     int tile_amt;               /* 0..100 blend toward tile_tint */
 };
 static const struct theme themes[]={
-    /* Aurora: graphite-blue neutrals, calm blue accent; violet lives
-     * only in the wallpaper ring and the AI identity. */
-    {"aurora","Aurora",0x2A3348,0x171C26,0x1C212B,0x252B36,0x151922,
-     0x333B4A,0xEDF1F7,0xA7B0C0,0x4A9DFF,0x8B7CF0,0x08131F,
-     0x57B98A,0xE0B45C,0xE5736B,0x0A0D13,0,0x8B7CF0,0},
-    /* Daylight: the tone reference - white surfaces, ink text. */
-    {"daylight","Daylight",0xDCE8F5,0xEEF3FA,0xFFFFFF,0xF3F6FA,0xEDF1F7,
-     0xD4DCE8,0x17202E,0x5A6B82,0x2563EB,0x7C5CD6,0xFFFFFF,
-     0x15803D,0xB45309,0xDC2626,0x94A3B8,1,0xFFFFFF,8},
-    {"ember","Ember",0x33261E,0x1C1512,0x28221F,0x332B27,0x1E1917,
-     0x453A34,0xF3ECE6,0xB8A99E,0xE08A4C,0xC96F5A,0x241105,
-     0x8FB573,0xE0B45C,0xE5736B,0x120D0A,0,0xE08A4C,14},
-    {"forest","Forest",0x24352C,0x141D19,0x1F2723,0x28322C,0x171F1B,
-     0x37463D,0xEAF2EC,0xA9BBAE,0x4CAF7D,0x7FA85C,0x0A1F14,
-     0x57B98A,0xD9B45C,0xE5736B,0x0B120E,0,0x4CAF7D,12},
-    {"graphite","Graphite",0x262626,0x171717,0x212121,0x2B2B2B,0x191919,
-     0x3A3A3A,0xF2F2F2,0xB5B5B5,0xD8D8D8,0x9A9A9A,0x111111,
-     0xA8C3A0,0xD8C08A,0xE08A8A,0x000000,0,0x9A9A9A,22},
-    /* Papirus-inspired: flat blue-grey, blue accent, blue folders.
-     * Palette inspiration only; no pack assets copied. */
-    {"papirus","Papirus",0xCFDAE6,0xE8EEF4,0xF7F9FC,0xE9EEF4,0xE2EAF2,
-     0xC3CFDD,0x243447,0x5B6B7F,0x2568B8,0x5B8DEF,0xFFFFFF,
-     0x2E7D46,0xB45309,0xC62828,0x8FA3B8,1,0x5B8DEF,26},
-    /* Numix-inspired: charcoal surfaces, warm red-orange accent. */
-    {"numix","Numix",0x3A3230,0x211D1B,0x2D2D2D,0x383838,0x242424,
-     0x454545,0xF2EDE8,0xB8AFA6,0xF06A3B,0xE8A13A,0x2A1206,
-     0x8FB573,0xE8C05C,0xE5736B,0x100D0C,0,0xE4572E,18},
+    /* Aurora (default): flat neutral graphite, one blue accent.
+     * bg_top==bg_bot: wallpaper is flat, no gradient, no ring. */
+    {"aurora","Aurora",0x17191C,0x17191C,0x1F2226,0x262A2F,0x141619,
+     0x33383F,0xE8EAED,0x9AA3AD,0x5B9BFF,0x0A1424,
+     0x57B98A,0xE0B45C,0xE5736B,0x000000,0,0x5B9BFF,0},
+    /* Daylight: neutral light, white panel, ink text. */
+    {"daylight","Daylight",0xE7E9EC,0xE7E9EC,0xFFFFFF,0xF2F3F5,0xECEEF1,
+     0xD3D8DE,0x1B1E23,0x55606B,0x1D5FD6,0xFFFFFF,
+     0x1A6E3E,0xB45309,0xC62828,0x94A3B8,1,0xFFFFFF,8},
+    /* Ember/Forest/Graphite/Numix: same neutrals, warm/green/grey/
+     * red-orange accent + faint tint shift, not full re-hues. */
+    {"ember","Ember",0x1B1917,0x1B1917,0x23201D,0x2B2723,0x161412,
+     0x38322C,0xEDE8E2,0xA79C90,0xE08A4C,0x241105,
+     0x8FB573,0xE0B45C,0xE5736B,0x000000,0,0xE08A4C,10},
+    {"forest","Forest",0x171A18,0x171A18,0x1F2421,0x272D29,0x141715,
+     0x333B36,0xE7ECE8,0x9BA69E,0x4CAF7D,0x0A1F14,
+     0x57B98A,0xD9B45C,0xE5736B,0x000000,0,0x4CAF7D,10},
+    {"graphite","Graphite",0x171717,0x171717,0x202020,0x282828,0x141414,
+     0x343434,0xF0F0F0,0xA8A8A8,0xC9C9C9,0x141414,
+     0xA8C3A0,0xD8C08A,0xE08A8A,0x000000,0,0x9A9A9A,18},
+    /* Papirus-inspired: neutral light, blue accent. Palette
+     * inspiration only; no pack assets copied. */
+    {"papirus","Papirus",0xE4E8ED,0xE4E8ED,0xF7F9FB,0xEDF0F4,0xE6EAEF,
+     0xC9D2DC,0x1E2833,0x4E5D6E,0x1F5FA8,0xFFFFFF,
+     0x1A6E3E,0xB45309,0xC62828,0x8FA3B8,1,0x5B8DEF,18},
+    {"numix","Numix",0x1A1817,0x1A1817,0x242120,0x2C2826,0x151312,
+     0x3A3532,0xEFEAE6,0xABA09A,0xE86A3B,0x2A1206,
+     0x8FB573,0xE8C05C,0xE5736B,0x000000,0,0xE4572E,12},
 };
 #define THEME_COUNT ((int)(sizeof themes/sizeof themes[0]))
 static int theme_idx;                   /* Aurora by default */
 #define TH (&themes[theme_idx])
 
 /* settings (persisted to the desktop-settings object on change) */
-static u32 accent_color=0x4A9DFF;
+static u32 accent_color=0x5B9BFF;
 static int accent_idx=4;                /* 0..3 override, 4 = theme accent */
-static int wallpaper_style;             /* 0 orbit, 1 grid, 2 plain */
+static int wallpaper_style;             /* 0 plain, 1 grid, 2 plain (legacy orbit value) */
 static int mouse_speed=2;               /* 1..4 -> 0.5x..2x */
 static int icons_visible=1;
 static int seconds_visible=1;
-static const u32 accent_choices[4]={0x4A9DFF,0x8B7CF0,0xE0A458,0x57B98A};
+static const u32 accent_choices[4]={0x5B9BFF,0x8B7CF0,0xE0A458,0x57B98A};
 static const char *accent_names[4]={"blue","violet","amber","green"};
 
 #define COL_BG_TOP (TH->bg_top)
@@ -215,7 +218,6 @@ static const char *accent_names[4]={"blue","violet","amber","green"};
 #define COL_RED    (TH->danger)
 #define COL_AMBER  (TH->warn)
 #define COL_GREEN  (TH->success)
-#define COL_VIOLET (TH->accent2)
 #define ICON_FG    0xFFFFFFu    /* glyphs sit on saturated icon tiles */
 
 /* WCAG contrast, integer-only: sRGB linearisation table (x10000, step 8) */
@@ -243,7 +245,7 @@ static u32 surf_hover(void){
     return blend_color(TH->text,TH->panel,TH->light?10:16);
 }
 static u32 surf_selected(void){
-    return blend_color(accent_color,TH->panel,TH->light?30:42);
+    return blend_color(accent_color,TH->panel,36); /* accent 14% tint */
 }
 static u32 accent_on(void){
     return luminance_x10000(accent_color)>1800?0x10151Du:0xFFFFFFu;
@@ -356,13 +358,6 @@ static void draw_circle(int cx,int cy,int r,u32 c,int filled){
         if(filled?(d<=r*r):(d>=r*r-2*r&&d<=r*r)) px(cx+i,cy+j,c);
     }
 }
-static u32 lerp_color(u32 a,u32 b,int t,int max){
-    if(max<=0) return a;
-    int ar=(a>>16)&255,ag=(a>>8)&255,ab=a&255;
-    int br=(b>>16)&255,bg=(b>>8)&255,bb=b&255;
-    return (u32)(((ar+(br-ar)*t/max)<<16)|((ag+(bg-ag)*t/max)<<8)|
-                 (ab+(bb-ab)*t/max));
-}
 
 /* alpha blend: alpha 255 = fg, 0 = bg */
 static u32 blend_color(u32 fg,u32 bg,int alpha){
@@ -398,15 +393,6 @@ static void fill_rounded_alpha(int x,int y,int w,int h,int r,u32 c,int alpha){
     for(int j=0;j<h;j++){
         int inset=rounded_inset(j,h,r);
         fill_rect_alpha(x+inset,y+j,w-2*inset,1,c,alpha);
-    }
-}
-static void fill_rounded_grad(int x,int y,int w,int h,int r,u32 top,u32 bot){
-    if(w<=0||h<=0) return;
-    if(r>h/2) r=h/2;
-    if(r>w/2) r=w/2;
-    for(int j=0;j<h;j++){
-        int inset=rounded_inset(j,h,r);
-        fill_rect(x+inset,y+j,w-2*inset,1,lerp_color(top,bot,j,h));
     }
 }
 static void border_rounded(int x,int y,int w,int h,int r,u32 c){
@@ -888,16 +874,15 @@ static void draw_image_rgb332(int x,int y,int w,int h,const u8*pixels){
 static void draw_logo(int cx,int cy,int r){
     /* Noema mark: one orbit ring, nucleus, electron. Calm, no glow. */
     draw_circle_thick(cx,cy,r,accent_color,r>=12?2:2);
-    draw_circle(cx,cy,r/3>2?r/3:2,COL_VIOLET,1);
+    draw_circle(cx,cy,r/3>2?r/3:2,accent_color,1);
     draw_circle(cx+r-1,cy-r*3/5,2,COL_TEXT,1);
 }
 /* ---------------- icon system (Lucide pack) ----------------
  * Glyphs are Lucide (ISC; Feather-derived MIT) alpha masks from
- * icon_atlas.h: 48px master + 20px symbolic, tintable, bilinear
- * sampled. App tiles keep our gradient squircle with the white
- * glyph at ~58% of the tile; tile colours shift subtly per theme
- * family. Symbolic UI icons use the same pack tinted text/dim/
- * accent, so the whole shell speaks one icon language. */
+ * icon_atlas.h: 32px master + 20px symbolic, tintable, bilinear
+ * sampled. App tiles are flat muted colour, radius 8 at 40px,
+ * white glyph at 55% (tokens v2). AI glyph is message-square.
+ * Symbolic UI icons use the same pack tinted text/dim/accent. */
 static int icon_alpha(const u8*data,int src,int sx,int sy){
     if(sx<0) sx=0;
     if(sy<0) sy=0;
@@ -943,15 +928,12 @@ static void draw_app_icon(int type,int x,int y,int size){
     if(type<0||type>=APP_COUNT) type=APP_WASM;
     u32 base=app_colors[type];
     if(type==APP_FILES&&!strcmp(TH->name,"papirus"))
-        base=0x4A90D9;                  /* blue folder family */
+        base=0x5B84AD;                  /* muted blue folder family */
     if(TH->tile_amt)
         base=blend_color(TH->tile_tint,base,TH->tile_amt);
-    int r=size/4; if(r<3) r=3;
-    fill_rounded(x,y,size,size,r,darken(base,45));
-    fill_rounded_grad(x+1,y+1,size-2,size-2,r-1,
-                      lighten(base,26),darken(base,16));
-    fill_rect_alpha(x+r,y+2,size-2*r,1,0xFFFFFF,42);
-    int g=size*58/100;
+    int r=size>=36?8:size/4; if(r<3) r=3;
+    fill_rounded(x,y,size,size,r,base);   /* flat, no gradient */
+    int g=size*55/100;
     if(g<14) g=14;
     draw_icon(app_icon_ids[type],x+(size-g)/2,y+(size-g)/2,g,ICON_FG);
 }
@@ -1096,7 +1078,7 @@ static struct window*create_window(int type,const char*title,int x,int y,
         }
         if(type==APP_AI){
             strcpy(win->ai_text,
-                "Noema: ask anything or state an intention. "
+                "Noema: Ask anything or state an intention. "
                 "Sensitive actions always ask first.\n");
         }
         focus_window(win->id);
@@ -1157,8 +1139,8 @@ static void content_rect(struct window*w,int*x,int*y,int*cw,int*ch){
         *cw=w->w; *ch=w->h-TITLE_H;
         return;
     }
-    *x=w->x+20; *y=w->y+TITLE_H+16;     /* 20px content margins */
-    *cw=w->w-40; *ch=w->h-TITLE_H-36;
+    *x=w->x+16; *y=w->y+TITLE_H+12;     /* 16px content margin */
+    *cw=w->w-32; *ch=w->h-TITLE_H-28;
 }
 static struct window*top_window_at(int x,int y){
     struct window*best=NULL;
@@ -1187,7 +1169,7 @@ static u32 console_palette_color(int i){
         case 0: return COL_TEXT;
         case 1: return COL_DIM;
         case 2: return accent_color;
-        case 3: return COL_VIOLET;
+        case 3: return COL_DIM;
         case 4: return COL_GREEN;
         case 5: return COL_AMBER;
         case 6: return COL_RED;
@@ -1197,9 +1179,8 @@ static u32 console_palette_color(int i){
 static void input_box_icon(int x,int y,int w,const char*text,
                            const char*placeholder,int focused,int icon){
     int h=32;
-    if(focused) fill_rounded_alpha(x-2,y-2,w+4,h+4,(h+4)/2,accent_color,56);
-    fill_rounded(x,y,w,h,h/2,COL_SUNKEN);
-    border_rounded(x,y,w,h,h/2,focused?accent_color:COL_EDGE);
+    fill_rounded(x,y,w,h,6,COL_SUNKEN);
+    border_rounded(x,y,w,h,6,focused?accent_color:COL_EDGE);
     int tx=x+16;
     if(icon>=0){
         draw_icon(icon,x+12,y+8,16,COL_DIM);
@@ -1294,9 +1275,8 @@ static void GUI_COLD_NOINLINE text_input_key(char*buf,int*len,int max,int ch,int
 }
 
 static void GUI_COLD draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
-    int surf_h=ch-28;
+    int surf_h=ch;
     fill_rounded(cx,cy,cw,surf_h,8,COL_SUNKEN);
-    border_rounded(cx,cy,cw,surf_h,8,COL_EDGE);
     int pad=12;
     int cols=(cw-2*pad-10)/8,rows=(surf_h-2*pad)/16;
     int total_cols=console_cols(),total_rows=console_rows();
@@ -1360,9 +1340,6 @@ static void GUI_COLD draw_terminal(struct window*w,int cx,int cy,int cw,int ch){
             fill_rect(cursor_pen,cy+pad+cur_y*16+14,8,2,accent_color);
     }
     draw_scrollbar(cx+cw-10,cy+8,surf_h-16,total_rows,rows,start_row);
-    draw_ui_text(cx,cy+ch-18,F_CAP,"Session: intent console",COL_DIM);
-    draw_ui_text(cx+cw-ui_text_width(F_CAP,"Shared with serial"),
-                 cy+ch-18,F_CAP,"Shared with serial",COL_DIM);
 }
 
 /* Files layout (content-local, shared by draw + click) */
@@ -1383,7 +1360,7 @@ static int file_list_indices(struct window*w,int*idx,int max){
     return n;
 }
 static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
-    input_box(cx,cy,cw,w->input,"Search objects by meaning",
+    input_box(cx,cy,cw,w->input,"Search objects",
               w->field_focus==0);
     int idx0[MAX_OBJECTS];
     int total_n=file_list_indices(w,idx0,MAX_OBJECTS);
@@ -1400,9 +1377,8 @@ static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
                  countbuf,COL_DIM);
     int body_y=cy+FILES_LIST_Y;
     int body_h=ch-FILES_LIST_Y-48;
-    /* sidebar */
-    fill_rounded(cx,body_y,FILES_SIDE_W,body_h,12,COL_PANEL2);
-    border_rounded(cx,body_y,FILES_SIDE_W,body_h,12,COL_EDGE);
+    /* sidebar: flat rows, divider not a nested card */
+    fill_rect(cx+FILES_SIDE_W+8,body_y,1,body_h,COL_EDGE);
     static const char*cats[3]={"All objects","Notes","System"};
     for(int i=0;i<3;i++){
         int iy=body_y+12+i*44;
@@ -1410,7 +1386,6 @@ static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
         int hover=point_in(mouse_x,mouse_y,cx+8,iy,FILES_SIDE_W-16,36);
         if(sel) fill_rounded(cx+8,iy,FILES_SIDE_W-16,36,8,surf_selected());
         else if(hover) fill_rounded(cx+8,iy,FILES_SIDE_W-16,36,8,surf_hover());
-        if(sel) fill_rounded(cx+8,iy+8,3,20,1,accent_color);
         draw_ui_text(cx+24,iy+10,F_BODY,cats[i],sel?COL_TEXT:COL_DIM);
     }
     /* list */
@@ -1428,7 +1403,7 @@ static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
         if(sel) fill_rounded(lx,ry,list_w,40,8,surf_selected());
         else if(hover) fill_rounded(lx,ry,list_w,40,8,surf_hover());
         draw_icon(ICON_FILE,lx+12,ry+10,20,
-                  sel?accent_color:COL_DIM);
+                  sel?COL_TEXT:COL_DIM);
         draw_ui_text_clip(lx+46,ry+4,F_BODY,o->name,COL_TEXT,list_w-56);
         char meta[80];
         snprintf(meta,sizeof meta,"%u bytes  -  %s",o->len,o->owner);
@@ -1438,14 +1413,13 @@ static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
         draw_icon(ICON_FOLDER_OPEN,lx+16,body_y+16,28,COL_DIM);
         draw_ui_text(lx+16,body_y+56,F_BODY,"No objects match",COL_DIM);
         draw_ui_wrap(lx+16,body_y+78,list_w-32,F_CAP,
-                     "Try a different search, or create a new note.",
+                     "Try another search.",
                      COL_DIM,3);
     }
     draw_scrollbar(lx+list_w-8,body_y+4,body_h-8,n,rows,w->scroll);
     /* preview */
     int px=lx+list_w+12,pw=cx+cw-px;
-    fill_rounded(px,body_y,pw,body_h,12,COL_PANEL2);
-    border_rounded(px,body_y,pw,body_h,12,COL_EDGE);
+    fill_rect(px-6,body_y,1,body_h,COL_EDGE);
     struct object*sel=(w->selected>=0&&w->selected<MAX_OBJECTS&&
                        objects[w->selected].used)?&objects[w->selected]:NULL;
     if(sel){
@@ -1460,16 +1434,12 @@ static void GUI_COLD draw_files(struct window*w,int cx,int cy,int cw,int ch){
     } else {
         draw_ui_text(px+16,body_y+16,F_BODY,"Select an object",COL_DIM);
         draw_ui_wrap(px+16,body_y+40,pw-32,F_CAP,
-                     "Objects are Noema's unit of storage: named, "
-                     "tagged, owned, and searchable by meaning.",
+                     "Named, tagged, owned, searchable.",
                      COL_DIM,4);
     }
-    draw_ui_text_clip(cx,cy+ch-30,F_CAP,
-                      sel?sel->name:"Nothing selected",COL_DIM,
-                      FILES_SIDE_W);
     char footbuf[64];
     snprintf(footbuf,sizeof footbuf,"%d of %d shown",n,obj_count());
-    draw_ui_text(cx,cy+ch-14,F_CAP,footbuf,COL_DIM);
+    draw_ui_text(cx,cy+ch-22,F_CAP,footbuf,COL_DIM);
     int by=cy+ch-36;
     draw_button(cx+FILES_MAIN_X,by,148,32,"Open in Editor",1);
     draw_button_icon(cx+FILES_MAIN_X+156,by,104,32,"New Note",0,ICON_PLUS);
@@ -1541,12 +1511,11 @@ static void draw_bar(int x,int y,int w,int pct,const char*label,
 }
 static void stat_card(int x,int y,int w,const char*label,
                       const char*value,const char*sub,int icon){
-    fill_rounded(x,y,w,76,8,COL_PANEL2);
-    border_rounded(x,y,w,76,8,COL_EDGE);
-    draw_ui_text(x+16,y+12,F_CAP,label,COL_DIM);
-    draw_icon(icon,x+w-36,y+12,20,COL_DIM);
-    draw_ui_text_clip(x+16,y+28,F_TITLE,value,COL_TEXT,w-32);
-    draw_ui_text_clip(x+16,y+56,F_CAP,sub,COL_DIM,w-32);
+    (void)icon;                 /* flat stat block, no corner icon */
+    draw_ui_text(x,y+4,F_CAP,label,COL_DIM);
+    draw_ui_text_clip(x,y+22,F_TITLE,value,COL_TEXT,w-16);
+    draw_ui_text_clip(x,y+52,F_CAP,sub,COL_DIM,w-16);
+    fill_rect(x,y+72,w-16,1,COL_EDGE);
 }
 static void GUI_COLD draw_monitor(struct window*w,int cx,int cy,int cw,int ch){
     (void)w;
@@ -1678,20 +1647,12 @@ static void GUI_COLD draw_theme_card(int i,int x,int y,int w,int h){
     const struct theme*t=&themes[i];
     int selected=(i==theme_idx);
     int ph=h-32;                        /* preview height */
-    /* miniature window: wallpaper, title bar, sidebar, text lines */
-    fill_rounded_grad(x,y,w,ph,8,t->bg_top,t->bg_bot);
-    int mx=x+12,my=y+10,mw=w-24,mh=ph-20;
-    fill_rounded(mx+2,my+3,mw,mh,6,t->shadow);
-    fill_rounded(mx,my,mw,mh,6,t->panel);
-    border_rounded(mx,my,mw,mh,6,t->edge);
-    fill_rect(mx,my+14,mw,1,t->edge);   /* title divider */
-    draw_circle(mx+9,my+7,3,t->accent,1);
-    fill_rect(mx+16,my+5,mw/4,4,t->dim);
-    fill_rounded(mx+6,my+20,mw/4,mh-26,4,t->panel2);
-    fill_rect(mx+mw/4+14,my+23,mw*2/5,4,t->text);
-    fill_rect(mx+mw/4+14,my+32,mw/3,3,t->dim);
-    fill_rect(mx+mw/4+14,my+39,mw/4,3,t->dim);
-    fill_rounded(mx+mw/4+14,my+mh-15,30,9,4,t->accent);
+    /* flat swatch: panel, text lines, accent strip. No mini-window. */
+    fill_rounded(x,y,w,ph,8,t->panel);
+    fill_rect(x+14,y+16,w*2/5,5,t->text);
+    fill_rect(x+14,y+28,w/3,4,t->dim);
+    fill_rect(x+14,y+38,w/4,4,t->dim);
+    fill_rounded(x+14,y+ph-18,36,8,4,t->accent);
     border_rounded(x,y,w,ph,8,selected?accent_color:COL_EDGE);
     if(selected){
         border_rounded(x+1,y+1,w-2,ph-2,7,accent_color);
@@ -1721,26 +1682,25 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
     char buf[160];
     int main_x=cx+SET_MAIN_X,main_w=cw-SET_MAIN_X;
     /* sidebar */
-    fill_rounded(cx,cy,SET_SIDE_W,ch,12,COL_PANEL2);
-    border_rounded(cx,cy,SET_SIDE_W,ch,12,COL_EDGE);
+    fill_rounded(cx,cy,SET_SIDE_W,ch,8,COL_PANEL2);
+    border_rounded(cx,cy,SET_SIDE_W,ch,8,COL_EDGE);
     for(int i=0;i<4;i++){
         int iy=cy+12+i*48;
         int sel=(w->settings_page==i);
         int hover=point_in(mouse_x,mouse_y,cx+8,iy,SET_SIDE_W-16,40);
         if(sel) fill_rounded(cx+8,iy,SET_SIDE_W-16,40,8,surf_selected());
         else if(hover) fill_rounded(cx+8,iy,SET_SIDE_W-16,40,8,surf_hover());
-        if(sel) fill_rounded(cx+8,iy+10,3,20,1,accent_color);
         draw_icon(set_page_icons[i],cx+20,iy+10,20,
-                  sel?accent_color:COL_DIM);
+                  sel?COL_TEXT:COL_DIM);
         draw_ui_text(cx+50,iy+12,F_BODY,
                      lang_ne?set_pages_ne[i]:set_pages[i],
                      sel?COL_TEXT:COL_DIM);
     }
-    draw_ui_text(cx+20,cy+ch-44,F_BOLD,"Noema 1.4",COL_DIM);
-    draw_ui_text(cx+20,cy+ch-26,F_CAP,"Open Mind",COL_DIM);
+    draw_ui_text(cx+20,cy+ch-44,F_BOLD,"Noema 1.9",COL_DIM);
+    draw_ui_text(cx+20,cy+ch-26,F_CAP,"Intention-native",COL_DIM);
     if(w->settings_page==0){
         settings_heading(main_x,cy,"Appearance",
-                         "Themes apply instantly and re-skin every app");
+                         "Themes apply instantly");
         for(int i=0;i<THEME_COUNT;i++){
             int x,y;
             settings_card_rect(i,cw,&x,&y);
@@ -1750,11 +1710,15 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
         draw_ui_text(main_x,y+8,F_BOLD,"Accent",COL_TEXT);
         for(int i=0;i<4;i++){
             int ccx=main_x+104+i*44;
-            draw_circle(ccx,y+16,13,accent_choices[i],1);
-            if(i==accent_idx)
-                draw_circle_thick(ccx,y+16,16,accent_color,2);
-            else
-                draw_circle_thick(ccx,y+16,13,COL_EDGE,1);
+            draw_circle(ccx,y+14,12,accent_choices[i],1);
+            if(i==accent_idx){
+                draw_circle_thick(ccx,y+14,15,accent_color,2);
+                draw_icon(ICON_CHECK,ccx-6,y+8,12,accent_on());
+            } else
+                draw_circle_thick(ccx,y+14,12,COL_EDGE,1);
+            draw_ui_text(ccx-ui_text_width(F_CAP,accent_names[i])/2,
+                         y+32,F_CAP,accent_names[i],
+                         i==accent_idx?COL_TEXT:COL_DIM);
         }
         if(accent_idx<4)
             draw_button(main_x+292,y,148,32,"Use theme accent",0);
@@ -1762,25 +1726,22 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
             draw_ui_text(main_x+292,y+8,F_CAP,"Using theme accent",COL_DIM);
         y=cy+SET_WP_Y;
         draw_ui_text(main_x,y+16,F_BOLD,"Wallpaper",COL_TEXT);
-        static const char*wp[3]={"Orbit","Grid","Plain"};
-        for(int i=0;i<3;i++){
+        static const char*wp[2]={"Plain","Grid"};
+        for(int i=0;i<2;i++){
             int tx=main_x+104+i*116;
-            fill_rounded_grad(tx,y,104,52,8,COL_BG_TOP,COL_BG_BOT);
-            if(i==0)
-                draw_circle_thick(tx+72,y+26,17,
-                                  blend_color(COL_VIOLET,COL_BG_BOT,90),1);
-            else if(i==1){
+            fill_rounded(tx,y,104,52,8,COL_BG_BOT);
+            if(i==1){
                 for(int gx=tx+13;gx<tx+104;gx+=13)
                     fill_rect(gx,y+4,1,44,blend_color(COL_EDGE,COL_BG_BOT,110));
                 for(int gy=y+13;gy<y+52;gy+=13)
                     fill_rect(tx+4,gy,96,1,blend_color(COL_EDGE,COL_BG_BOT,110));
             }
-            border_rounded(tx,y,104,52,8,
-                           wallpaper_style==i?accent_color:COL_EDGE);
-            if(wallpaper_style==i)
+            int wp_on=i==1?wallpaper_style==1:wallpaper_style!=1;
+            border_rounded(tx,y,104,52,8,wp_on?accent_color:COL_EDGE);
+            if(wp_on)
                 border_rounded(tx+1,y+1,102,50,7,accent_color);
             draw_ui_text(tx+2,y+56,F_CAP,wp[i],
-                         wallpaper_style==i?COL_TEXT:COL_DIM);
+                         wp_on?COL_TEXT:COL_DIM);
         }
         return;
     }
@@ -1788,7 +1749,7 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
         settings_heading(main_x,cy,"Desktop","Shell behaviour and input");
         int y=cy+72;
         setting_row(main_x,y,main_w,"Desktop icons",
-                    "Show Files, Browser, AI and Settings on the desktop",
+                    "Show desktop icons",
                     icons_visible);
         y+=64;
         setting_row(main_x,y,main_w,"Clock seconds",
@@ -1797,8 +1758,8 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
         draw_ui_text(main_x,y,F_BODY,"Mouse speed",COL_TEXT);
         draw_ui_text(main_x,y+20,F_CAP,"Pointer acceleration step",COL_DIM);
         int sx=main_x+main_w-176;
-        fill_rounded(sx,y+2,176,32,8,COL_PANEL2);
-        border_rounded(sx,y+2,176,32,8,COL_EDGE);
+        fill_rounded(sx,y+2,176,32,6,COL_PANEL2);
+        border_rounded(sx,y+2,176,32,6,COL_EDGE);
         for(int i=0;i<4;i++){
             int bx=sx+4+i*43;
             if(mouse_speed==i+1){
@@ -1811,7 +1772,7 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
         }
         y+=64;
         setting_row(main_x,y,main_w,"Language - भाषा (Nepali)",
-                    "AI tabs, Settings and desktop labels in Nepali",
+                    "Nepali UI labels",
                     lang_ne);
         y+=64;
         setting_row(main_x,y,main_w,"Romanized Nepali input",
@@ -1859,7 +1820,7 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
                  ticks/360000,(ticks/6000)%60,(ticks/100)%60);
         rows[6].label="About";
         snprintf(rows[6].value,sizeof rows[6].value,
-                 "Noema 1.4 Open Mind - theme %s, AI cell %d, %u audit entries",
+                 "Noema 1.9 - theme %s, AI cell %d, %u audit entries",
                  TH->label,ai_service_pid(),audit_count());
         for(int i=0;i<7;i++){
             draw_ui_text(main_x,y,F_BODY,rows[i].label,COL_TEXT);
@@ -1873,12 +1834,12 @@ static void GUI_COLD draw_settings(struct window*w,int cx,int cy,int cw,int ch){
     }
     /* Permissions */
     settings_heading(main_x,cy,"Permissions",
-                     "What sandboxed apps may do. Changes are audited");
+                     "Sandboxed app rights, audited");
     struct { const char*name; const char*desc; u32 right; } perms[4]={
-        {"Graphical windows","Apps may open capability-gated windows",RIGHT_GUI},
-        {"AI requests","Apps may ask the local model",RIGHT_AI},
-        {"Input events","Apps may receive keyboard and mouse input",RIGHT_INPUT},
-        {"Inter-process messages","Apps may exchange IPC messages",RIGHT_IPC},
+        {"Graphical windows","Capability-gated windows",RIGHT_GUI},
+        {"AI requests","Ask the local model",RIGHT_AI},
+        {"Input events","Keyboard and mouse input",RIGHT_INPUT},
+        {"Inter-process messages","IPC messages",RIGHT_IPC},
     };
     int y=cy+72;
     for(int i=0;i<4;i++){
@@ -1924,7 +1885,7 @@ static void GUI_COLD settings_click(struct window*w,int lx,int ly,int cw,int ch)
             settings_save(); dirty=1; return;
         }
         y=SET_WP_Y;
-        for(int i=0;i<3;i++)
+        for(int i=0;i<2;i++)
             if(point_in(lx,ly,SET_MAIN_X+104+i*116,y,104,52)){
                 wallpaper_style=i; settings_save(); dirty=1; return;
             }
@@ -2122,8 +2083,8 @@ static void GUI_COLD draw_browser(struct window*w,int cx,int cy,int cw,int ch){
     if(count==0){
         draw_icon(ICON_BROWSER,cx+24,page_y+24,28,COL_DIM);
         draw_ui_wrap(cx+68,page_y+24,page_w-96,F_BODY,
-                     "Real Web: CSS, images, forms, cookies, tabs, "
-                     "JS renderer cell, AI sidebar. Type URL, "
+                     "CSS, images, forms, tabs, JS, AI. "
+                     "Type URL, "
                      "search, question or task.",0x475569,4);
     }
     draw_scrollbar(cx+page_w-10,page_y+8,page_h-16,total_h,page_h,
@@ -2137,11 +2098,11 @@ static void GUI_COLD draw_browser(struct window*w,int cx,int cy,int cw,int ch){
         draw_ui_text(sx+34,page_y+10,F_BOLD,"AI sidebar",COL_TEXT);
         draw_ui_text(sx+34,page_y+28,F_CAP,"local model - cited",
                      COL_DIM);
-        const char*btns[4]={"Summary","Extract","Keys","Compare"};
+        const char*btns[4]={"Summary","Extract","Key points","Compare"};
         for(int i=0;i<4;i++)
-            draw_button(sx+10+i*62,page_y+48,58,26,btns[i],0);
-        clip_set(sx+12,page_y+84,sidebar_w-24,page_h-96);
-        draw_ui_wrap(sx+12,page_y+84,sidebar_w-24,F_CAP,
+            draw_button(sx+10+(i%2)*124,page_y+48+(i/2)*34,118,28,btns[i],0);
+        clip_set(sx+12,page_y+124,sidebar_w-24,page_h-136);
+        draw_ui_wrap(sx+12,page_y+124,sidebar_w-24,F_CAP,
                      browser_sidebar_text(),COL_TEXT,60);
         clip_reset();
     }
@@ -2235,8 +2196,9 @@ static void GUI_COLD browser_click(struct window*w,int lx,int ly,int cw,int ch){
     if(sidebar_w&&lx>page_w){
         int sx=page_w+12;
         int by=BR_PAGE_Y+48;
-        if(ly>=by&&ly<by+26){
-            int idx=(lx-sx-10)/62;
+        if(ly>=by&&ly<by+62){
+            int idx=((ly-by)/34)*2+((lx-sx-10)/124);
+            if(idx<0||idx>3) idx=-1;
             if(idx==0) browser_ai_summarize();
             else if(idx==1) browser_ai_extract();
             else if(idx==2) browser_ai_keypoints();
@@ -2306,8 +2268,8 @@ static void GUI_COLD draw_network(struct window*w,int cx,int cy,int cw,int ch){
     draw_circle(cx+cw-118,cy+12,5,up?COL_GREEN:COL_AMBER,1);
     draw_ui_text(cx+cw-106,cy+5,F_BODY,up?"Connected":"Connecting",COL_DIM);
     int y=cy+44;
-    fill_rounded(cx,y,cw,64,12,COL_PANEL2);
-    border_rounded(cx,y,cw,64,12,COL_EDGE);
+    fill_rounded(cx,y,cw,64,8,COL_PANEL2);
+    border_rounded(cx,y,cw,64,8,COL_EDGE);
     draw_app_icon(APP_NETWORK,cx+16,y+12,40);
     draw_ui_text(cx+72,y+12,F_BOLD,
                  info.virtio?"virtio-net":
@@ -2651,8 +2613,8 @@ static const char*calc_keys[20]={
     "1","2","3","=","0","%","(",")"
 };
 static void GUI_COLD draw_calc(struct window*w,int cx,int cy,int cw,int ch){
-    fill_rounded(cx,cy,cw,96,12,COL_SUNKEN);
-    border_rounded(cx,cy,cw,96,12,COL_EDGE);
+    fill_rounded(cx,cy,cw,96,8,COL_SUNKEN);
+    border_rounded(cx,cy,cw,96,8,COL_EDGE);
     if(w->calc_expr[0])
         draw_ui_text_clip(cx+cw-20-ui_text_width(F_BODY,w->calc_expr),
                           cy+16,F_BODY,w->calc_expr,COL_DIM,cw-40);
@@ -2672,8 +2634,9 @@ static void GUI_COLD draw_calc(struct window*w,int cx,int cy,int cw,int ch){
         }
         u32 bg,fg=COL_TEXT;
         if(k=='C'){ bg=COL_PANEL2; fg=COL_RED; }
-        else if(k=='/'||k=='*'||k=='-'||k=='+'||k=='%'||k=='('||k==')')
-            bg=blend_color(accent_color,COL_PANEL,hover?34:22);
+        else if(k=='/'||k=='*'||k=='-'||k=='+'||k=='%'||k=='('||k==')'||k=='<'){
+            bg=hover?surf_hover():COL_SUNKEN; fg=accent_color;
+        }
         else bg=hover?(mouse_buttons&1)?surf_selected():surf_hover()
                       :COL_PANEL2;
         fill_rounded(x,y,bw,bh,8,bg);
@@ -2884,20 +2847,21 @@ static const char*ai_tab_names_ne[4]=
 static const char*ai_tab_label(int i){
     return lang_ne?ai_tab_names_ne[i]:ai_tab_names[i];
 }
-static int ai_tab_w(int i){ return ui_text_width(F_CAP,ai_tab_label(i))+32; }
+static int ai_tab_w(int i){ return ui_text_width(F_BODY,ai_tab_label(i))+24; }
 static void GUI_COLD draw_ai_tabs(struct window*w,int cx,int cy){
+    /* text tabs, 2px accent underline (tokens v2, not pills) */
     int x=cx;
     for(int i=0;i<4;i++){
         int tw=ai_tab_w(i);
         int on=w->ai_tab==i;
         int hover=point_in(mouse_x,mouse_y,x,cy,tw,28);
-        fill_rounded(x,cy,tw,28,14,on?surf_selected():
-                     hover?surf_hover():COL_PANEL2);
-        border_rounded(x,cy,tw,28,14,on?accent_color:COL_EDGE);
-        draw_ui_text(x+16,cy+7,F_CAP,ai_tab_label(i),
+        if(hover&&!on) fill_rounded(x,cy,tw,26,6,surf_hover());
+        draw_ui_text(x+12,cy+5,F_BODY,ai_tab_label(i),
                      on?COL_TEXT:COL_DIM);
+        if(on) fill_rect(x+12,cy+26,tw-24,2,accent_color);
         x+=tw+8;
     }
+    fill_rect(cx,cy+28,w->w-32,1,COL_EDGE);
 }
 
 /* Permissions matrix (step 2): sensor rights for PR_AI services and
@@ -2907,22 +2871,22 @@ static void GUI_COLD draw_ai_tabs(struct window*w,int cx,int cy){
 struct ai_perm { const char*name; const char*desc; u32 right;
                  int principal; int sensitive; };
 static const struct ai_perm ai_perms[9]={
-    {"Microphone","Listening - indicator lit while live",RIGHT_MIC,PR_AI,1},
-    {"Camera","Vision - count/location only, never identity",RIGHT_CAMERA,PR_AI,1},
-    {"Screen capture","Screen - sensitive text redacted in reports",RIGHT_SCREEN,PR_AI,1},
-    {"Screen control","Clicks/keys - approval before every action",RIGHT_SCREEN_CTRL,PR_AI,1},
-    {"Voice clone","Named consent required, recorded on confirm",RIGHT_VOICE_CLONE,PR_AI,1},
-    {"Graphical windows","Apps may open capability-gated windows",RIGHT_GUI,PR_APP,0},
-    {"AI requests","Apps may ask the local model",RIGHT_AI,PR_APP,0},
-    {"Input events","Apps may receive keyboard and mouse input",RIGHT_INPUT,PR_APP,0},
-    {"Inter-process messages","Apps may exchange IPC messages",RIGHT_IPC,PR_APP,0},
+    {"Microphone","Indicator lit while live",RIGHT_MIC,PR_AI,1},
+    {"Camera","Count/location only",RIGHT_CAMERA,PR_AI,1},
+    {"Screen capture","Sensitive text redacted",RIGHT_SCREEN,PR_AI,1},
+    {"Screen control","Approval per action",RIGHT_SCREEN_CTRL,PR_AI,1},
+    {"Voice clone","Named consent required",RIGHT_VOICE_CLONE,PR_AI,1},
+    {"Graphical windows","Capability-gated windows",RIGHT_GUI,PR_APP,0},
+    {"AI requests","Ask the local model",RIGHT_AI,PR_APP,0},
+    {"Input events","Keyboard and mouse input",RIGHT_INPUT,PR_APP,0},
+    {"Inter-process messages","IPC messages",RIGHT_IPC,PR_APP,0},
 };
 #define AI_PERM_ROW_H 44
 static int ai_perm_row_y(int i){ return i<5?24+i*AI_PERM_ROW_H
                                             :268+(i-5)*AI_PERM_ROW_H; }
 static void GUI_COLD draw_ai_permissions(struct window*w,int cx,int cy,int cw,int ch){
     draw_ui_text(cx,cy,F_CAP,
-        "SENSORS - SENSITIVE, CONFIRMATION REQUIRED, 1H EXPIRY",COL_DIM);
+        "SENSORS - CONFIRM, 1H EXPIRY",COL_DIM);
     draw_ui_text(cx,cy+244,F_CAP,"APPS",COL_DIM);
     for(int i=0;i<9;i++){
         const struct ai_perm*p=&ai_perms[i];
@@ -2939,14 +2903,14 @@ static void GUI_COLD draw_ai_permissions(struct window*w,int cx,int cy,int cw,in
     if(w->ai_pending_action==3){
         int card_y=cy+ch-120;
         char buf[160];
-        fill_rounded(cx,card_y,cw,104,12,COL_PANEL2);
-        border_rounded(cx,card_y,cw,104,12,COL_AMBER);
+        fill_rounded(cx,card_y,cw,104,8,COL_PANEL2);
+        border_rounded(cx,card_y,cw,104,8,COL_AMBER);
         draw_icon(ICON_SHIELD,cx+16,card_y+14,20,COL_AMBER);
         draw_ui_text(cx+46,card_y+14,F_BOLD,
                      "Confirm sensitive permission",COL_TEXT);
         snprintf(buf,sizeof buf,
-                 "Grant %s to AI 1 hour? Audit-logged, indicator "
-                 "lights, revoke stops it.",
+                 "Grant %s 1 hour? Audited, "
+                 "revoke stops it.",
                  w->ai_pending_arg);
         draw_ui_wrap(cx+46,card_y+36,cw-62,F_CAP,buf,COL_DIM,2);
         draw_button(cx+cw-300,card_y+62,140,32,"Cancel",0);
@@ -3009,13 +2973,13 @@ static void GUI_COLD draw_ai_models(struct window*w,int cx,int cy,int cw,int ch)
     (void)w;
     char buf[160];
     draw_ui_text(cx,cy,F_CAP,
-        "INSTALLED PACKS - ONE CATALOGUE (V1.7 MODEL STORE)",COL_DIM);
+        "INSTALLED PACKS",COL_DIM);
     int rows=ai_model_row_count();
     if(rows==0){
         draw_ui_wrap(cx,cy+32,cw,F_BODY,
-            "No packs installed. Build AI image or: "
-            "ai pull <name> <url> confirm (Apache-2.0/MIT, "
-            "hash-verified).",COL_DIM,4);
+            "No packs. Build AI image or: "
+            "ai pull <name> <url> confirm (hash-"
+            "verified).",COL_DIM,4);
         return;
     }
     for(int i=0;i<rows;i++){
@@ -3030,8 +2994,8 @@ static void GUI_COLD draw_ai_models(struct window*w,int cx,int cy,int cw,int ch)
         if(i<rows-1) fill_rect(cx,y+AI_MODEL_ROW_H-6,cw,1,COL_EDGE);
     }
     snprintf(buf,sizeof buf,
-             "%d installed, %u MiB free. Verify = SHA-256. "
-             "Installs need confirm (ai pull).",
+             "%d installed, %u MiB free. "
+             "Installs need confirm.",
              pack_count(),pack_store_free_mib());
     draw_ui_wrap(cx,cy+ch-36,cw,F_CAP,buf,COL_DIM,2);
 }
@@ -3062,7 +3026,7 @@ static void GUI_COLD draw_ai_audit(struct window*w,int cx,int cy,int cw,int ch){
     (void)w;
     char buf[160],action[48];
     draw_ui_text(cx,cy,F_CAP,
-        "AUDIT JOURNAL - NEWEST FIRST, READ-ONLY",COL_DIM);
+        "AUDIT - NEWEST FIRST, READ-ONLY",COL_DIM);
     int rows=0;
     for(int i=0;i<9;i++){
         u32 tick; int principal,allowed;
@@ -3070,7 +3034,7 @@ static void GUI_COLD draw_ai_audit(struct window*w,int cx,int cy,int cw,int ch){
                     action,sizeof action)!=0) break;
         int y=cy+24+i*40;
         draw_circle(cx+6,y+8,5,allowed?COL_GREEN:COL_RED,1);
-        draw_ui_text_clip(cx+22,y,F_BODY,action,COL_TEXT,cw-140);
+        draw_ui_wrap(cx+22,y,cw-110,F_BODY,action,COL_TEXT,1);
         snprintf(buf,sizeof buf,"%s - T+%u.%02us",
                  principal_name(principal),tick/100,tick%100);
         draw_ui_text(cx+22,y+20,F_CAP,buf,COL_DIM);
@@ -3083,39 +3047,10 @@ static void GUI_COLD draw_ai_audit(struct window*w,int cx,int cy,int cw,int ch){
     if(rows==0)
         draw_ui_text(cx,cy+32,F_BODY,"Audit journal is empty.",COL_DIM);
     snprintf(buf,sizeof buf,
-             "%u entries, 128-entry ring. Grants/denials/"
-             "sensors/expiries recorded; cannot clear here.",
+             "%u entries, 128 ring. "
+             "Cannot clear here.",
              audit_count());
     draw_ui_wrap(cx,cy+ch-36,cw,F_CAP,buf,COL_DIM,2);
-}
-static void GUI_COLD draw_ai_placeholder(struct window*w,int cx,int cy,int cw){
-    char buf[160];
-    const char*what="";
-    if(w->ai_tab==1){
-        snprintf(buf,sizeof buf,
-                 "App capability rights mask: 0x%x. The service x "
-                 "permission matrix lands here next; sensitive "
-                 "grants will raise the confirm card, revocation "
-                 "stops live sensor sessions instantly.",
-                 cap_rights_of(PR_APP));
-        what=buf;
-    }else if(w->ai_tab==2){
-        snprintf(buf,sizeof buf,
-                 "%d model packs in the v1.6 catalogue. Rows with "
-                 "license class, RAM fit and Verify land here; "
-                 "installs raise the confirm card.",pack_count());
-        what=buf;
-    }else{
-        snprintf(buf,sizeof buf,
-                 "%u audit entries, hash-chained, read-only; "
-                 "no clear button by design.",audit_count());
-        what=buf;
-    }
-    fill_rounded(cx,cy,cw,120,12,COL_PANEL2);
-    border_rounded(cx,cy,cw,120,12,COL_EDGE);
-    draw_icon(ICON_SHIELD,cx+16,cy+16,20,accent_color);
-    draw_ui_text(cx+46,cy+16,F_BOLD,ai_tab_label(w->ai_tab),COL_TEXT);
-    draw_ui_wrap(cx+46,cy+44,cw-62,F_BODY,what,COL_DIM,4);
 }
 static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
     draw_ai_tabs(w,cx,cy);
@@ -3123,7 +3058,7 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
     if(w->ai_tab==1){ draw_ai_permissions(w,cx,cy,cw,ch); return; }
     if(w->ai_tab==2){ draw_ai_models(w,cx,cy,cw,ch); return; }
     if(w->ai_tab==3){ draw_ai_audit(w,cx,cy,cw,ch); return; }
-    if(w->ai_tab!=0){ draw_ai_placeholder(w,cx,cy,cw); return; }
+    if(w->ai_tab!=0) return;
     int area_h=ch-112;
     struct ai_segment segs[24];
     int n=ai_segments(w,segs,24);
@@ -3139,6 +3074,26 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
     int total=0,start=n;
     while(start>0&&total+heights[start-1]<=area_h){
         total+=heights[start-1]; start--;
+    }
+    if(n<=1&&area_h>240){
+        char st[128];
+        draw_ui_text(cx,cy+8,F_TITLE,"Local assistant",COL_TEXT);
+        snprintf(st,sizeof st,"%d objects - %d cells - %u audit entries",
+                 obj_count(),task_count_active(),audit_count());
+        draw_ui_text(cx,cy+36,F_CAP,st,COL_DIM);
+        fill_rect(cx,cy+58,cw,1,COL_EDGE);
+        static const char*sug[4]={
+            "Find security objects",
+            "Summarize architecture",
+            "How healthy is the system?",
+            "Open an app"};
+        draw_ui_text(cx,cy+72,F_BOLD,"Try",COL_TEXT);
+        for(int i=0;i<4;i++){
+            draw_ui_text(cx,cy+98+i*30,F_BODY,sug[i],COL_DIM);
+            if(i<3) fill_rect(cx,cy+120+i*30,cw,1,COL_EDGE);
+        }
+        draw_ui_text(cx,cy+224,F_CAP,
+            "Sensitive actions ask first.",COL_DIM);
     }
     int y=cy+area_h-total;
     for(int i=start;i<n;i++){
@@ -3157,10 +3112,10 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
         draw_ui_text(segs[i].user?cx+cw-ui_text_width(F_CAP,"You"):cx,
                      y,F_CAP,segs[i].user?"You":"Noema",COL_DIM);
         if(segs[i].user)
-            fill_rounded(bx,y+16,bw,bh,12,surf_selected());
+            fill_rounded(bx,y+16,bw,bh,8,surf_selected());
         else{
-            fill_rounded(bx,y+16,bw,bh,12,COL_PANEL2);
-            border_rounded(bx,y+16,bw,bh,12,COL_EDGE);
+            fill_rounded(bx,y+16,bw,bh,8,COL_PANEL2);
+            border_rounded(bx,y+16,bw,bh,8,COL_EDGE);
         }
         draw_ui_wrap(bx+14,y+24,bw-28,F_BODY,buf,COL_TEXT,lines);
         y+=heights[i];
@@ -3171,10 +3126,11 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
     int chip_x=cx;
     for(int i=0;i<3&&!w->ai_pending_action;i++){
         int chw=ai_chip_w(i);
+        if(chip_x+chw>cx+cw-236) break; /* keep voice buttons clear */
         int hover=point_in(mouse_x,mouse_y,chip_x,chip_y,chw,28);
-        fill_rounded(chip_x,chip_y,chw,28,14,
+        fill_rounded(chip_x,chip_y,chw,28,6,
                      hover?surf_hover():COL_PANEL2);
-        border_rounded(chip_x,chip_y,chw,28,14,COL_EDGE);
+        border_rounded(chip_x,chip_y,chw,28,6,COL_EDGE);
         draw_ui_text(chip_x+14,chip_y+7,F_CAP,ai_chips[i],COL_TEXT);
         chip_x+=chw+8;
     }
@@ -3187,10 +3143,10 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
         int live=(sensor_active_mask()&RIGHT_MIC)!=0;
         for(int i=0;i<3;i++){
             int hover=point_in(mouse_x,mouse_y,vx,chip_y,vwidths[i],28);
-            fill_rounded(vx,chip_y,vwidths[i],28,14,
+            fill_rounded(vx,chip_y,vwidths[i],28,6,
                          i==0&&live?COL_RED:
                          hover?surf_hover():COL_PANEL2);
-            border_rounded(vx,chip_y,vwidths[i],28,14,COL_EDGE);
+            border_rounded(vx,chip_y,vwidths[i],28,6,COL_EDGE);
             draw_ui_text(vx+(vwidths[i]-ui_text_width(F_CAP,vlabels[i]))/2,
                          chip_y+7,F_CAP,vlabels[i],
                          i==0&&live?COL_WHITE:COL_TEXT);
@@ -3200,23 +3156,21 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
     int input_y=cy+ch-56;
     if(w->ai_pending_action){
         int card_y=cy+ch-120;
-        fill_rounded(cx,card_y,cw,104,12,COL_PANEL2);
-        border_rounded(cx,card_y,cw,104,12,COL_AMBER);
+        fill_rounded(cx,card_y,cw,104,8,COL_PANEL2);
+        border_rounded(cx,card_y,cw,104,8,COL_AMBER);
         draw_icon(ICON_SHIELD,cx+16,card_y+14,20,COL_AMBER);
         draw_ui_text(cx+46,card_y+14,F_BOLD,
                      "Confirm sensitive action",COL_TEXT);
         draw_ui_wrap(cx+46,card_y+36,cw-62,F_CAP,
-                     "Noema never changes permissions or deletes "
-                     "objects silently. Review the request above.",
+                     "Never silent. "
+                     "Review above.",
                      COL_DIM,2);
         draw_button(cx+cw-300,card_y+62,140,32,"Cancel",0);
         draw_button(cx+cw-148,card_y+62,132,32,"Confirm",1);
     } else {
         int iw=cw-92;
-        if(w->field_focus==0)
-            fill_rounded_alpha(cx-2,input_y-2,iw+4,44,22,accent_color,48);
-        fill_rounded(cx,input_y,iw,40,20,COL_SUNKEN);
-        border_rounded(cx,input_y,iw,40,20,
+        fill_rounded(cx,input_y,iw,40,6,COL_SUNKEN);
+        border_rounded(cx,input_y,iw,40,6,
                        w->field_focus==0?accent_color:COL_EDGE);
         char prev[160];
         int pn=ime_preview(w->id*4,prev,sizeof prev);
@@ -3240,7 +3194,7 @@ static void GUI_COLD draw_ai(struct window*w,int cx,int cy,int cw,int ch){
             fill_rect(cur,input_y+12,1,16,accent_color);
         int ax=cx+cw-80;
         int hover=point_in(mouse_x,mouse_y,ax,input_y,80,40);
-        fill_rounded(ax,input_y,80,40,20,
+        fill_rounded(ax,input_y,80,40,6,
                      hover?lighten(accent_color,22):accent_color);
         const char*label=w->ai_busy?"...":"Ask";
         draw_ui_text(ax+(80-ui_text_width(F_BOLD,label))/2,input_y+12,
@@ -3275,6 +3229,7 @@ static void GUI_COLD ai_click(struct window*w,int lx,int ly,int cw,int ch){
                                     "search security"};
     for(int i=0;i<3;i++){
         int chw=ai_chip_w(i);
+        if(chip_x+chw>cw-236) break;
         if(point_in(lx,ly,chip_x,chip_y,chw,28)){
             ai_handle_prompt(w,chip_cmds[i]);
             dirty=1; return;
@@ -3440,33 +3395,33 @@ static void GUI_COLD app_key(struct window*w,int ch,int code,int mods){
 }
 
 /* ---------------- desktop chrome ----------------
- * Slim top bar, ONE floating bottom-centre glass dock, four desktop
- * icons, and a calm centred clock + Ask pill when no windows are
- * open. No left dock, no taskbar pills, no debug text. */
+ * Slim flat top bar, ONE floating bottom-centre dock, four desktop
+ * icons, and a plain Ask input when no windows are open. No left
+ * dock, no taskbar pills, no hero clock, no debug text. */
 static void dock_rect(int*x,int*y,int*w){
-    *w=10+DOCK_ICON+12+1+12+9*DOCK_ICON+8*DOCK_GAP+10;
+    *w=8+DOCK_ICON+8+1+8+9*DOCK_ICON+8*DOCK_GAP+8;
     *x=((int)scr_w-*w)/2;
     *y=(int)scr_h-12-DOCK_H;
 }
 static void dock_launcher_rect(int*x,int*y){
     int dx,dy,dw; dock_rect(&dx,&dy,&dw);
-    *x=dx+10; *y=dy+10;
+    *x=dx+8; *y=dy+8;
 }
 static void dock_icon_rect(int i,int*x,int*y){
     int dx,dy,dw; dock_rect(&dx,&dy,&dw);
-    *x=dx+10+DOCK_ICON+25+i*(DOCK_ICON+DOCK_GAP);
-    *y=dy+10;
+    *x=dx+8+DOCK_ICON+17+i*(DOCK_ICON+DOCK_GAP);
+    *y=dy+8;
 }
 static const int desktop_icon_types[4]={
     APP_FILES,APP_BROWSER,APP_AI,APP_SETTINGS
 };
 static void desktop_icon_rect(int i,int*x,int*y){
-    *x=24; *y=TOP_H+24+i*92;
+    *x=16; *y=TOP_H+16+i*96;           /* 88x96 grid, margin 16 */
 }
 static void ask_pill_rect(int*x,int*y,int*w,int*h){
-    *w=440; *h=48;
+    *w=480; *h=40;                     /* normal input, radius 6 */
     *x=((int)scr_w-*w)/2;
-    *y=(int)scr_h*30/100+104;
+    *y=(int)scr_h*32/100;
 }
 static int weekday_of(int y,int m,int d){
     /* days since 1970-01-01 (Thursday) via civil calendar math */
@@ -3485,48 +3440,48 @@ static void draw_window_frame(struct window*w){
     /* one soft elevation shadow, weaker when unfocused; clipped to
      * the visible fringe below the window (full-rect alpha fills
      * were the compositor's hottest path) */
-    clip_set(w->x-2,w->y+w->h-8,w->w+4,26);
-    fill_rounded_alpha(w->x,w->y+14,w->w,w->h,12,TH->shadow,
-                       focused?(TH->light?44:64):(TH->light?26:38));
-    fill_rounded_alpha(w->x,w->y+6,w->w,w->h,12,TH->shadow,
-                       focused?30:18);
+    clip_set(w->x-2,w->y+w->h-8,w->w+4,20);
+    fill_rounded_alpha(w->x,w->y+(focused?8:4),w->w,w->h,10,TH->shadow,
+                       focused?(TH->light?48:90):(TH->light?32:56));
     clip_reset();
-    fill_rounded(w->x,w->y,w->w,w->h,12,COL_PANEL);
-    border_rounded(w->x,w->y,w->w,w->h,12,COL_EDGE);
-    /* title bar: icon + title left, controls right, hairline divider */
-    draw_app_icon(w->type,w->x+16,w->y+10,20);
-    int title_max=w->w-190;
-    draw_ui_text_clip(w->x+46,w->y+13,F_BOLD,w->title,
+    fill_rounded(w->x,w->y,w->w,w->h,10,COL_PANEL);
+    border_rounded(w->x,w->y,w->w,w->h,10,COL_EDGE);
+    /* title bar: 16px glyph (no tile) + title left, controls right */
+    draw_icon(app_icon_ids[w->type<APP_COUNT?w->type:APP_WASM],
+              w->x+16,w->y+10,16,focused?COL_DIM:COL_EDGE);
+    int title_max=w->w-150;
+    draw_ui_text_clip(w->x+40,w->y+11,F_BOLD,w->title,
                       focused?COL_TEXT:COL_DIM,title_max);
     if(w->type==APP_WASM){
         char buf[32];
         snprintf(buf,sizeof buf,"cell %d",w->owner_pid);
         int tw2=ui_text_width(F_BOLD,w->title);
-        int tx=w->x+46+tw2+12;
+        int tx=w->x+40+tw2+12;
         if(tw2<title_max&&tx<w->x+w->w-170)
-            draw_ui_text_clip(tx,w->y+14,F_CAP,buf,COL_DIM,
+            draw_ui_text_clip(tx,w->y+12,F_CAP,buf,COL_DIM,
                               w->x+w->w-130-tx);
     }
     fill_rect(w->x+1,w->y+TITLE_H-1,w->w-2,1,COL_EDGE);
     for(int i=0;i<3;i++){               /* minimize, maximize, close */
-        int bx=w->x+w->w-120+i*36,by=w->y+4;
-        int hover=point_in(mouse_x,mouse_y,bx,by,32,32);
+        int bx=w->x+w->w-96+i*32,by=w->y+4;
+        int hover=point_in(mouse_x,mouse_y,bx,by,28,28);
         if(hover)
-            fill_rounded(bx,by,32,32,6,
-                         i==2?COL_RED:surf_hover());
+            fill_rounded(bx,by,28,28,14,
+                         i==2?COL_RED:COL_PANEL2);
         u32 fg=i==2&&hover?0xFFFFFF:COL_DIM;
         int icon=i==0?ICON_MINUS:
                  i==1?(w->maximized?ICON_MAXIMIZE:ICON_SQUARE):ICON_X;
-        draw_icon(icon,bx+9,by+9,14,fg);
+        draw_icon(icon,bx+8,by+8,12,fg);
     }
     int cx,cy,cw,ch;
     content_rect(w,&cx,&cy,&cw,&ch);
     clip_set(w->x+1,w->y+TITLE_H,w->w-2,w->h-TITLE_H-1);
     draw_app_content(w,cx,cy,cw,ch);
     clip_reset();
-    if(!w->maximized)                   /* resize grip: three dots */
-        for(int i=0;i<3;i++)
-            draw_circle(w->x+w->w-8-i*6,w->y+w->h-8-(2-i)*0,1,COL_DIM,1);
+    if(!w->maximized&&focused)          /* resize grip: 2x2 dot grid */
+        for(int i=0;i<4;i++)
+            draw_circle(w->x+w->w-10+(i&1)*5,w->y+w->h-10+(i>>1)*5,
+                        1,COL_DIM,1);
 }
 static void launcher_geometry(int*x,int*y,int*pw,int*ph){
     *pw=640; *ph=528;
@@ -3542,12 +3497,12 @@ static void GUI_COLD draw_launcher(void){
     int x,y,pw,ph;
     launcher_geometry(&x,&y,&pw,&ph);
     fill_rect_alpha(0,0,scr_w,scr_h,0x000000,TH->light?64:104);
-    fill_rounded_alpha(x,y+12,pw,ph,16,TH->shadow,TH->light?52:72);
-    fill_rounded_alpha(x,y,pw,ph,16,COL_PANEL,250);
-    border_rounded(x,y,pw,ph,16,COL_EDGE);
+    fill_rounded_alpha(x,y+8,pw,ph,10,TH->shadow,TH->light?48:90);
+    fill_rounded_alpha(x,y,pw,ph,10,COL_PANEL,250);
+    border_rounded(x,y,pw,ph,10,COL_EDGE);
     draw_logo(x+40,y+36,13);
     draw_ui_text(x+64,y+22,F_TITLE,"Applications",COL_TEXT);
-    draw_ui_text(x+64,y+48,F_CAP,"Native and WASM apps, capability-gated",
+    draw_ui_text(x+64,y+48,F_CAP,"Native and WASM applications",
                  COL_DIM);
     input_box_icon(x+24,y+72,pw-48,launcher_query,"Search applications",1,ICON_SEARCH);
     int shown=0,first_match=-1;
@@ -3563,11 +3518,11 @@ static void GUI_COLD draw_launcher(void){
         int selected=(i==first_match&&launcher_query_len>0);
         int ksel=(shown==launcher_sel);
         if(selected){
-            fill_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,surf_selected());
-            border_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,accent_color);
+            fill_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,8,surf_selected());
+            border_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,8,accent_color);
         } else if(hover||ksel){
-            fill_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,surf_hover());
-            if(ksel) border_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,12,
+            fill_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,8,surf_hover());
+            if(ksel) border_rounded(gx+4,gy,cell-8,LAUNCH_CELL_H-8,8,
                                     COL_EDGE);
         }
         draw_app_icon(i,gx+(cell-52)/2,gy+12,52);
@@ -3603,36 +3558,27 @@ static void GUI_COLD draw_launcher(void){
                  COL_DIM);
 }
 static void draw_wallpaper(void){
+    /* flat neutral bg (tokens v2): no gradient, no orbit ring.
+     * wallpaper_style 1 keeps the optional grid; 0 and legacy 2
+     * are plain. */
     for(u32 yy=0;yy<scr_h;yy++){
-        u32 c=lerp_color(COL_BG_TOP,COL_BG_BOT,(int)yy,(int)scr_h);
         u32*row=&backbuffer[yy*scr_w];
-        for(u32 xx=0;xx<scr_w;xx++) row[xx]=c;
+        for(u32 xx=0;xx<scr_w;xx++) row[xx]=COL_BG_BOT;
     }
-    if(wallpaper_style==2) return;      /* plain: gradient only */
-    if(wallpaper_style==1){             /* grid, recoloured by theme */
-        u32 line=blend_color(COL_EDGE,COL_BG_BOT,TH->light?48:56);
-        for(int x=40;x<(int)scr_w;x+=40)
-            fill_rect(x,TOP_H,1,scr_h-TOP_H,line);
-        for(int y=TOP_H+40;y<(int)scr_h;y+=40)
-            fill_rect(0,y,scr_w,1,line);
-        return;
-    }
-    /* orbit: one faint ring, offset right. Nothing else. */
-    int cx=(int)scr_w*88/100,cy=(int)scr_h*50/100;
-    u32 ring=blend_color(COL_VIOLET,
-                         lerp_color(COL_BG_TOP,COL_BG_BOT,2,5),
-                         TH->light?30:36);
-    draw_circle(cx,cy,160,ring,0);
-    draw_circle(cx,cy,159,ring,0);
-    draw_circle(cx-113,cy-113,3,ring,1);
+    if(wallpaper_style!=1) return;
+    u32 line=blend_color(COL_EDGE,COL_BG_BOT,TH->light?48:56);
+    for(int x=40;x<(int)scr_w;x+=40)
+        fill_rect(x,TOP_H,1,scr_h-TOP_H,line);
+    for(int y=TOP_H+40;y<(int)scr_h;y+=40)
+        fill_rect(0,y,scr_w,1,line);
 }
 static void draw_tooltip(int cx,int top_y,const char*label){
     int tw=ui_text_width(F_CAP,label)+20;
     int x=cx-tw/2,y=top_y-36;
     if(x<8) x=8;
     if(x+tw>(int)scr_w-8) x=scr_w-8-tw;
-    fill_rounded_alpha(x,y,tw,28,8,COL_PANEL,246);
-    border_rounded(x,y,tw,28,8,COL_EDGE);
+    fill_rounded_alpha(x,y,tw,28,6,COL_PANEL2,246);
+    border_rounded(x,y,tw,28,6,COL_EDGE);
     draw_ui_text(x+10,y+7,F_CAP,label,COL_TEXT);
 }
 static void draw_desktop_gui(void){
@@ -3640,38 +3586,19 @@ static void draw_desktop_gui(void){
     draw_wallpaper();
     int hh,mm,ss,dd,mo,yy;
     rtc_now(&hh,&mm,&ss,&dd,&mo,&yy);
-    /* calm centrepiece on the empty desktop */
+    /* empty desktop: one normal Ask input, upper-third. Clock
+     * lives in the top bar; no hero clock (tokens v2). */
     if(window_count()==0&&!launcher_open){
-        char clockbuf[16],datebuf[64];
-        snprintf(clockbuf,sizeof clockbuf,"%02d:%02d",hh,mm);
-        static const char*wdays[7]={"Sunday","Monday","Tuesday",
-            "Wednesday","Thursday","Friday","Saturday"};
-        static const char*months[12]={"January","February","March",
-            "April","May","June","July","August","September",
-            "October","November","December"};
-        snprintf(datebuf,sizeof datebuf,"%s, %d %s %d",
-                 wdays[weekday_of(yy,mo,dd)],dd,
-                 months[(mo>=1&&mo<=12)?mo-1:0],yy);
-        int cy=(int)scr_h*30/100;
-        int tw=ui_text_width(F_DISP,clockbuf);
-        draw_ui_text(((int)scr_w-tw)/2+1,cy+2,F_DISP,clockbuf,
-                     blend_color(TH->shadow,COL_BG_BOT,120));
-        draw_ui_text(((int)scr_w-tw)/2,cy,F_DISP,clockbuf,COL_TEXT);
-        tw=ui_text_width(F_BODY,datebuf);
-        draw_ui_text(((int)scr_w-tw)/2,cy+52,F_BODY,datebuf,
-                     blend_color(COL_TEXT,COL_BG_BOT,92));
         int px,py,pw2,ph2;
         ask_pill_rect(&px,&py,&pw2,&ph2);
         int hover=point_in(mouse_x,mouse_y,px,py,pw2,ph2);
-        fill_rounded_alpha(px,py+6,pw2,ph2,24,TH->shadow,
-                           TH->light?36:52);
-        fill_rounded_alpha(px,py,pw2,ph2,24,COL_PANEL,hover?244:228);
-        border_rounded(px,py,pw2,ph2,24,hover?accent_color:COL_EDGE);
-        draw_icon(ICON_AI,px+18,py+14,20,accent_color);
-        draw_ui_text(px+52,py+16,F_BODY,
+        fill_rounded(px,py,pw2,ph2,6,COL_SUNKEN);
+        border_rounded(px,py,pw2,ph2,6,hover?accent_color:COL_EDGE);
+        draw_icon(ICON_AI,px+12,py+12,16,COL_DIM);
+        draw_ui_text(px+40,py+12,F_BODY,
                      lang_ne?"Noema लाई सोध्नुहोस्":"Ask Noema - state an intention",
-                     blend_color(COL_TEXT,COL_DIM,45));
-        draw_ui_text(px+pw2-40,py+16,F_BODY,">",
+                     COL_DIM);
+        draw_ui_text(px+pw2-28,py+12,F_BODY,">",
                      hover?accent_color:COL_DIM);
     }
     if(icons_visible){
@@ -3679,19 +3606,18 @@ static void draw_desktop_gui(void){
             int x,y;
             desktop_icon_rect(i,&x,&y);
             int type=desktop_icon_types[i];
-            int hover=point_in(mouse_x,mouse_y,x,y,76,84);
+            int hover=point_in(mouse_x,mouse_y,x,y,88,88);
             if(hover||selected_desktop_icon==i){
-                fill_rounded_alpha(x,y-4,76,88,12,COL_PANEL,
+                fill_rounded_alpha(x,y-4,88,88,8,COL_PANEL,
                                    selected_desktop_icon==i?150:96);
-                border_rounded(x,y-4,76,88,12,COL_EDGE);
+                border_rounded(x,y-4,88,88,8,COL_EDGE);
             }
-            draw_app_icon(type,x+14,y,48);
+            draw_app_icon(type,x+24,y,40);
             const char*label=lang_ne?app_titles_ne[type]:app_titles[type];
             int tw=ui_text_width(F_CAP,label);
-            int pill_w=tw+16;
-            fill_rounded_alpha(x+(76-pill_w)/2,y+56,pill_w,20,10,
-                               COL_PANEL,TH->light?200:176);
-            draw_ui_text(x+(76-tw)/2,y+59,F_CAP,label,COL_TEXT);
+            draw_ui_text(x+(88-tw)/2+1,y+49,F_CAP,label,
+                         blend_color(TH->shadow,COL_BG_BOT,140));
+            draw_ui_text(x+(88-tw)/2,y+48,F_CAP,label,COL_TEXT);
         }
     }
     /* windows in z order */
@@ -3709,16 +3635,17 @@ static void draw_desktop_gui(void){
         }
         if(best) draw_window_frame(best);
     }
-    /* slim top bar */
-    fill_rect_alpha(0,0,scr_w,TOP_H,COL_PANEL,TH->light?240:234);
+    /* slim flat top bar, 28px, 1px bottom edge */
+    fill_rect(0,0,scr_w,TOP_H,COL_PANEL);
     fill_rect(0,TOP_H-1,scr_w,1,COL_EDGE);
-    draw_logo(24,TOP_H/2,9);
-    draw_ui_text(42,9,F_BOLD,"Noema",COL_TEXT);
-    int div_x=42+ui_text_width(F_BOLD,"Noema")+14;
-    fill_rect(div_x,8,1,16,COL_EDGE);
+    draw_logo(20,TOP_H/2,8);
+    draw_ui_text(36,7,F_BOLD,"Noema",COL_TEXT);
     struct window*fw=win_by_id(focus_id);
-    draw_ui_text_clip(div_x+14,9,F_BODY,fw?fw->title:"Desktop",
-                      COL_DIM,320);
+    if(fw){
+        int div_x=36+ui_text_width(F_BOLD,"Noema")+12;
+        fill_rect(div_x,6,1,16,COL_EDGE);
+        draw_ui_text_clip(div_x+12,7,F_BODY,fw->title,COL_DIM,320);
+    }
     char clockbuf[64];
     static const char*wd3[7]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
     static const char*mo3[12]={"Jan","Feb","Mar","Apr","May","Jun",
@@ -3732,7 +3659,7 @@ static void draw_desktop_gui(void){
                  wd3[weekday_of(yy,mo,dd)],dd,
                  mo3[(mo>=1&&mo<=12)?mo-1:0],hh,mm);
     int clock_x=(int)scr_w-16-ui_text_width(F_BODY,clockbuf);
-    draw_ui_text(clock_x,9,F_BODY,clockbuf,COL_TEXT);
+    draw_ui_text(clock_x,7,F_BODY,clockbuf,COL_TEXT);
     /* status dots only; labels appear as tooltips on hover */
     struct net_status nst;
     int net_ok=net_status_cached(&nst)==0&&nst.dhcp_state>=2;
@@ -3755,8 +3682,7 @@ static void draw_desktop_gui(void){
             if(on){
                 draw_circle(sx,TOP_H/2,6,COL_RED,1);
                 draw_circle(sx,TOP_H/2,2,0xFFFFFF,1);
-            }else
-                draw_circle(sx,TOP_H/2,5,COL_EDGE,0);
+            }
             if(point_in(mouse_x,mouse_y,sx-12,0,24,TOP_H)){
                 char tip[64];
                 snprintf(tip,sizeof tip,"%s %s",snames[i],
@@ -3771,25 +3697,25 @@ static void draw_desktop_gui(void){
     else if(point_in(mouse_x,mouse_y,dot2_x-12,0,24,TOP_H))
         draw_tooltip(dot2_x,TOP_H+44,
                      net_ok?"Network connected":"Network connecting");
-    /* floating glass dock */
+    /* flat dock bar, radius 14, 1px edge, one shadow */
     int dx,dy,dw;
     dock_rect(&dx,&dy,&dw);
-    fill_rounded_alpha(dx,dy+8,dw,DOCK_H,18,TH->shadow,
-                       TH->light?48:68);
-    fill_rounded_alpha(dx,dy,dw,DOCK_H,18,COL_PANEL,TH->light?238:230);
-    border_rounded(dx,dy,dw,DOCK_H,18,COL_EDGE);
+    fill_rounded_alpha(dx,dy+4,dw,DOCK_H,14,TH->shadow,
+                       TH->light?32:56);
+    fill_rounded(dx,dy,dw,DOCK_H,14,COL_PANEL);
+    border_rounded(dx,dy,dw,DOCK_H,14,COL_EDGE);
     {
         int lx,ly;
         dock_launcher_rect(&lx,&ly);
         int hover=point_in(mouse_x,mouse_y,lx,ly,DOCK_ICON,DOCK_ICON);
-        fill_rounded(lx,ly-(hover?4:0),DOCK_ICON,DOCK_ICON,12,
+        fill_rounded(lx,ly-(hover?4:0),DOCK_ICON,DOCK_ICON,8,
                      launcher_open?surf_selected():COL_PANEL2);
-        border_rounded(lx,ly-(hover?4:0),DOCK_ICON,DOCK_ICON,12,
+        border_rounded(lx,ly-(hover?4:0),DOCK_ICON,DOCK_ICON,8,
                        launcher_open?accent_color:COL_EDGE);
-        draw_icon(ICON_LAUNCHER,lx+12,ly+12-(hover?4:0),20,
+        draw_icon(ICON_LAUNCHER,lx+10,ly+10-(hover?4:0),20,
                   launcher_open?accent_color:COL_TEXT);
-        if(hover) draw_tooltip(lx+22,dy,"Applications");
-        fill_rect(lx+DOCK_ICON+12,dy+14,1,DOCK_H-28,COL_EDGE);
+        if(hover) draw_tooltip(lx+20,dy,"Applications");
+        fill_rect(lx+DOCK_ICON+8,dy+12,1,DOCK_H-24,COL_EDGE);
     }
     for(int i=0;i<APP_WASM;i++){
         int x,y;
@@ -3798,7 +3724,7 @@ static void draw_desktop_gui(void){
         int hover=(hover_dock==i);
         draw_app_icon(i,x,y-(hover?4:0),DOCK_ICON);
         if(w)
-            draw_circle(x+DOCK_ICON/2,dy+DOCK_H-8,2,
+            draw_circle(x+DOCK_ICON/2,dy+DOCK_H-5,2,
                         w->id==focus_id&&!w->minimized?accent_color
                                                       :COL_DIM,1);
         if(hover) draw_tooltip(x+DOCK_ICON/2,dy,app_titles[i]);
@@ -3810,9 +3736,9 @@ static void draw_desktop_gui(void){
         int tw=ui_text_width(F_BODY,toasts[i].text)+88;
         if(tw>400) tw=400;
         int x=(int)scr_w-tw-16,y=WORK_BOT-52-i*48;
-        fill_rounded_alpha(x,y+5,tw,40,10,TH->shadow,TH->light?40:60);
-        fill_rounded_alpha(x,y,tw,40,10,COL_PANEL,246);
-        border_rounded(x,y,tw,40,10,COL_EDGE);
+        fill_rounded_alpha(x,y+4,tw,40,8,TH->shadow,TH->light?32:56);
+        fill_rounded_alpha(x,y,tw,40,8,COL_PANEL,246);
+        border_rounded(x,y,tw,40,8,COL_EDGE);
         draw_icon(ICON_BELL,x+14,y+12,16,accent_color);
         draw_ui_text_clip(x+40,y+12,F_BODY,toasts[i].text,COL_TEXT,tw-72);
         draw_icon(ICON_X,x+tw-26,y+13,14,COL_DIM);
@@ -3975,7 +3901,7 @@ static void mouse_press(int x,int y,int button){
             for(int i=0;i<4;i++){
                 int ix,iy;
                 desktop_icon_rect(i,&ix,&iy);
-                if(point_in(x,y,ix,iy,76,84)){
+                if(point_in(x,y,ix,iy,88,88)){
                     if(last_click_id==100+i&&ticks-last_click_tick<45){
                         launch_app(desktop_icon_types[i]);
                         last_click_id=-1;
@@ -3998,8 +3924,8 @@ static void mouse_press(int x,int y,int button){
     focus_window(w->id);
     /* window controls: minimize, maximize, close */
     for(int i=0;i<3;i++){
-        int bx=w->x+w->w-120+i*36,by=w->y+4;
-        if(point_in(x,y,bx,by,32,32)){
+        int bx=w->x+w->w-96+i*32,by=w->y+4;
+        if(point_in(x,y,bx,by,28,28)){
             if(i==2){
                 if(w->type==APP_WASM)
                     wasm_event_push(w,4,0,0,0,0);
@@ -4381,7 +4307,7 @@ static int gui_diag_check(const char*name,int pass){
     return pass?0:1;
 }
 static void GUI_COLD gui_diag(void){
-    console_set_color(COL_VIOLET);
+    console_set_color(accent_color);
     kprintf("desktop diagnostics\n");
     console_set_color(COL_FG);
     int fails=0;
@@ -4463,11 +4389,16 @@ static void GUI_COLD gui_diag(void){
         int contrast_ok=1,worst=100000;
         for(int i=0;i<THEME_COUNT;i++){
             const struct theme*t=&themes[i];
-            int ratios[4]={contrast_x100(t->text,t->panel),
+            int ratios[8]={contrast_x100(t->text,t->panel),
                            contrast_x100(t->dim,t->panel),
                            contrast_x100(t->on_accent,t->accent),
-                           contrast_x100(t->text,t->sunken)};
-            for(int k=0;k<4;k++){
+                           contrast_x100(t->text,t->sunken),
+                           contrast_x100(t->text,t->panel2),
+                           contrast_x100(t->dim,t->panel2),
+                           contrast_x100(t->dim,t->bg_bot),
+                           contrast_x100(t->accent,t->panel)};
+            if(t->bg_top!=t->bg_bot) contrast_ok=0; /* flat wallpaper */
+            for(int k=0;k<8;k++){
                 if(ratios[k]<worst) worst=ratios[k];
                 if(ratios[k]<450) contrast_ok=0;
             }
@@ -4587,12 +4518,126 @@ static char*gui_next_tok(char**p){
     *p=s;
     return start;
 }
+
+/* Semantic UI tree (v1.9 Phase B, docs/SEMANTIC_UI_TREE.md):
+ * AI + Files publish bounded nodes; agent/screen reader share it.
+ * Snapshot read-only + audit-logged; labels untrusted, reading
+ * never authorizes. Invoke uses existing click handlers, so
+ * sensitive verbs raise the same confirm card; Delete verb=none.
+ * Input value always NULL. Cap 128, static storage. */
+#define UI_NODE_CAP 128
+struct ui_node { const char*role,*label,*value;
+                 int verb,x,y,w,h; }; /* verb:0 none 1 act 2 toggle
+                                          3 focus, +8 sensitive */
+static struct ui_node ui_nodes[UI_NODE_CAP];
+static const char*ui_verbs[4]={"none","activate","toggle","focus"};
+static int ui_add(int n,const char*role,const char*label,
+                  const char*value,int verb,int x,int y,int w,int h){
+    if(n<UI_NODE_CAP){
+        ui_nodes[n].role=role; ui_nodes[n].label=label;
+        ui_nodes[n].value=value; ui_nodes[n].verb=verb;
+        ui_nodes[n].x=x; ui_nodes[n].y=y;
+        ui_nodes[n].w=w; ui_nodes[n].h=h; n++;
+    }
+    return n;
+}
+static int GUI_COLD_NOINLINE ui_tree_build(struct window*w){
+    int cx,cy,cw,ch; content_rect(w,&cx,&cy,&cw,&ch);
+    int n=ui_add(0,"window",w->title,NULL,3,0,0,cw,ch);
+    if(w->type==APP_AI){
+        int x=0;
+        for(int i=0;i<4;i++){
+            n=ui_add(n,"tab",ai_tab_names[i],
+                     w->ai_tab==i?"selected":"",1,x,0,ai_tab_w(i),28);
+            x+=ai_tab_w(i)+8;
+        }
+        if(w->ai_tab==0){
+            x=0;
+            for(int i=0;i<3;i++){
+                n=ui_add(n,"button",ai_chips[i],NULL,1,x,ch-100,
+                         ai_chip_w(i),28);
+                x+=ai_chip_w(i)+8;
+            }
+            static const char*vl[3]={"Mic","Speak","Stop"};
+            static const int vw[3]={64,76,64};
+            x=cw-220;
+            for(int i=0;i<3;i++){
+                n=ui_add(n,"button",vl[i],NULL,i?1:9,x,ch-100,vw[i],28);
+                x+=vw[i]+8;
+            }
+            n=ui_add(n,"input","State an intention",NULL,11,0,ch-56,cw-92,40);
+            n=ui_add(n,"button","Ask",NULL,1,cw-80,ch-56,80,40);
+        } else if(w->ai_tab==1){
+            for(int i=0;i<9;i++){
+                const struct ai_perm*pm=&ai_perms[i];
+                int on=(cap_rights_of(pm->principal)&pm->right)!=0;
+                n=ui_add(n,"switch",pm->name,on?"on":"off",
+                         pm->sensitive?10:2,cw-44,
+                         44+ai_perm_row_y(i),44,28);
+            }
+        } else
+            n=ui_add(n,"text",ai_tab_names[w->ai_tab],NULL,0,0,44,cw,28);
+    } else {
+        static const char*cats[3]={"All objects","Notes","System"};
+        n=ui_add(n,"input","Search objects",NULL,11,0,0,cw,36);
+        for(int i=0;i<3;i++)
+            n=ui_add(n,"row",cats[i],w->settings_page==i?"selected":"",
+                     1,8,FILES_LIST_Y+12+i*44,FILES_SIDE_W-16,36);
+        int idx[MAX_OBJECTS];
+        int cnt=file_list_indices(w,idx,MAX_OBJECTS);
+        for(int r=0;r<cnt&&r<24;r++)
+            n=ui_add(n,"row",objects[idx[r]].name,objects[idx[r]].owner,
+                     1,FILES_MAIN_X,FILES_LIST_Y+r*44,
+                     files_list_w(cw),40);
+        static const char*btns[4]={"Open in Editor","New Note",
+                                   "Delete","Sync"};
+        static const int bx[4]={0,156,268,364},bw[4]={148,104,88,80};
+        for(int i=0;i<4;i++)
+            n=ui_add(n,"button",btns[i],NULL,i==2?8:1,
+                     FILES_MAIN_X+bx[i],ch-36,bw[i],32);
+    }
+    return n;
+}
+static void GUI_COLD_NOINLINE ui_tree_command(char*arg,int ref){
+    int type=arg&&!strcasecmp(arg,"files")?APP_FILES:APP_AI;
+    if(arg&&strcasecmp(arg,"ai")&&strcasecmp(arg,"files")){
+        kprintf("usage: desktop ui-tree|ui-invoke <ai|files> [ref]\n");
+        return;
+    }
+    struct window*w=launch_app(type);
+    if(!w) return;
+    int n=ui_tree_build(w);
+    if(ref<0){
+        audit_log(PR_USER,"semantic ui snapshot",1);
+        kprintf("ui-tree %s %d nodes\n",app_names[type],n);
+        for(int i=0;i<n;i++){
+            struct ui_node*u=&ui_nodes[i];
+            kprintf("[ref=e%d] %s \"%s\" value=%s verb=%s %d,%d,%d,%d%s\n",
+                    i,u->role,u->label,u->value?u->value:"NULL",
+                    ui_verbs[u->verb&7],u->x,u->y,u->w,u->h,
+                    u->verb&8?" sensitive":"");
+        }
+        return;
+    }
+    if(ref>=n||!(ui_nodes[ref].verb&7)){
+        kprintf("ui-invoke: e%d denied (no verb/ref)\n",ref);
+        audit_log(PR_USER,"semantic ui invoke denied",0);
+        return;
+    }
+    struct ui_node u=ui_nodes[ref];
+    int cx,cy,cw,ch; content_rect(w,&cx,&cy,&cw,&ch);
+    audit_log(PR_USER,"semantic ui invoke",1);
+    app_click(w,u.x+u.w/2,u.y+u.h/2,cw,ch,1);
+    dirty=1;
+    kprintf("ui-invoke: e%d %s %s done\n",ref,u.role,u.label);
+}
+
 GUI_COLD void gui_command(char*rest){
     char*p=rest;
     char*sub=gui_next_tok(&p);
     while(*p==' ') p++;
     if(!gui_active){
-        kprintf("desktop: no framebuffer (VGA text fallback)\n");
+        kprintf("desktop: no framebuffer\n");
         return;
     }
     if(!sub||!strcmp(sub,"status")){ gui_status(); return; }
@@ -4627,7 +4672,7 @@ GUI_COLD void gui_command(char*rest){
 
     if(!strcmp(sub,"open")){
         char*name=gui_next_tok(&p);
-        if(!name){ kprintf("usage: desktop open <terminal|files|monitor|settings|editor|calculator|ai>\n"); return; }
+        if(!name){ kprintf("usage: desktop open <app>\n"); return; }
         for(int i=0;i<APP_WASM;i++)
             if(!strcasecmp(name,app_names[i])||
                (i==APP_CALC&&!strcasecmp(name,"calc"))){
@@ -4806,6 +4851,18 @@ GUI_COLD void gui_command(char*rest){
         kprintf("nepali-demo ime %s\n",ime_ok?"ok":"FAIL");
         return;
     }
+    if(!strcmp(sub,"ui-tree")||!strcmp(sub,"ui-invoke")){
+        char*arg=gui_next_tok(&p);
+        int ref=-1;
+        if(!strcmp(sub,"ui-invoke")){
+            char*rt=gui_next_tok(&p);
+            if(rt&&rt[0]=='e') rt++;
+            ref=rt?atoi(rt):-1;
+            if(ref<0){ kprintf("usage: desktop ui-invoke <ai|files> <ref>\n"); return; }
+        }
+        ui_tree_command(arg,ref);
+        return;
+    }
     if(!strcmp(sub,"launcher")){
         launcher_open=!launcher_open;
         dirty=1;
@@ -4840,6 +4897,6 @@ GUI_COLD void gui_command(char*rest){
     }
     kprintf("usage: desktop status|theme|open|close|"
             "focus|min|max|move|resize|demo|ask|"
-            "browse|launcher|notify|diag|nepali-demo|"
+            "browse|launcher|notify|diag|nepali-demo|ui-tree|ui-invoke|"
             "ime roman|off|lang en|ne\n");
 }

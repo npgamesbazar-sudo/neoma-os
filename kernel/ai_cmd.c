@@ -797,7 +797,17 @@ static int plan_validate_execute(const char*text,const char*source){
         }
     }
     if(pending_plan_count>0){
-        approval_stamp_set(&pending_plan_stamp,approval_deadline_tick(0));
+        char canon[512]; int off=0; canon[0]=0;
+        for(int i=0;i<pending_plan_count;i++)
+            off+=snprintf(canon+off,sizeof canon-off,"%s %s;",
+                          pending_plan[i].verb,pending_plan[i].arg);
+        if(approval_stamp_set_args(&pending_plan_stamp,
+                approval_deadline_tick(0),canon)<0){
+            pending_plan_count=0;
+            kprintf("ai plan: approval queue full - held step(s) "
+                    "refused\n");
+            return count;
+        }
         kprintf("ai plan: %d sensitive step(s) held: "
                 "'ai plan approve' / 'ai plan cancel'\n",
                 pending_plan_count);
@@ -811,7 +821,12 @@ static void ai_plan_command(char*rest){
             kprintf("ai plan: nothing held for approval\n");
             return;
         }
-        if(approval_stamp_check(&pending_plan_stamp,"held plan")!=0){
+        char canon[512]; int off=0; canon[0]=0;
+        for(int i=0;i<pending_plan_count;i++)
+            off+=snprintf(canon+off,sizeof canon-off,"%s %s;",
+                          pending_plan[i].verb,pending_plan[i].arg);
+        if(approval_stamp_check_args(&pending_plan_stamp,"held plan",
+                                     canon)!=0){
             pending_plan_count=0;
             kprintf("ai plan: approval expired/requester gone - "
                     "held step(s) dropped, nothing executed\n");

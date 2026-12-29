@@ -26,7 +26,7 @@ static void plan_header(const char*intent,const char*cap_name,u32 right){
 
 /* ---- held action awaiting user approval ---- */
 static struct {
-    int valid; int kind;              /* 1=create note 2=delete 3=cleanup */
+    int valid; int kind;              /* 1=note 2=delete 3=cleanup 4=robot */
     struct approval_stamp stamp;      /* expiry + requester binding */
     char name[OBJ_NAME_MAX];
     char content[512];
@@ -65,16 +65,27 @@ void approval_ttl_command(char*args){
     audit_log(PR_USER,"approval ttl changed",1);
     kprintf("approval ttl set to %d s (until reboot)\n",secs);
 }
+static void pending_canonical(char*buf,int cap){
+    snprintf(buf,cap,"%d:%s:%s",pending.kind,pending.name,
+             pending.kind==1?pending.content:"");
+}
 static void pending_arm(int kind){
     if(pending.valid&&!approval_expired(pending.stamp.expiry_tick))
         audit_log(PR_AI,"held approval superseded",0);
     pending.valid=1; pending.kind=kind;
-    approval_stamp_set(&pending.stamp,approval_deadline_tick(0));
+    char canon[600]; pending_canonical(canon,sizeof canon);
+    if(approval_stamp_set_args(&pending.stamp,
+            approval_deadline_tick(0),canon)<0){
+        pending.valid=0;
+        kprintf("approval queue full - held action refused\n");
+    }
 }
 
 int intent_approve_pending(void){
     if(!pending.valid){ kprintf("nothing is waiting for approval\n"); return -1; }
-    if(approval_stamp_check(&pending.stamp,"held AI action")!=0){
+    char canon[600]; pending_canonical(canon,sizeof canon);
+    if(approval_stamp_check_args(&pending.stamp,"held AI action",
+                                 canon)!=0){
         pending.valid=0;
         kprintf("approval expired/requester gone; dropped. ask again.\n");
         return -1;
@@ -101,6 +112,16 @@ int intent_approve_pending(void){
     if(kind==3){
         u32 merged=heap_coalesce();
         kprintf("  heap compacted, %u bytes of fragmentation merged.\n",merged);
+        return 0;
+    }
+    if(kind==4){
+        /* one approval here, then the robot cell's own hold+approve
+         * runs inside the same execution: bounded line, obstacle
+         * refusal and audit still apply in robot_cmd.c */
+        char verb[24]; strncpy(verb,pending.name,sizeof verb-1);
+        verb[sizeof verb-1]=0;
+        robot_command(verb);
+        char ap[]="approve"; robot_command(ap);
         return 0;
     }
     return -1;
@@ -255,6 +276,7 @@ void intent_handle(char*sentence){
                 "  - summarize objects                  (do summarize architecture)\n"
                 "  - report system health               (do how healthy is the system)\n"
                 "  - run automations you approve        (do automate a health check every 10 seconds)\n"
+                "  - drive the robot, approval-gated    (do drive forward / do scan the room)\n"
                 "  - propose writes/deletes/network use, executed only with a\n"
                 "    capability you grant, or your one-time approval.\n"
                 "My current rights are shown by 'caps'. Every action is in 'audit'.\n");
@@ -291,6 +313,51 @@ void intent_handle(char*sentence){
         health_print();
         return;
     }
+
+    /* robot intentions: natural language -> bounded robot verb.
+     * Sensing/stop/estop execute at once (never gated, same as the
+     * robot shell surface); motion is held for one approval here,
+     * then still passes the robot cell's own hold, lease and
+     * obstacle refusal. The model/parser never touches a motor. */
+    {
+        const char *verb=NULL; int motion=0;
+        if(contains(sentence,"emergency stop")||contains(sentence,"estop"))
+            verb="estop";
+        else if(contains(sentence,"stop the robot")||contains(sentence,"robot stop"))
+            verb="stop";
+        else if(contains(sentence,"scan")){ verb="scan"; motion=1; }
+        else if(contains(sentence,"drive forward")||contains(sentence,"move forward")||
+                contains(sentence,"go forward")||contains(sentence,"robot forward"))
+            { verb="forward"; motion=1; }
+        else if(contains(sentence,"drive back")||contains(sentence,"move back")||
+                contains(sentence,"go back")||contains(sentence,"reverse"))
+            { verb="back"; motion=1; }
+        else if(contains(sentence,"turn left")){ verb="left"; motion=1; }
+        else if(contains(sentence,"turn right")){ verb="right"; motion=1; }
+        else if(contains(sentence,"how far")||contains(sentence,"obstacle"))
+            verb="dist";
+        else if(contains(sentence,"robot"))
+            verb="status";
+        if(verb){
+            plan_header("robot command","ROBOT",RIGHT_ROBOT);
+            kprintf("   proposed robot verb: %s%s\n",verb,
+                    motion?" (bounded lease, obstacle refusal applies)":"");
+            if(!motion){
+                char v[24]; strncpy(v,verb,sizeof v-1); v[sizeof v-1]=0;
+                robot_command(v);
+            } else {
+                strncpy(pending.name,verb,sizeof pending.name-1);
+                pending.name[sizeof pending.name-1]=0;
+                pending_arm(4);
+                audit_log(PR_AI,"robot motion (held for approval)",0);
+                console_set_color(COL_AMBER);
+                kprintf("motion needs your approval. type 'approve' to run "
+                        "'robot %s' once, or ignore to stay put.\n",verb);
+                console_set_color(COL_FG);
+            }
+            return;
+        }
+    }
     if(contains(sentence,"summar")){
         struct object*o=resolve_object(sentence);
         plan_header("summarize object","READ",RIGHT_READ);
@@ -306,8 +373,9 @@ void intent_handle(char*sentence){
             int rc=obj_delete(PR_AI,o->name);
             kprintf(rc==0?"deleted '%s' (I hold WRITE right now).\n":"delete failed.\n",o->name);
         } else {
-            pending_arm(2);
             strncpy(pending.name,o->name,sizeof pending.name-1);
+            pending.name[sizeof pending.name-1]=0;
+            pending_arm(2);
             audit_log(PR_AI,"delete object (held for approval)",0);
             console_set_color(COL_AMBER);
             kprintf("I do not hold WRITE, so this is held for you.\n"
@@ -351,9 +419,11 @@ void intent_handle(char*sentence){
             kprintf(rc==0?"saved (I hold WRITE right now). 'sync' persists it.\n"
                          :"save failed (rc=%d)\n",rc);
         } else {
-            pending_arm(1);
             strncpy(pending.name,name,sizeof pending.name-1);
+            pending.name[sizeof pending.name-1]=0;
             strncpy(pending.content,content,sizeof pending.content-1);
+            pending.content[sizeof pending.content-1]=0;
+            pending_arm(1);
             audit_log(PR_AI,"create note (held for approval)",0);
             console_set_color(COL_AMBER);
             kprintf("I do not hold WRITE, so this is held for you.\n"
@@ -371,7 +441,7 @@ void intent_handle(char*sentence){
             audit_log(PR_AI,"compact heap",1);
             kprintf("heap compacted, %u bytes merged.\n",merged);
         } else {
-            pending_arm(3);
+            pending.name[0]=0; pending_arm(3);
             audit_log(PR_AI,"compact heap (held for approval)",0);
             console_set_color(COL_AMBER);
             kprintf("that needs SYS, which I do not hold. type 'approve' to run it.\n");

@@ -146,8 +146,8 @@ def main():
     build_image()
     vm = VM()
     try:
-        check("boot banner 1.7 Voice & Language",
-              vm.wait('NOEMA 1.7 "Voice & Language"', 120))
+        check("boot banner 1.9",
+              vm.wait("NOEMA 1.9 - intention-native", 120))
         vm.wait("noema> ", 120)
         out = vm.capture("voice status", 60)
         check("voice packs installed (asr+tts)",

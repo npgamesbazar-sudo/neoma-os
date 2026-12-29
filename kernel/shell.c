@@ -132,7 +132,7 @@ int diag_run(int verbose){
         u32 start=ticks; int guard=0;
         while(ticks-start<3 && guard++<1000) __asm__ volatile("hlt");
         fails+=diag_check("timer interrupt advancing",ticks-start>=3);
-    } else if(verbose) kprintf("  [skip] timer (interrupts off)\n");
+    } else if(verbose) kprintf("  [skip] timer\n");
     /* scheduler */
     if(current_task && current_task->id!=0){
         diag_flag=0;
@@ -140,7 +140,7 @@ int diag_run(int verbose){
         int waited=0;
         while(!diag_flag && waited++<100) sleep_ticks(1);
         fails+=diag_check("scheduler runs a spawned cell",id>0&&diag_flag);
-    } else if(verbose) kprintf("  [skip] scheduler cell test (run 'diag' from shell)\n");
+    } else if(verbose) kprintf("  [skip] scheduler cell\n");
     /* ring-3 isolation: diagcell verifies from inside its own address space
      * (read allowed, write denied, kernel pointers rejected) and exits 42 */
     if(current_task && current_task->id!=0){
@@ -153,7 +153,7 @@ int diag_run(int verbose){
         if(verbose && id>0)
             kprintf("       diagcell state=%d exit_code=%d (42 = pass)\n",
                     tasks[id].state,tasks[id].exit_code);
-    } else if(verbose) kprintf("  [skip] ring-3 isolation test (run 'diag' from shell)\n");
+    } else if(verbose) kprintf("  [skip] ring-3 isolation\n");
     /* per-cell FPU/SSE state: two diagcells load distinct XMM patterns
      * (+ non-default MXCSR), sleep over each other, and verify their
      * registers survived; a third verifies a fresh cell starts clean.
@@ -187,7 +187,7 @@ int diag_run(int verbose){
         if(verbose)
             kprintf("       diagxmm exits a=%d b=%d c=%d (42 = pass)\n",
                     ea,eb,ec);
-    } else if(verbose) kprintf("  [skip] SSE state test (no SSE or not from shell)\n");
+    } else if(verbose) kprintf("  [skip] SSE state\n");
     /* per-cell rights ceiling + budgets (merge tranche item 2).
      * Negative controls: diagcell exits 42 only if obj_create is
      * DENIED; here PR_APP is temporarily granted WRITE, so only the
@@ -219,11 +219,11 @@ int diag_run(int verbose){
             int seen=diag_audit_seen(bk[i].audit,0,(int)(audit_count()-ac0));
             fails+=diag_check(bk[i].name,ec==bk[i].exit&&seen==1);
         }
-    } else if(verbose) kprintf("  [skip] ceiling/budget tests (not from shell)\n");
+    } else if(verbose) kprintf("  [skip] ceiling/budget\n");
     /* approval stamp: fresh passes once; expired/wrong-generation
      * denied + audited (tranche item 3) */
     {
-        struct approval_stamp st;
+        static struct approval_stamp st;
         approval_stamp_set(&st,approval_deadline_tick(0));
         int fresh=approval_stamp_check(&st,"diag approval")==0;
         int replay=approval_stamp_check(&st,"diag approval")!=0;
@@ -237,6 +237,36 @@ int diag_run(int verbose){
             diag_audit_seen("approval requester gone: diag approval",0,8);
         fails+=diag_check("approval expiry+requester binding",
                           fresh&&replay&&expired&&wrong);
+        /* argument-bound: approve A, check B denied+audited;
+         * same args once; dedupe same slot; cap 3 pending */
+        static struct approval_stamp a,b,c,d;
+        memset(&a,0,sizeof a); memset(&b,0,sizeof b);
+        memset(&c,0,sizeof c); memset(&d,0,sizeof d);
+        int armed=approval_stamp_set_args(&a,
+            approval_deadline_tick(0),"delete alpha")==0;
+        int dedupe=approval_stamp_set_args(&a,
+            approval_deadline_tick(0),"delete alpha")==1;
+        int swap=approval_stamp_check_args(&a,"diag approval",
+            "delete beta")!=0&&
+            diag_audit_seen("approval argument swap: diag approval",0,8);
+        int same=approval_stamp_set_args(&a,
+            approval_deadline_tick(0),"delete alpha")==0&&
+            approval_stamp_check_args(&a,"diag approval",
+            "delete alpha")==0;
+        approval_stamp_set_args(&a,approval_deadline_tick(0),"one");
+        approval_stamp_set_args(&b,approval_deadline_tick(0),"two");
+        approval_stamp_set_args(&c,approval_deadline_tick(0),"three");
+        int capped=approval_stamp_set_args(&d,
+            approval_deadline_tick(0),"four")<0&&
+            diag_audit_seen("approval queue full",0,8);
+        approval_stamp_check_args(&a,"diag approval","one");
+        int after=approval_stamp_set_args(&d,
+            approval_deadline_tick(0),"four")==0;
+        approval_stamp_check_args(&b,"diag approval","two");
+        approval_stamp_check_args(&c,"diag approval","three");
+        approval_stamp_check_args(&d,"diag approval","four");
+        fails+=diag_check("argument-bound approvals swap/dedupe/cap",
+                          armed&&dedupe&&swap&&same&&capped&&after);
     }
     /* robot cell safety (virtual body): obstacle refusal, lease
      * expiry, ESTOP latch, malformed/unknown refusal. Approval
@@ -246,16 +276,16 @@ int diag_run(int verbose){
     if(current_task && current_task->id!=0){
         fails+=diag_check("robot cell safety (virtual body lease/estop/obstacle)",
                           robot_diag()==0);
-    } else if(verbose) kprintf("  [skip] robot cell test (run 'diag' from shell)\n");
+    } else if(verbose) kprintf("  [skip] robot cell\n");
     /* disk */
     if(ata_sectors()){
         u8 sector[512];
         int disk_ok=ata_read(0,1,sector)==0 && sector[510]==0x55 && sector[511]==0xAA;
         fails+=diag_check("ATA disk read + boot signature",disk_ok);
-    } else if(verbose) kprintf("  [skip] ATA disk (none attached)\n");
+    } else if(verbose) kprintf("  [skip] ATA disk\n");
     if(verbose){
         console_set_color(fails?COL_RED:COL_GREEN);
-        kprintf("diagnostics: %s (%d failure%s)\n",fails?"ISSUES FOUND":"all checks passed",
+        kprintf("diagnostics: %s (%d failures)\n",fails?"ISSUES FOUND":"all checks passed",
                 fails,fails==1?"":"s");
         console_set_color(COL_FG);
     }
@@ -287,12 +317,8 @@ static void cmd_about(void){
             "       \\  '--'  /\n"
             "        '-____-'\n");
     console_set_color(COL_FG);
-    kprintf("Computing by intention, not by app. Objects instead of folders.\n"
-            "Cells instead of ambient-authority processes. An AI broker that\n"
-            "plans in the open and acts only inside capabilities you grant,\n"
-            "with every denial written to an audit journal you can read.\n"
-            "Local-first: the broker runs on-device; cloud is a capability,\n"
-            "off until you turn it on. Read 'architecture' and 'security-model'.\n");
+    kprintf("Intention-native, capability-secured, local-first.\n"
+            "Read 'architecture' and 'security-model'.\n");
 }
 static const char *state_name(int s){
     switch(s){
@@ -368,7 +394,7 @@ static void shell_exec(char*line){
     else if(!strcmp(cmd,"sysinfo")){
         char brand[64]; cpu_brand(brand);
         u32 total_kb,used_kb; pmm_stats(&total_kb,&used_kb);
-        heading("Noema 1.7");
+        heading("Noema 1.9");
         kprintf("  cpu          %s\n",brand);
         kprintf("  display      %s",console_is_gfx()?"VESA framebuffer":"VGA text");
         if(boot_info_ptr&&boot_info_ptr->lfb)

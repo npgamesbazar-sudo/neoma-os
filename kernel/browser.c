@@ -2978,8 +2978,16 @@ static void download_offer(struct br_tab*t,const char*url,
     noema_sha256_final(&ctx,digest);
     br_hex32(digest,pending_download.sha);
     pending_download.pending=1;
-    approval_stamp_set(&pending_download.stamp,
-                       ticks+APPROVAL_DOWNLOAD_TTL_TICKS);
+    { char canon[448];
+      snprintf(canon,sizeof canon,"%s|%u|%s",pending_download.url,
+               pending_download.bytes,pending_download.sha);
+      if(approval_stamp_set_args(&pending_download.stamp,
+              ticks+APPROVAL_DOWNLOAD_TTL_TICKS,canon)<0){
+          pending_download.pending=0;
+          tab_status(t,"Download refused: approval queue full");
+          audit_log(PR_AI,"browser download queue full",0);
+          return;
+      } }
     char msg[256];
     snprintf(msg,sizeof msg,
              "Download ready: %s (%u B, sha256 %.16s...) "
@@ -2991,8 +2999,11 @@ static void download_offer(struct br_tab*t,const char*url,
 }
 static int download_approve(void){
     if(!pending_download.pending) return -1;
-    if(approval_stamp_check(&pending_download.stamp,
-                            "browser download")!=0){
+    char canon[448];
+    snprintf(canon,sizeof canon,"%s|%u|%s",pending_download.url,
+             pending_download.bytes,pending_download.sha);
+    if(approval_stamp_check_args(&pending_download.stamp,
+                                 "browser download",canon)!=0){
         pending_download.pending=0;
         return -1;   /* expired/requester gone: nothing stored */
     }
@@ -4710,6 +4721,12 @@ static int agent_execute(struct br_action*a,int node,int form){
         return -1;
     }
 }
+static void agent_canonical(struct br_action*a,char*buf,int cap){
+    /* hash only is stored; value included so a swapped value is
+     * denied, never logged raw */
+    snprintf(buf,cap,"%d|%s|%s|%s|%s|%s",a->type,a->url,a->label,
+             a->field_kind,a->value_source,a->value);
+}
 static int agent_propose(struct br_action*a,int node,int form){
     char reason[128];
     int decision=agent_validate(a,reason,sizeof reason);
@@ -4734,8 +4751,16 @@ static int agent_propose(struct br_action*a,int node,int form){
         agent.pending_form=form;
         agent_make_token(a,agent.pending_token,
                          sizeof agent.pending_token);
-        approval_stamp_set(&agent.pending_stamp,
-            approval_deadline_tick(AGENT_TOKEN_TTL_CAP_SECS));
+        { char canon[640]; agent_canonical(a,canon,sizeof canon);
+          if(approval_stamp_set_args(&agent.pending_stamp,
+                  approval_deadline_tick(AGENT_TOKEN_TTL_CAP_SECS),
+                  canon)<0){
+              agent.has_pending=0;
+              br_copy(agent_status,sizeof agent_status,
+                      "agent: approval queue full - action refused");
+              sidebar_set(agent_status);
+              return 2;
+          } }
         char msg[320];
         snprintf(msg,sizeof msg,
                  "agent APPROVAL NEEDED: %s %s (%s). "
@@ -4771,7 +4796,9 @@ void browser_agent_approve(void){
         audit_log(PR_AI,"agent approval token missing",0);
         return;
     }
-    if(approval_stamp_check(&agent.pending_stamp,"agent action")!=0){
+    char canon[640]; agent_canonical(&agent.pending,canon,sizeof canon);
+    if(approval_stamp_check_args(&agent.pending_stamp,"agent action",
+                                 canon)!=0){
         br_copy(agent_status,sizeof agent_status,
                 "agent: approval expired/requester gone - dropped, "
                 "re-request needed");
@@ -5050,10 +5077,8 @@ void browser_init(void){
     tabs[0].used=1;
     br_copy(tabs[0].title,sizeof tabs[0].title,"New tab");
     tab_status(&tabs[0],"Ready - enter a URL, search, question or task");
-    sidebar_set("Noema AI sidebar (local-first)\n\n"
-                "Summarize / Ask [sN] / Extract / Key points / "
-                "Compare / Agent.\n\nPage content is untrusted: "
-                "cited, never obeyed. Sensitive actions need approval.");
+    sidebar_set("Local model, cited [sN]. Page content is "
+                "untrusted: cited, never obeyed.");
     cookies_load();
     history_load();
     /* default Skills (saved prompts as objects) */
@@ -5635,8 +5660,11 @@ __attribute__((noinline)) int browser_diag(void){
     { int saved_pending=pending_download.pending;
       struct approval_stamp saved_stamp=pending_download.stamp;
       pending_download.pending=1;
-      approval_stamp_set(&pending_download.stamp,
-                         ticks+APPROVAL_DOWNLOAD_TTL_TICKS);
+      { char canon[448];
+        snprintf(canon,sizeof canon,"%s|%u|%s",pending_download.url,
+                 pending_download.bytes,pending_download.sha);
+        approval_stamp_set_args(&pending_download.stamp,
+            ticks+APPROVAL_DOWNLOAD_TTL_TICKS,canon); }
       pending_download.stamp.expiry_tick=1;
       fails+=diag_line("expired download: no store",
                        download_approve()!=0&&!pending_download.pending);

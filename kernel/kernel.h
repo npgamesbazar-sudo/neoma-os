@@ -547,9 +547,19 @@ void approval_ttl_command(char*args);
  * Approver authority (user shell/GUI) unchanged. */
 #define APPROVAL_DOWNLOAD_TTL_TICKS 30000
 struct approval_stamp { u32 expiry_tick; int requester_pid;
-    int requester_principal; u32 requester_generation; };
+    int requester_principal; u32 requester_generation;
+    u32 arg_hash; };
 void approval_stamp_set(struct approval_stamp*st,u32 deadline_tick);
+/* Argument-bound (adoption item 1): hash of canonical action string
+ * shown to the user. Set returns 0 armed, 1 deduped (same slot,
+ * same args, still pending), -1 queue full (max 3 pending, audited,
+ * fail-closed). Check_args denies+audits an argument swap and
+ * consumes the stamp. */
+int  approval_stamp_set_args(struct approval_stamp*st,
+                             u32 deadline_tick,const char*canonical);
 int  approval_stamp_check(struct approval_stamp*st,const char*what);
+int  approval_stamp_check_args(struct approval_stamp*st,
+                               const char*what,const char*canonical);
 int  diag_audit_seen(const char*action,int allowed,int window);
 void automations_tick(void);               /* called by monitor cell */
 void automations_print(void);

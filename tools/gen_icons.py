@@ -40,7 +40,7 @@ ICONS = [
     ("ICON_SETTINGS", "settings"),
     ("ICON_EDITOR", "file-text"),
     ("ICON_CALC", "calculator"),
-    ("ICON_AI", "sparkles"),
+    ("ICON_AI", "message-square"),
     ("ICON_NETWORK", "waypoints"),
     ("ICON_BROWSER", "globe"),
     ("ICON_WASM", "puzzle"),

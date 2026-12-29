@@ -9,10 +9,10 @@ inside boundaries you can see, grant, expire, and revoke.
 Noema is a from-scratch OS: its own two-stage BIOS bootloader, its own
 32-bit kernel (~550 KB; models + JS renderer live in disk stores), native graphical desktop
 (window manager, floating dock, launcher, nine native apps incl. a Browser) on a VESA
-framebuffer with a **professional design system (v1.3 "Aurora")**: proportional
-anti-aliased UI font (Liberation Sans atlases, OFL), five neutral semantic themes
-(Aurora/Daylight/Ember/Forest/Graphite, incl. a light theme), harmonised drawn icons,
-and a clean empty desktop with an "Ask Noema" intention pill, preemptive
+framebuffer with a **professional design system (v1.9 tokens v2)**: flat neutral
+surfaces, one accent, proportional anti-aliased UI font (Liberation Sans atlases,
+OFL), seven semantic themes (incl. light Daylight/Papirus), harmonised Lucide icons,
+and a clean empty desktop with a plain "Ask Noema" intention input, preemptive
 scheduler, **per-cell address spaces with ring-3 user cells**, capability
 security model, semantic object store persisted to disk, PCI/ATA/e1000
 drivers, a **virtio-net driver + isolated ring-3 network service**
@@ -206,7 +206,7 @@ help                     # everything else
 | Kernel: IDT/PIC/PIT, keyboard, serial, paging, frame allocator, heap | ✅ real |
 | Preemptive cell scheduler (quotas, sleep/wait, reaping) | ✅ real |
 | Per-cell address spaces: own page directory, ring-3 user cells, syscall gate, fault kills only the cell | ✅ real |
-| Graphical desktop | ✅ **v1.3 Aurora**: professional clean UI — proportional AA font (caption/body/title/large), semantic colour tokens, 5 neutral themes (incl. light Daylight) re-skinning every surface, harmonised scalable icons, slim top bar, one floating glass dock with tooltips, 4 desktop icons, centred clock + Ask pill on a clean boot desktop, sidebar Settings with miniature-window theme cards, switches, chat-bubble AI, stat-card Monitor. Double-buffered compositor, window manager (move/resize/min/max/close/focus/z-order), launcher, meaningful-event notifications, RTC clock, PS/2 + USB + virtio-tablet input. `desktop theme <name>` or Settings → Appearance |
+| Graphical desktop | ✅ **v1.9 design tokens v2** (Phase A+B; v1.3 Aurora base): flat neutral graphite/light surfaces, one accent, flat muted app tiles, message-square AI glyph, small radii (6/8/10/14), dense 16px margins, underline AI tabs, no gradient wallpaper/orbit ring/hero clock, single shadow, WCAG >=4.5 contrast diag + token lint; proportional AA font, 7 themes re-skinning every surface, harmonised Lucide icons, slim flat top bar, one floating dock with tooltips, 4 desktop icons, plain Ask input, sidebar Settings, switches, chat-bubble AI with status empty state, flat Monitor stats, semantic UI tree (`desktop ui-tree|ui-invoke ai|files`, audit-logged, input values never published), argument-bound approvals (argument swap denied and audited, max 3 pending). Double-buffered compositor, window manager (move/resize/min/max/close/focus/z-order), launcher, meaningful-event notifications, RTC clock, PS/2 + USB + virtio-tablet input. `desktop theme <name>` or Settings → Appearance |
 | Capability security + audit journal + approval flow | ✅ real |
 | Semantic object store + disk persistence (checksummed) | ✅ real |
 | PCI enumeration, ATA PIO disk, e1000 + ARP + ICMP | ✅ real, polling drivers |

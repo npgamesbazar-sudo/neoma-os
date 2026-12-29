@@ -582,17 +582,23 @@ def main():
     out = vm.desktop_status()
     check("clean desktop at boot (no auto-opened windows)",
           "windows 0" in out and "launcher closed" in out)
-    # Floating bottom dock at 1024x768: dock x=237,y=692,w=549;
-    # launcher button centre (269,724), calculator centre (598,724).
-    vm.click(269, 724)
+    # Floating bottom dock at 1024x768 (tokens v2): dock x=271,y=700,
+    # w=481; launcher button centre (299,728), calculator (586,728).
+    vm.click(299, 728)
     out = vm.desktop_status()
     check("dock launcher button opens launcher", "launcher open" in out)
-    vm.click(269, 724)   # outside the panel: closes it
+    vm.click(299, 728)   # outside the panel: closes it
     out = vm.desktop_status()
     check("click outside launcher closes it", "launcher closed" in out)
     vm.cmd("desktop diag", "desktop diagnostics: all checks passed",
            name="desktop diagnostics (WM, WASM ABI, cleanup)", timeout=30)
-    vm.click(598, 724)   # dock calculator icon
+    vm.cmd("desktop ui-tree ai", "ui-tree ai",
+           name="semantic ui tree ai snapshot")
+    vm.cmd("desktop ui-tree files", "ui-tree files",
+           name="semantic ui tree files snapshot")
+    vm.cmd("desktop ui-invoke files e3", "ui-invoke:",
+           name="semantic ui invoke files row")
+    vm.click(586, 728)   # dock calculator icon
     out = vm.desktop_status()
     m = re.search(r"window (\d+) Calculator .*x=(\d+) y=(\d+) w=(\d+) h=(\d+)", out)
     check("mouse click on dock launches calculator", m is not None)

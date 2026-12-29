@@ -137,20 +137,68 @@ int audit_at(int newest_index,u32*tick,int*principal,int*allowed,
     }
     return 0;
 }
-void approval_stamp_set(struct approval_stamp*st,u32 deadline_tick){
+static u32 approval_arg_hash(const char*s){
+    u32 h=2166136261u;
+    if(s) while(*s){ h^=(u8)*s++; h*=16777619u; }
+    return h?h:1;
+}
+/* pending registry: distinct stamp slots, max 3 live (fail-closed).
+ * Same slot re-arm is supersede/dedupe, not a new pending entry. */
+static struct approval_stamp*approval_pending[8];
+static int approval_pending_count(struct approval_stamp*exclude){
+    int n=0;
+    for(int i=0;i<8;i++){
+        struct approval_stamp*s=approval_pending[i];
+        if(!s) continue;
+        if(!s->expiry_tick||approval_expired(s->expiry_tick)){
+            approval_pending[i]=NULL; continue;
+        }
+        if(s!=exclude) n++;
+    }
+    return n;
+}
+int approval_stamp_set_args(struct approval_stamp*st,u32 deadline_tick,
+                            const char*canonical){
+    u32 hash=approval_arg_hash(canonical);
+    int pid=current_task?current_task->id:0;
+    if(st->expiry_tick&&!approval_expired(st->expiry_tick)&&
+       st->arg_hash==hash&&st->requester_pid==pid)
+        return 1;               /* dedupe: one card, one stamp */
+    if(approval_pending_count(st)>=3){
+        st->expiry_tick=0; st->arg_hash=0;
+        audit_log(PR_AI,"approval queue full",0);
+        return -1;
+    }
     st->expiry_tick=deadline_tick;
-    st->requester_pid=current_task?current_task->id:0;
+    st->requester_pid=pid;
     st->requester_principal=current_task?current_task->principal:PR_KERNEL;
     st->requester_generation=current_task?current_task->generation:0;
+    st->arg_hash=hash;
+    for(int i=0;i<8;i++)
+        if(!approval_pending[i]||approval_pending[i]==st){
+            approval_pending[i]=st; break;
+        }
+    return 0;
+}
+void approval_stamp_set(struct approval_stamp*st,u32 deadline_tick){
+    approval_stamp_set_args(st,deadline_tick,"");
+}
+static void approval_unregister(struct approval_stamp*st){
+    for(int i=0;i<8;i++)
+        if(approval_pending[i]==st) approval_pending[i]=NULL;
 }
 static int stamp_fail(struct approval_stamp*st,const char*kind,
                       const char*what){
-    char buf[44]; st->expiry_tick=0;
+    char buf[44]; st->expiry_tick=0; approval_unregister(st);
     snprintf(buf,sizeof buf,"approval %s: %s",kind,what);
     audit_log(PR_AI,buf,0);
     return -1;
 }
-int approval_stamp_check(struct approval_stamp*st,const char*what){
+int approval_stamp_check_args(struct approval_stamp*st,
+                              const char*what,const char*canonical){
+    if(st->expiry_tick&&!approval_expired(st->expiry_tick)&&
+       st->arg_hash!=approval_arg_hash(canonical))
+        return stamp_fail(st,"argument swap",what);
     if(!st->expiry_tick||approval_expired(st->expiry_tick))
         return stamp_fail(st,st->expiry_tick?"expired":"missing",what);
     if(st->requester_pid>0){
@@ -163,7 +211,11 @@ int approval_stamp_check(struct approval_stamp*st,const char*what){
     } else if(st->requester_generation)
         return stamp_fail(st,"requester gone",what);
     st->expiry_tick=0;    /* single-use */
+    approval_unregister(st);
     return 0;
+}
+int approval_stamp_check(struct approval_stamp*st,const char*what){
+    return approval_stamp_check_args(st,what,"");
 }
 void audit_print(int last_n){
     u32 n=audit_total<(u32)last_n?audit_total:(u32)last_n;
