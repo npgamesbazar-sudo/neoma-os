@@ -198,10 +198,16 @@ static const struct catalogue_entry catalogue[]={
   "https://huggingface.co/KittenML/kitten-tts-nano-0.8",
   "nano-0.8-nkit1",
   "150e373f0afaad8c3a0cdfbfb621a4df678c8246686ae5ec23a3bc52cb0d7274",0,0},
- {"kokoro-82m","speak","apache-2.0","-",0,88,143,50,0,0,0,
-  "gated: quality target, native port queued; Kitten ships",
+ /* Kokoro quality voice: native C runtime user/kokoro/, rank
+  * 70 > kitten 60, but ram 640 (82 MiB pack frames + 512 MiB
+  * demand quota: fp32 weights + chunk scratch + int8 cache),
+  * so the router only picks it on >=736 MiB-total machines;
+  * Kitten/formant fallback below that. Catalogue-optional:
+  * never in base/default AI image. */
+ {"kokoro-82m","speak","apache-2.0","int8/fp16",86004520,82,640,70,0,0,1,NULL,
   "https://huggingface.co/hexgrad/Kokoro-82M",
-  "f3ff3571791e39611d31c381e3a41a3af07b4987",NULL,0,0},
+  "f3ff3571791e39611d31c381e3a41a3af07b4987",
+  "f840c8738561c1a137efff1fb36a1289c35959fdf0bcd1f9a8b54498275dc463",0,0},
  {"ngo-nepali-asr-v2-q4","transcribe","mit","q4_k",0,452,900,0,0,0,0,
   "experimental: accurate Nepali (WER 14%) but slow, "
   ">768 MiB; host/large-RAM only, never router-picked",
@@ -603,6 +609,7 @@ int pack_spawn_service(const char*name,int*is_embed_out){
     opts.preload=preload;
     opts.preload_len=sizeof preload;
     opts.arena_size=512*1024;
+    opts.stack_size=64*1024; /* Kokoro AdaIN/LSTM stack frames */
     opts.shared_frames=c->frames;
     opts.shared_count=c->count;
     opts.shared_va=USER_SHARED_VA;
@@ -630,7 +637,10 @@ int pack_spawn_voice(const char*name,const u8*blob,u32 blob_len,
     if(!e) return -1;
     struct pack_cache*c=cache_load(e);
     if(!c) return -1;
-    if(demand_cap>USER_DEMAND_SIZE) demand_cap=USER_DEMAND_SIZE;
+    int big=!strcmp(name,"kokoro-82m");
+    if(big&&e->bytes>256u*1024*1024) return -1;
+    if(demand_cap>(big?USER_DEMAND_SIZE_BIG:USER_DEMAND_SIZE))
+        demand_cap=big?USER_DEMAND_SIZE_BIG:USER_DEMAND_SIZE;
     u8 preload[512];
     memset(preload,0,sizeof preload);
     struct pack_launch*cfg=(struct pack_launch*)preload;
@@ -644,11 +654,12 @@ int pack_spawn_voice(const char*name,const u8*blob,u32 blob_len,
     opts.preload=preload;
     opts.preload_len=sizeof preload;
     opts.arena_size=512*1024;
+    opts.stack_size=64*1024; /* Kokoro AdaIN/LSTM stack frames */
     opts.shared_frames=c->frames;
     opts.shared_count=c->count;
     opts.shared_va=USER_SHARED_VA;
-    opts.demand_va=USER_DEMAND_VA;
-    opts.demand_size=USER_DEMAND_SIZE;
+    opts.demand_va=big?USER_DEMAND_VA_BIG:USER_DEMAND_VA;
+    opts.demand_size=big?USER_DEMAND_SIZE_BIG:USER_DEMAND_SIZE;
     opts.demand_cap=demand_cap;
     opts.rights_ceiling=RIGHT_READ|RIGHT_EXEC|RIGHT_IPC;
     int pid=task_create_user2("voice-service",blob,blob_len,PR_AI,&opts);

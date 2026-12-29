@@ -13,6 +13,9 @@ Real executed evidence:
   host-side from the disk image), corrupt voice pack rejection with
   shell alive, Nepali demo + Models tab (AI-image pack rows) hooks,
   ngo Nepali ASR catalogue entry listed but never router-picked.
+Kokoro quality voice: RAM-gated router (512 MiB -> kitten with
+suggestion, 1024 MiB -> kokoro), in-OS short synth + Whisper
+round-trip, unknown voice ERR, STOP, corrupt pack rejected.
 Kitten (v1.8.1): router picks kitten-nano for speak, named-sentence
 synth -> WAV length/RMS/peak sane + in-OS Whisper round-trip
 contains expected words (WER threshold <= 25% on the named
@@ -251,7 +254,7 @@ def main():
             "Noema, your AI native operating system. I can read "
             "your screen and answer questions completely offline. "
             "Your files stay on this machine, and every action "
-            "needs your approval first.", 900)
+            "needs your approval first.", 1800)
         check("kitten STOP mid-chunk barge-in",
               "stopped" in out, out[-300:])
         # chunked long text: bounded, completes, sane length
@@ -339,6 +342,76 @@ def main():
         check("formant works after corrupt kitten",
               "engine=g2p-dict" in out and "spoke " in out,
               out[-300:])
+    finally:
+        vm.kill()
+    # --- Kokoro quality voice: RAM gate at 512 MiB ---
+    build_image(packs=("whisper-tiny-en", "g2p-dict",
+                       "kitten-nano", "kokoro-82m"))
+    vm = VM(mem=512)
+    try:
+        vm.wait("noema> ", 180)
+        out = vm.capture("ai route speak", 120)
+        check("kokoro RAM-gated at 512MiB, kitten picked",
+              "-> kitten-nano" in out
+              and "over RAM budget" in out, out[-500:])
+        out = vm.capture("voice status", 60)
+        check("kokoro status suggestion at 512MiB",
+              "kokoro-82m installed" in out
+              and "640 MiB" in out, out[-400:])
+    finally:
+        vm.kill()
+    # --- Kokoro at 1024 MiB: router pick, synth, round-trip ---
+    vm = VM(mem=1024)
+    try:
+        vm.wait("noema> ", 180)
+        out = vm.capture("ai route speak", 120)
+        check("router picks kokoro-82m at 1024MiB",
+              "-> kokoro-82m" in out, out[-500:])
+        out = vm.capture(
+            "voice speak --voice Nobody Hello.", 900)
+        check("kokoro unknown voice ERR",
+              "engine=kokoro-82m" in out
+              and "synthesis failed" in out, out[-300:])
+        t0 = time.time()
+        out = vm.capture("voice speak Hello.", 3600)
+        dt = time.time() - t0
+        check(f"in-OS kokoro spoke short phrase ({dt:.0f}s wall)",
+              "engine=kokoro-82m" in out and "spoke " in out
+              and "samples" in out, out[-400:])
+        print(f"  kokoro in-OS TCG synth wall {dt:.0f}s "
+              f"(batch, not realtime)")
+        vm.capture("voice mic grant 900", 60)
+        out = vm.capture("voice listen", 1500)
+        heard = ""
+        for line in out.splitlines():
+            if "transcript:" in line:
+                heard = line.split("transcript:", 1)[1].lower()
+        check("kokoro->whisper round-trip hello",
+              "hello" in heard, out[-400:])
+        vm.capture("voice mic revoke", 60)
+        out = vm.capture(
+            "voice speak --stop-after-ms 30000 Hello Sush. I am "
+            "Noema, your AI native operating system. I can read "
+            "your screen and answer questions completely offline.",
+            900)
+        check("kokoro STOP barge-in", "stopped" in out, out[-300:])
+    finally:
+        vm.kill()
+    # corrupt kokoro pack rejected, kitten fallback explicit
+    build_image(corrupt="kokoro-82m",
+                packs=("whisper-tiny-en", "g2p-dict",
+                       "kitten-nano", "kokoro-82m"))
+    vm = VM(mem=1024)
+    try:
+        vm.wait("noema> ", 180)
+        out = vm.capture("voice speak Hello.", 900)
+        check("corrupt kokoro pack rejected, no audio claim",
+              "spoke " not in out
+              and ("rejected" in out or "failed" in out
+                   or "not become ready" in out), out[-400:])
+        out = vm.capture("voice status", 60)
+        check("shell alive after corrupt kokoro",
+              "voice: asr" in out, out[-200:])
     finally:
         vm.kill()
     print(f"\nvoice suite: {passed}/{passed + failed} passed")

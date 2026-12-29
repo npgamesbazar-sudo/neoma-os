@@ -100,8 +100,8 @@ check("transcribe 128 unavailable", pick("transcribe", 128), None)
 check("transcribe 512 runtime-gated", pick("transcribe", 512), None)
 check("transcribe 512 assume-ready", pick(
     "transcribe", 512, assume_runtime_ready=True), "whisper-tiny")
-check("speak 512 assume-ready", pick(
-    "speak", 512, assume_runtime_ready=True), "kokoro-82m")
+check("speak 768 assume-ready (kokoro RAM 640)", pick(
+    "speak", 768, assume_runtime_ready=True), "kokoro-82m")
 check("describe 512 assume-ready", pick(
     "describe", 512, assume_runtime_ready=True),
     "smolvlm-256m-q4")

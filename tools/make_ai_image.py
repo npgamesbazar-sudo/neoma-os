@@ -73,7 +73,13 @@ PACKS = {
     "kitten-nano": ("models/kitten-nano.pack.json",
                     "kitten-nano.noemvoice",
                     "speak", "int8/fp16", 15000000, 0, 128),
+    # Kokoro quality voice: catalogue-optional, NOT in the
+    # default bundle (see OPTIONAL below); name it explicitly.
+    "kokoro-82m": ("models/kokoro-82m.pack.json",
+                   "kokoro-82m.noemvoice",
+                   "speak", "int8/fp16", 82000000, 0, 640),
 }
+OPTIONAL = {"kokoro-82m"}
 
 
 def fnv1a(data):
@@ -113,7 +119,7 @@ def sha256_file(path):
 def main():
     core = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "noema.img")
     out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "noema-ai.img")
-    names = sys.argv[3:] or list(PACKS)
+    names = sys.argv[3:] or [n for n in PACKS if n not in OPTIONAL]
     entries = []
     blobs = []
     lba = PACK_EXTENT_LBA

@@ -35,6 +35,7 @@
  * between ALBERT layers, decoder blocks, generator resblocks and
  * chunks, so STOP lands mid-chunk, not only between chunks. */
 int kitten_stop_poll(void);
+void kitten_stage(int stage); /* host/cell progress hook */
 
 /* PCM sink: 16 kHz PCM16 samples (decimated from 24 kHz in-cell).
  * Return nonzero to abort. */

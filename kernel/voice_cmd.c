@@ -17,7 +17,11 @@
  * v1.8.1: Kitten nano native TTS (kitten-nano pack, user/kitten/)
  * is the default speak engine when installed (router rank 60);
  * formant+g2p-dict remains the pack-absent fallback. Same cell,
- * same ai-agent principal, no new rights. */
+ * same ai-agent principal, no new rights.
+ * Kokoro quality voice (kokoro-82m pack, user/kokoro/, rank 70)
+ * is picked only when installed AND the RAM budget fits its
+ * 640 MiB catalogue profile; otherwise Kitten/formant fallback
+ * with the reason shown in voice status. --engine overrides. */
 #include "kernel.h"
 #include "syscall.h"
 #include "tls.h"
@@ -83,6 +87,7 @@ static int wait_msg(int pid,char *buf,u32 max,u32 timeout_ticks){
     u32 deadline=ticks+timeout_ticks;
     for(;;){
         int n=ai_ipc_take(my_pid(),pid,buf,max);
+        if(n>=0&&strcmp(buf,"PONG")==0) continue; /* spawn handshake */
         if(n>=0) return n;
         if(pid<0||tasks[pid].state==TASK_DEAD||
            tasks[pid].state==TASK_UNUSED) return -2;
@@ -318,20 +323,43 @@ static int wav_write_header(u32 samples){
     u8 sec[512]; memset(sec,0,sizeof sec); memcpy(sec,h,44);
     return ata_write(AUDIO_LBA,1,sec);
 }
+static int voice_speak_engine(const char *text,const char *voice,
+                              int speed_milli,const char *want,
+                              int stop_after_ms);
 static int voice_speak_ex(const char *text,const char *voice,
                           int speed_milli,int force_formant,
                           int stop_after_ms){
+    return voice_speak_engine(text,voice,speed_milli,
+                              force_formant?"g2p-dict":NULL,
+                              stop_after_ms);
+}
+static int voice_speak_engine(const char *text,const char *voice,
+                              int speed_milli,const char *want,
+                              int stop_after_ms){
     if(!text||!*text){ kprintf("usage: voice speak <text>\n"); return -1; }
-    int kitten=!force_formant&&pack_find("kitten-nano")!=NULL;
-    const char *engine=kitten?"kitten-nano":"g2p-dict";
-    int pid=voice_spawn(engine,kitten?128u*1024*1024:16u*1024*1024);
+    /* engine: explicit --engine, else router pick for speak
+     * (kokoro rank70 RAM-gated, kitten 60, formant 40) */
+    const char *engine=want;
+    if(!engine){
+        const char *pick=pack_route_pick("speak",0);
+        engine=pick&&pack_find(pick)?pick:"g2p-dict";
+    }
+    if(!pack_find(engine)){
+        kprintf("[voice] engine %s not installed\n",engine);
+        return -1;
+    }
+    int kokoro=!strcmp(engine,"kokoro-82m");
+    int kitten=!strcmp(engine,"kitten-nano");
+    int neural=kokoro||kitten;
+    int pid=voice_spawn(engine,kokoro?512u*1024*1024:
+                        kitten?128u*1024*1024:16u*1024*1024);
     if(pid<0) return -1;
     audit_log(PR_USER,"voice speak requested",1);
     kprintf("[voice] speak engine=%s voice=%s speed=%d\n",engine,
-            kitten?voice:"formant",speed_milli);
+            neural?voice:"formant",speed_milli);
     voice_stop_flag=0;
     char msg[1600];
-    int mlen=kitten?
+    int mlen=neural?
         snprintf(msg,sizeof msg,"SAY 1 %s %d %s",voice,speed_milli,text):
         snprintf(msg,sizeof msg,"SAY 1 %s",text);
     if(mlen>1599) mlen=1599;
@@ -342,8 +370,8 @@ static int voice_speak_ex(const char *text,const char *voice,
     if(!pcmbuf){ voice_kill(pid); return -1; }
     u32 samples=0;
     int done=0, err=0, stopped=0, stop_sent=0, synth_ticks=0;
-    /* TCG fp32 kitten synth is batch, not realtime: long deadline */
-    u32 deadline=ticks+100*(kitten?1800:600);
+    /* TCG synth is batch, not realtime: long deadline */
+    u32 deadline=ticks+100*(kokoro?3600:kitten?1800:600);
     u32 stop_at=stop_after_ms>0?ticks+(u32)stop_after_ms/10:0;
     char buf[1600];
     while(!done&&(i32)(ticks-deadline)<0){
@@ -471,11 +499,20 @@ void voice_command(char *rest){
         const struct pack_entry *a=pack_find("whisper-tiny-en");
         const struct pack_entry *t=pack_find("g2p-dict");
         const struct pack_entry *k=pack_find("kitten-nano");
-        kprintf("voice: asr whisper-tiny-en %s | tts kitten-nano %s"
-                " | tts formant+g2p %s\n",
+        const struct pack_entry *ko=pack_find("kokoro-82m");
+        kprintf("voice: asr whisper-tiny-en %s | tts kokoro-82m %s"
+                " | tts kitten-nano %s | tts formant+g2p %s\n",
                 a?"installed":"not installed",
+                ko?"installed":"not installed",
                 k?"installed":"not installed",
                 t?"installed":"not installed");
+        if(ko){
+            const char *pick=pack_route_pick("speak",0);
+            if(!pick||strcmp(pick,"kokoro-82m"))
+                kprintf("  kokoro needs 640 MiB RAM budget; "
+                        "router picks %s on this machine\n",
+                        pick?pick:"formant");
+        }
         kprintf("  mic grant=%s session=%s (default-deny; "
                 "indicator in top bar)\n",
                 (cap_rights_of(PR_AI)&RIGHT_MIC)?"yes":"no",
@@ -491,6 +528,7 @@ void voice_command(char *rest){
         /* voice speak [--voice NAME] [--speed MILLI] [--formant]
          *             [--stop-after-ms N] <text> */
         const char *voice="Bella";
+        const char *engine=NULL;
         int speed=1000, formant=0, stop_ms=0;
         for(;;){
             while(*p==' ') p++;
@@ -504,7 +542,8 @@ void voice_command(char *rest){
             if(!voice) voice="Bella";
         }
         while(*p==' ') p++;
-        voice_speak_ex(p,voice,speed,formant,stop_ms);
+        if(engine) voice_speak_engine(p,voice,speed,engine,stop_ms);
+        else voice_speak_ex(p,voice,speed,formant,stop_ms);
         return;
     }
     if(!strcmp(sub,"stop")){
@@ -541,6 +580,6 @@ void voice_command(char *rest){
         return;
     }
     kprintf("usage: voice status|listen|speak [--voice NAME] "
-            "[--speed MILLI] [--formant] <text>|stop|confirm|"
-            "mic grant [secs]|mic revoke\n");
+            "[--speed MILLI] [--engine NAME] [--formant] <text>|"
+            "stop|confirm|mic grant [secs]|mic revoke\n");
 }

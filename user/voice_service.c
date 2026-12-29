@@ -5,6 +5,9 @@
  *   g2p-dict        -> English formant TTS (user/tts.h + user/g2p.h,
  *                      CMUdict-derived dictionary blob RO shared;
  *                      always-available fallback, no model pack)
+ *   kokoro-82m      -> Kokoro quality TTS (user/kokoro/, same
+ *                      StyleTTS2 family, 8 voices, catalogue-
+ *                      optional pack, RAM-gated by router)
  *   kitten-nano     -> KittenTTS nano native TTS (user/kitten/,
  *                      own C StyleTTS2-class runtime, no ONNX;
  *                      single SHA-256-section-verified pack RO
@@ -35,6 +38,7 @@
 #include "g2p.h"
 #include "tts.h"
 #include "kitten/kitten.h"
+#include "kokoro/kokoro.h"
 
 #define VOICE_MAX_SAMPLES (30*16000)
 #define VOICE_ARENA_OFF 0x1000u
@@ -42,8 +46,9 @@
 /* All mutable state in the arena: code pages are read-only. */
 struct voice_state {
     char name[32];
-    int mode; /* 1=asr 2=formant tts 3=kitten tts */
+    int mode; /* 1=asr 2=formant 3=kitten 4=kokoro */
     struct kitten_state kitten;
+    struct kokoro_state kokoro;
     unsigned char *arena_base; unsigned arena_cap, arena_used;
     void *arena_root;
     Whisper *whisper;
@@ -124,6 +129,9 @@ int kitten_stop_poll(void){
     }
     return v_stop;
 }
+void kitten_stage(int stage){
+    if(v_mode==4){ print("[kokoro] stage "); print_int(stage); print("\n"); }
+}
 void *kitten_arena_alloc(size_t n){
     struct voice_state *vs=VS();
     unsigned off=(vs->arena_used+15u)&~15u;
@@ -169,7 +177,7 @@ static void handle_say(int sender,char *msg){
     int req=v_parse_int(&p);
     while(*p==' ') p++;
     v_peer=sender; v_req=req; v_stop=0; v_pcm_seq=0; v_pcm_sent=0;
-    if(v_mode==3){
+    if(v_mode==3||v_mode==4){
         /* SAY <req> <voice> <speed_milli> <text> */
         char voice[32]; int vi=0;
         while(*p&&*p!=' '&&vi<31) voice[vi++]=*p++;
@@ -178,8 +186,11 @@ static void handle_say(int sender,char *msg){
         while(*p==' ') p++;
         if(speed_milli<=0) speed_milli=1000;
         int t0=ticks();
-        int rc=kitten_speak(&VS()->kitten,voice,speed_milli/1000.0f,
-                            p,tts_cb,0);
+        int rc=v_mode==4?
+            kokoro_speak(&VS()->kokoro,voice,speed_milli/1000.0f,
+                         p,tts_cb,0):
+            kitten_speak(&VS()->kitten,voice,speed_milli/1000.0f,
+                         p,tts_cb,0);
         if(rc!=0&&rc!=-2){ send_err(req,rc); return; }
         if(rc==-2) v_stop=1;
         char out[96]; int pos=0;
@@ -334,6 +345,26 @@ __attribute__((used)) static void cell_main(void){
             print("[voice] g2p dictionary rejected - not started\n");
             exit(10);
         }
+    }else if(!strcmp(v_name,"kokoro-82m")){
+        v_mode=4;
+        unsigned need=kokoro_demand_needed();
+        if(need>cfg->demand_cap){
+            print("[voice] kokoro arena exceeds quota\n"); exit(11);
+        }
+        int rc=kokoro_init(&VS()->kokoro,pack,cfg->pack_len,
+                           (void*)USER_DEMAND_VA_BIG,cfg->demand_cap);
+        if(rc!=0){
+            print("[voice] kokoro pack rejected code ");
+            print_int(rc); print(" - service not started\n");
+            exit(10);
+        }
+        print("[voice] kokoro cpu vnni=");
+        print_int(kitten_cpu_vnni());
+        print(" ssse3="); print_int(kitten_cpu_ssse3());
+        print("\n");
+        VS()->arena_base=(unsigned char*)(USER_DEMAND_VA_BIG+need);
+        VS()->arena_cap=cfg->demand_cap-need;
+        VS()->arena_used=0;
     }else if(!strcmp(v_name,"kitten-nano")){
         v_mode=3;
         unsigned need=kitten_demand_needed();
@@ -360,6 +391,7 @@ __attribute__((used)) static void cell_main(void){
     }
     print("[voice] service ready: "); print(v_name);
     print(v_mode==1?" (asr en, ring 3)\n":
+          v_mode==4?" (tts en kokoro-82m native, ring 3)\n":
           v_mode==3?" (tts en kitten-nano native, ring 3)\n":
                     " (tts en formant, ring 3)\n");
     for(;;){

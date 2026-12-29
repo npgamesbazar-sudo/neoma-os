@@ -151,6 +151,11 @@ struct pack_launch {
 #define USER_SHARED_VA  0x50000000u
 #define USER_DEMAND_VA  0x70000000u
 #define USER_DEMAND_SIZE 0x10000000u    /* 256 MiB reserved VA */
+/* Kokoro voice cell: fp32 weights + scratch exceed 256 MiB, so
+ * its demand region starts lower (pack is 82 MiB at shared VA,
+ * well clear of 0x60000000; cell_as overlap check enforces). */
+#define USER_DEMAND_VA_BIG   0x60000000u
+#define USER_DEMAND_SIZE_BIG 0x20000000u /* 512 MiB reserved VA */
 
 /* Launch config the kernel preloads at USER_ARENA for the WASM runtime cell.
  * Module bytes follow at USER_ARENA + WASM_MODULE_OFFSET. */

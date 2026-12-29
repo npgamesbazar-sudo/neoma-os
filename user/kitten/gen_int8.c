@@ -23,7 +23,7 @@ struct prep8 {
   float wscale;
 };
 struct cache8 {
-  struct prep8 e[64]; int n;
+  struct prep8 e[128]; int n;
   unsigned char *act; int act_cap;
   float *row_scale; int row_cap;
 };
@@ -41,7 +41,7 @@ static struct prep8 *prep8_get(struct cache8 *ca,const float *w,
   for(int i=0;i<ca->n;i++)
     if(ca->e[i].w==w&&ca->e[i].cin==cin&&ca->e[i].cout==cout&&
        ca->e[i].K==K) return &ca->e[i];
-  if(ca->n>=64) return 0;
+  if(ca->n>=128) return 0;
   struct prep8 *p=&ca->e[ca->n];
   int cin_pad=(cin+3)&~3;
   float mx=0;
@@ -171,7 +171,7 @@ static int ssse3_conv_rect(const float *x,const float *w,const float *b,
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__x86_64__)
 #include <immintrin.h>
 #include <stdint.h>
-#define MAX_CACHE 64
+#define MAX_CACHE 128
 typedef struct {
   const float *w;
   int C, K;
@@ -276,7 +276,7 @@ typedef struct {
   int *corr;
   float wscale;
 } PreparedRect;
-static PreparedRect rcache[64];
+static PreparedRect rcache[128];
 static int nrcache;
 static uint8_t *ract_buf;
 static int ract_cap;
@@ -289,7 +289,7 @@ int conv_int8_rect(const float *x, const float *w, const float *b,
     if (rcache[i].w == w && rcache[i].cin == cin && rcache[i].cout == cout &&
         rcache[i].K == K) { p = &rcache[i]; break; }
   if (!p) {
-    if (nrcache >= 64) return -1;
+    if (nrcache >= 128) return -1;
     p = &rcache[nrcache++];
     p->w = w; p->cin = cin; p->cout = cout; p->K = K; p->cin_pad = cin_pad;
     float mx = 0;

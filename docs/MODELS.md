@@ -170,10 +170,16 @@ Bundled in the full AI image alongside the seven model packs:
   int8-all vs ONNX 9.9%; host RTF ~0.25 int8 VNNI, in-OS i686
   fp32/TCG batch. Router rank 60: speak picks kitten when
   installed, formant g2p-dict is the pack-absent fallback.
+- `kokoro-82m` (task speak, Apache-2.0, 86,004,520 B NKOK1
+  pack SHA-256 f840c873…): Kokoro-82M native C runtime in the
+  voice cell (user/kokoro/, docs/VOICE_TTS.md), 8 English
+  voices, speed, chunked synth. Catalogue-optional, never in
+  base/default AI image. Router rank 70, RAM 640 MiB: speak
+  picks it only on >=736 MiB-total machines, Kitten/formant
+  fallback below. Host WER 2/13 named sentence, RTF 1.66 int8.
 - Still gated: KittenTTS-micro (Apache-2.0, 40 MB ONNX —
   different decoder width, native port not done; catalogue
-  entry models/kitten-tts-micro.pack.json), Kokoro-82M
-  (quality target, queued), SmolVLM-256M
+  entry models/kitten-tts-micro.pack.json), SmolVLM-256M
   (vision), SmolLM2-360M Q8 pack not built.
 - Nepali speech deferred honestly: ngo-nepali-asr-v2 (MIT,
   WER 14.3% on Piper Nepali demo host-side) is a catalogue entry
@@ -268,7 +274,7 @@ unchecked tensor shapes; post-fix fuzz campaign: 2,501,282 execs,
 - GGUF conversion covers llama/qwen2/qwen3 + gpt2/qwen2
   tokenizers; Q8_0/Q4_0 passthrough, F32/F16/BF16/Q4_1/Q6_K
   requantize (Q6_K cols multiple of 256); Q4_K/Q5_K/IQ rejected.
-  Kokoro/vision archs not runnable yet (no cells); Whisper runs in the v1.7 voice cell.
+  Vision archs not runnable yet (no cell); Whisper/Kokoro run in the voice cell.
 - Bigger packs are slower under TCG and Qwen's 151,936 vocab
   makes the logits matvec + merge hash (151k merges, 8 MiB) the
   RAM/latency cost; Qwen3 kv8 needs total ≥561 MiB (router

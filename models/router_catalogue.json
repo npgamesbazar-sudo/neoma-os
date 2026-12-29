@@ -199,17 +199,17 @@
    ]
   },
   {
-   "disk_mib": 88,
-   "estimate": "rough: ~92 MB q8 ONNX class; RAM unmeasured",
+   "disk_mib": 82,
+   "estimate": "measured: 86,004,520 B NKOK1 pack, 512 MiB demand quota; catalogue-optional",
    "licence": "apache-2.0",
    "name": "kokoro-82m",
-   "quality_rank": 50,
-   "ram_mib": 143,
+   "quality_rank": 70,
+   "ram_mib": 640,
    "revision": "f3ff3571791e39611d31c381e3a41a3af07b4987",
-   "runtime_blocker": "no TTS cell yet (v1.6 Voice); needs permissive phonemizer (espeak-ng is GPL)",
-   "runtime_ready": false,
+   "runtime_blocker": null,
+   "runtime_ready": true,
    "source": "https://huggingface.co/hexgrad/Kokoro-82M",
-   "status": "planned",
+   "status": "optional",
    "tasks": [
     "speak"
    ]

@@ -1,4 +1,4 @@
-# Noema voice TTS: Kitten nano native (v1.8.1) + formant fallback (v1.7)
+# Noema voice TTS: Kokoro quality + Kitten nano native + formant fallback
 
 ## v1.8.1: Kitten nano native TTS shipped
 
@@ -40,7 +40,50 @@ is batch, not realtime: measured 203 s synth for 1.8 s audio
 ("Noema is ready.", RTF ~113) in-guest; KVM/hardware with
 SSSE3+ expected far faster, near host. Kitten **micro** remains a gated catalogue entry
 (`models/kitten-tts-micro.pack.json`, different decoder width);
-Kokoro-82M is the queued quality target, still gated.
+Kokoro-82M quality voice has since landed (below).
+
+## Kokoro-82M quality voice (native C, catalogue-optional)
+
+Kokoro-82M (Apache-2.0, hexgrad) runs natively in the same
+ring-3 voice cell: `user/kokoro/` own C reimplementation
+(ALBERT proj-512, text_encoder 512ch, predictor + F0/N,
+decoder 1024ch, generator 256/128ch iSTFT), golden-tested per
+module against the verified numpy reference (bert corr 0.993,
+textenc 0.99995, duration logits 0.9994, F0 0.988, N 0.9966,
+decoder 0.99995 same-input; generator RMS/peak matched).
+Pack `kokoro-82m` is a single 86,004,520 B blob (NKOK1:
+NKTP2 int8-per-column/fp16 model 81.70 MB + NKTV1 8 English
+voices x510x256 2.09 MB + NKTG1 G2P 2.21 MB), section SHA-256
+verified in-cell, whole-pack SHA-256 pinned in
+`models/kokoro-82m.pack.json`, built by
+`tools/voice/make_kokoro_pack.py`. Catalogue-optional only:
+never in the base image or default AI bundle
+(`make_ai_image.py` OPTIONAL), name it explicitly to bundle.
+Router rank 70 but catalogue RAM 640 MiB (82 MiB pack frames +
+512 MiB demand quota), so speak picks Kokoro only on
+>=736 MiB-total machines; below that Kitten/formant fallback
+and `voice status` says why. `--engine kokoro-82m|kitten-nano|
+g2p-dict` overrides. Voices: af_heart (default), af_bella,
+af_nicole, af_sarah, am_adam, am_michael, bf_emma, bm_george
+(+ short aliases); unknown voice is an error. Same chunking,
+polish, STOP barge-in and no-cloning rules as Kitten. The cell
+uses a 512 MiB demand VA at 0x60000000 for Kokoro (fp32
+weights + scratch exceed the standard 256 MiB region; pack
+size and VA overlap are checked at spawn).
+
+Measured (host): named sentence "Noema is an intention native
+operating system. Sensitive actions always ask first."
+Whisper-tiny round-trip 2/13 words (Noema->NOMA, first->FOAST
+on the final clip; an earlier identical-length run heard
+first correctly, so that word is borderline);
+multi-sentence pangrams mostly exact (vexingly/daft garbled).
+Host RTF 1.66 int8 VNNI (faster than ONNX int8 2.1 measured
+in prep, slower than the 0.3-0.6 estimate - generator convs
+dominate); fp32 host RTF ~3.4. In-OS TCG fp32 is batch, not
+realtime: "Hello." (0.61 s audio) took 1001 s wall in the
+voice suite (2301 s in an earlier run under heavy parallel
+load; RTF ~1600-3800). KVM/hardware with SSSE3+ expected
+near host.
 
 The v1.7 formant synthesizer (CMUdict G2P + Klatt-style, 
 `user/g2p.h`, `user/tts.h`) remains the always-available
