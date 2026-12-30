@@ -76,6 +76,21 @@ isr_common:
     movl %eax, %esp
     popa
     addl $8, %esp               /* int number + error code */
+    /* Data segments must match the ring we iret to: cells run with
+     * the user data selector (0x23), kernel with 0x10. Leaving the
+     * kernel selector loaded in ring 3 faults on strict CPUs and
+     * emulators (v86) even though QEMU tolerates it. */
+    pushl %eax
+    movl 8(%esp), %eax          /* saved CS */
+    testl $3, %eax
+    movw $0x10, %ax
+    jz 1f
+    movw $0x23, %ax
+1:  movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    popl %eax
     iret
 
 /* ---- IRQ0 timer: preemptive context switch ---- */
@@ -90,6 +105,17 @@ irq0_timer:
     movl %eax, %esp
     popa
     addl $8, %esp
+    pushl %eax
+    movl 8(%esp), %eax
+    testl $3, %eax
+    movw $0x10, %ax
+    jz 1f
+    movw $0x23, %ax
+1:  movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    popl %eax
     iret
 
 /* ---- int 0x81: voluntary yield, same frame discipline ---- */
@@ -104,6 +130,17 @@ yield_stub:
     movl %eax, %esp
     popa
     addl $8, %esp
+    pushl %eax
+    movl 8(%esp), %eax
+    testl $3, %eax
+    movw $0x10, %ax
+    jz 1f
+    movw $0x23, %ax
+1:  movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    popl %eax
     iret
 
 /* ---- int 0x80: syscall gate for ring-3 cells (DPL 3) ---- */
@@ -117,6 +154,17 @@ syscall_stub:
     movl %eax, %esp
     popa
     addl $8, %esp
+    pushl %eax
+    movl 8(%esp), %eax
+    testl $3, %eax
+    movw $0x10, %ax
+    jz 1f
+    movw $0x23, %ax
+1:  movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    popl %eax
     iret
 
 /* ---- IRQ1 keyboard ---- */

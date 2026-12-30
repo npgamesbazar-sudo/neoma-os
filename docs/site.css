@@ -89,12 +89,15 @@ h1 em{font-style:italic;font-weight:400}
   display:flex;flex-direction:column;gap:26px;
 }
 figure{margin:0}
-.shot{border:1.5px solid var(--line);box-shadow:6px 6px 0 var(--paper-2),6px 6px 0 1.5px var(--line)}
+.shot{max-width:100%;height:auto;display:block;border:1.5px solid var(--line);box-shadow:6px 6px 0 var(--paper-2),6px 6px 0 1.5px var(--line)}
 figcaption{
   font-family:var(--mono);font-size:11.5px;color:var(--muted);
   margin-top:10px;letter-spacing:.02em;
 }
 figcaption b{color:var(--ink);font-weight:600}
+.shots-grid{display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:36px}
+.shots-grid .shot{width:100%;height:auto;display:block}
+@media (max-width:760px){.shots-grid{grid-template-columns:1fr}}
 
 .spec{width:100%;border-collapse:collapse;font-size:14px}
 .spec caption{

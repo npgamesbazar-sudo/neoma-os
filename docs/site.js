@@ -121,7 +121,7 @@
     return new Promise(function (resolve, reject) {
       if (window.V86) { resolve(); return; }
       var s = document.createElement("script");
-      s.src = "https://cdn.jsdelivr.net/npm/v86@0.5.494/build/libv86.js";
+      s.src = "https://cdn.jsdelivr.net/npm/v86@0.5.553/build/libv86.js";
       s.onload = resolve;
       s.onerror = function () { reject(new Error("could not load the v86 emulator from CDN")); };
       document.head.appendChild(s);
@@ -130,7 +130,7 @@
 
   function boot() {
     btnBoot.disabled = true;
-    setStatus("Downloading emulator and disk image (1.1 MB)…");
+    setStatus("Downloading emulator and disk image (about 4.4 MB)…");
     Promise.all([
       loadEmulatorScript(),
       fetchBuffer("https://cdn.jsdelivr.net/gh/copy/v86@master/bios/seabios.bin"),
@@ -140,7 +140,7 @@
       cover.style.display = "none";
       setStatus("Booting Noema…");
       emulator = new V86({
-        wasm_path: "https://cdn.jsdelivr.net/npm/v86@0.5.494/build/v86.wasm",
+        wasm_path: "https://cdn.jsdelivr.net/npm/v86@0.5.553/build/v86.wasm",
         memory_size: 256 * 1024 * 1024,
         vga_memory_size: 32 * 1024 * 1024,
         screen_container: document.getElementById("screen_container"),
