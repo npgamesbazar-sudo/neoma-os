@@ -167,7 +167,7 @@ figcaption b{color:var(--muted);font-weight:650}
 }
 .spec caption{
   text-align:left;font-family:var(--mono);font-size:11px;letter-spacing:.16em;
-  text-transform:uppercase;color:var(--faint);padding:0 0 12px 4px;
+  text-transform:uppercase;color:var(--faint);padding:0 0 12px 18px;
 }
 .spec th,.spec td{border-top:1px solid var(--line);padding:11px 18px;vertical-align:top;text-align:left}
 .spec tr:first-child th,.spec tr:first-child td{border-top:0}
