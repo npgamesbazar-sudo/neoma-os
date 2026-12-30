@@ -179,3 +179,43 @@
     if (el.requestFullscreen) el.requestFullscreen();
   });
 })();
+
+/* Premium motion layer: cursor parallax tilt + scroll reveal.
+   Vanilla, transform-only, disabled for reduced motion / touch. */
+(function () {
+  "use strict";
+  document.documentElement.classList.add("js");
+  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var fine = window.matchMedia("(pointer: fine)").matches;
+  if (!reduced && "IntersectionObserver" in window) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
+      });
+    }, { threshold: 0.12 });
+    document.querySelectorAll(".reveal").forEach(function (el) { io.observe(el); });
+  } else {
+    document.querySelectorAll(".reveal").forEach(function (el) { el.classList.add("in"); });
+  }
+  if (reduced || !fine) return;
+  document.querySelectorAll("[data-tilt]").forEach(function (el) {
+    var raf = null;
+    el.addEventListener("pointermove", function (e) {
+      if (raf) return;
+      raf = requestAnimationFrame(function () {
+        raf = null;
+        var r = el.getBoundingClientRect();
+        var x = (e.clientX - r.left) / r.width - 0.5;
+        var y = (e.clientY - r.top) / r.height - 0.5;
+        el.style.transform =
+          "rotateY(" + (-9 + x * 13).toFixed(2) + "deg) rotateX(" +
+          (4 - y * 9).toFixed(2) + "deg) translateZ(0)";
+      });
+    });
+    el.addEventListener("pointerleave", function () {
+      el.style.transition = "transform .6s cubic-bezier(.2,.7,.2,1)";
+      el.style.transform = "rotateY(-9deg) rotateX(4deg)";
+      setTimeout(function () { el.style.transition = ""; }, 650);
+    });
+  });
+})();
