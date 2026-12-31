@@ -449,7 +449,9 @@ u32 exception_entry(u32 esp,u32 int_no,u32 err){
 #define MAX_FRAMES (1024*1024/4)   /* manage up to 1 GiB (32-bit VA: identity map 0..1GiB, cell window above) */
 static u8 frame_bitmap[MAX_FRAMES/8];
 static u32 total_frames, used_frames, alloc_hint;
-#define HEAP_BASE 0x01000000u       /* 16 MiB */
+#define HEAP_BASE 0x01400000u       /* 20 MiB: above kernel BSS
+                                       (wallpaper cache); linker
+                                       asserts kernel_end <= base */
 #define HEAP_SIZE 0x00800000u       /* 8 MiB  */
 extern u8 kernel_end;
 

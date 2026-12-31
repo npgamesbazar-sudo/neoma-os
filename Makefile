@@ -3,10 +3,13 @@
 CC      = gcc
 LD      = ld
 OBJCOPY = objcopy
+# Kernel stack boundary 4B: no SSE in kernel, entry/interrupt stacks
+# are ours; saves several KiB of alignment padding in the slot.
 CFLAGS  = -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra \
           -ffunction-sections -fdata-sections \
           -ffreestanding -fno-pie -fno-stack-protector -fno-builtin \
-          -mno-sse -mno-mmx -nostdinc -Ikernel
+          -mno-sse -mno-mmx -nostdinc -Ikernel \
+          -mpreferred-stack-boundary=2
 LDFLAGS = -m elf_i386
 
 KERNEL_SRCS = kernel/lib.c kernel/console.c kernel/arch.c kernel/sched.c \
@@ -88,7 +91,7 @@ build/agent_hash.h: build/agent.ubin tools/gen_agent_hash.py | build
 
 
 build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscall.h kernel/tls.h build/renderer_hash.h build/agent_hash.h | build
-	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -Ibuild -c $< -o $@
+	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -mpreferred-stack-boundary=2 -Ibuild -c $< -o $@
 
 # Kernel/user/WASM code compiles -Os by default (CFLAGS/USER_CFLAGS
 # above) so the kernel keeps real headroom under the 576 KiB
@@ -101,12 +104,12 @@ build/browser.o: kernel/browser.c kernel/browser.h kernel/kernel.h kernel/syscal
 # kernel to 581,040 B / 8,784 headroom at -O2; -Os saves ~13.8 KiB.
 # Compositor perf tradeoff accepted for slot safety across toolchains.)
 build/gui.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
-	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
+	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -mpreferred-stack-boundary=2 -c $< -o $@
 build/tls.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
-	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
+	$(CC) -m32 -march=i686 -O2 -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -mpreferred-stack-boundary=2 -c $< -o $@
 # v1.8.3 slot trim: lib.c -Os; tls crypto stays -O2.
 build/lib.o: build/%.o: kernel/%.c kernel/kernel.h kernel/font.h kernel/ui_font.h kernel/icon_atlas.h kernel/syscall.h kernel/tls.h | build
-	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -c $< -o $@
+	$(CC) -m32 -march=i686 -Os -std=gnu17 -Wall -Wextra -ffreestanding -fno-pie -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -mno-sse -mno-mmx -nostdinc -Ikernel -mpreferred-stack-boundary=2 -c $< -o $@
 
 build/entry.o: kernel/entry.S | build
 	$(CC) -m32 -c $< -o $@

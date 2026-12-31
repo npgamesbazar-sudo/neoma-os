@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Design-token lint for kernel/gui.c (v1.9 tokens v2).
+"""Design-token lint for kernel/gui.c (premium tokens v3).
 
 Fails on:
-- radius literals outside {1,2,3,4,6,7,8,10,12,14} in
-  fill_rounded/border_rounded calls (12 = toggle switch only,
-  14 = dock + window-control hover disc, 7 = inset border,
-  <=4 = small marks/scrollbar/progress)
-- banned AI-dialect terms: sparkles, violet, accent2, gradient
-  tile/wallpaper helpers
+- radius literals outside {1,2,3,4,6,7,8,10,12,14,16,18,20,24}
+  in fill_rounded/border_rounded/glass_fill/glass_panel/
+  inset_panel/soft_shadow calls (12 card, 14 chip/tooltip,
+  16 window/pill, 18 launcher/topbar, 20 dock, 24 ask pill,
+  <=4 small marks/scrollbar/progress)
+- banned AI-dialect terms: sparkles, violet token, accent2,
+  expensive per-pixel gradient helpers (fill_rounded_grad,
+  lerp_color). Depth tokens are allowed: soft_shadow,
+  glass_fill/glass_panel/card_panel/inset_panel, edge_hi,
+  glass_surf, TH->glow, cached wallpaper gradient.
 Raw hex colours live in themes[]/app_colors/accent_choices and a
 few page-content whites; surface colours must come from tokens.
 """
@@ -19,14 +23,15 @@ fails = []
 
 for term in ("sparkle", "COL_VIOLET", "accent2", "fill_rounded_grad",
              "lerp_color"):
-    # the accent2 mention in the deletion comment is allowed
     hits = [ln for ln in src.splitlines()
             if term in ln and "deleted" not in ln]
     if hits:
         fails.append(f"banned term {term!r}: {hits[0].strip()}")
 
-ALLOWED = {1, 2, 3, 4, 6, 7, 8, 10, 12, 14}
-for m in re.finditer(r"(fill_rounded|border_rounded)(_alpha)?\(", src):
+ALLOWED = {1, 2, 3, 4, 6, 7, 8, 10, 12, 14, 16, 18, 20, 24}
+CALLS = (r"(fill_rounded|border_rounded)(_alpha)?|glass_fill|"
+         r"glass_panel|inset_panel|soft_shadow")
+for m in re.finditer(r"(" + CALLS + r")\(", src):
     i = m.end()
     depth, args, cur = 1, [], ""
     while i < len(src) and depth:
@@ -51,7 +56,7 @@ for m in re.finditer(r"(fill_rounded|border_rounded)(_alpha)?\(", src):
     if r.isdigit():
         if int(r) not in ALLOWED:
             fails.append(f"gui.c:{line} radius {r} not in token set")
-    elif r != "r":
+    elif r not in ("r", "r-2", "r+3", "r+4", "r+5", "r+7"):
         fails.append(f"gui.c:{line} non-token radius expr {r!r}")
 
 if fails:
@@ -59,5 +64,6 @@ if fails:
     for f in fails:
         print(" ", f)
     sys.exit(1)
-print("token lint ok: radii in {1,2,3,4,6,7,8,10,12,14}, "
-      "no sparkles/violet/accent2/gradient helpers")
+print("token lint ok: radii in {1,2,3,4,6,7,8,10,12,14,16,18,20,24}, "
+      "depth tokens allowed, no sparkles/violet/accent2/"
+      "expensive gradient helpers")

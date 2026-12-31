@@ -20,6 +20,8 @@ SECTIONS
         __bss_end = .;
     }
     kernel_end = .;
+    ASSERT(kernel_end <= 0x1400000,
+           "kernel BSS overlaps heap at 20 MiB")
     /DISCARD/ : {
         *(.note*)
         *(.eh_frame*)

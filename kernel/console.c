@@ -5,6 +5,7 @@
  * Design language "quiet orbit": deep indigo field, one calm window, cyan
  * accent, violet secondary. No taskbar, no icons - the intent line is the UI. */
 #include "kernel.h"
+#define FONT8X16_DEFINE
 #include "font.h"
 
 #define MAX_COLS 140

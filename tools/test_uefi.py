@@ -45,7 +45,7 @@ def main():
                 proc.stdin.write(b"desktop status\nupdate status\n")
                 proc.stdin.flush()
                 sent = True
-            if sent and b"signing key" in buf:
+            if sent and b"signing key" in buf and b"DHCP bound" in buf:
                 break
     finally:
         proc.kill()

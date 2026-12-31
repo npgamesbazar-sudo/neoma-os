@@ -5317,6 +5317,80 @@ __attribute__((noinline)) void browser_command(char*rest){
                        "(partitioned per site, third-party blocked)\n");
         return;
     }
+    if(!strcmp(sub,"suggest")){
+        /* Chromium omnibox lesson: one box, ranked local suggestions
+         * from bookmarks then history. Local only, no network, no
+         * query leaves the device. */
+        if(!*p){ kprintf("usage: browser suggest <text>\n"); return; }
+        int shown=0;
+        struct object*bo=obj_find("browser-bookmarks");
+        if(bo){
+            static char buf[1000]; br_copy(buf,sizeof buf,bo->content);
+            char*save=buf;
+            while(*save&&shown<8){
+                char*line=save;
+                while(*save&&*save!='\n') save++;
+                if(*save) *save++=0;
+                if(br_contains_ci(line,p)){
+                    char*tab=strchr(line,'\t'); if(tab) *tab=0;
+                    kprintf("  [bookmark] %s\n",line); shown++;
+                }
+            }
+        }
+        for(int i=hist_entry_count-1;i>=0&&shown<8;i--){
+            if(br_contains_ci(hist_entries[i].url,p)||
+               br_contains_ci(hist_entries[i].title,p)){
+                kprintf("  [history] %s\n    %s\n",
+                        hist_entries[i].title,hist_entries[i].url);
+                shown++;
+            }
+        }
+        if(!shown) kprintf("browser: no suggestions for '%s'\n",p);
+        return;
+    }
+    if(!strcmp(sub,"session")){
+        /* Chromium session restore lesson: persist open tab URLs,
+         * private tabs excluded, restore is explicit not automatic. */
+        char*arg=br_next_tok(&p);
+        if(arg&&!strcmp(arg,"save")){
+            static char buf[1000]; int len=0,n=0; buf[0]=0;
+            for(int i=0;i<BR_MAX_TABS;i++){
+                if(!tabs[i].used||tabs[i].private_tab||!tabs[i].url[0])
+                    continue;
+                char line[440];
+                snprintf(line,sizeof line,"%s\t%s\n",tabs[i].url,
+                         tabs[i].title);
+                if(len+(int)strlen(line)>=990) break;
+                len=br_cat(buf,sizeof buf,len,line); n++;
+            }
+            obj_replace(PR_USER,"browser-session","browser session",buf);
+            obj_sync();
+            kprintf("browser: session saved, %d tab(s), private excluded\n",n);
+        } else if(arg&&!strcmp(arg,"restore")){
+            struct object*o=obj_find("browser-session");
+            if(!o||!o->content[0]){
+                kprintf("browser: no saved session\n"); return;
+            }
+            static char buf[1000]; br_copy(buf,sizeof buf,o->content);
+            char*save=buf; int n=0;
+            while(*save&&n<BR_MAX_TABS){
+                char*line=save;
+                while(*save&&*save!='\n') save++;
+                if(*save) *save++=0;
+                char*tab=strchr(line,'\t'); if(tab) *tab=0;
+                if(!line[0]) continue;
+                if(n>0) browser_tab_new(0);
+                int rc=browser_navigate(line);
+                kprintf("  restored %s (rc=%d)\n",line,rc); n++;
+            }
+            kprintf("browser: session restored, %d tab(s)\n",n);
+        } else {
+            struct object*o=obj_find("browser-session");
+            kprintf("%s",o&&o->content[0]?o->content:
+                    "browser: no saved session\n");
+        }
+        return;
+    }
     if(!strcmp(sub,"history")){
         if(*p){
             static char out[2048];

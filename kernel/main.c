@@ -63,7 +63,7 @@ void kmain(struct boot_info*bi){
     boot_log("paging","identity map, 4 MiB pages, WP on");
 
     heap_init();
-    boot_log("kernel heap","8 MiB free-list at 16 MiB");
+    boot_log("kernel heap","8 MiB free-list at 20 MiB");
 
     sched_init();
     gdt_init();
