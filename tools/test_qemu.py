@@ -715,8 +715,12 @@ def main():
            name="AI assistant natural-language launch")
     vm.cmd("desktop ask hello noema", "AI assistant handling",
            name="AI assistant asks local model")
+    # Poll to a deadline, not a fixed count: on slow CI hosts the
+    # local model plus a full desktop redraw takes far longer than
+    # locally. The assertion is unchanged (busy must clear).
     ai_done = False
-    for _ in range(40):
+    deadline = time.time() + 120
+    while time.time() < deadline:
         out = vm.desktop_status()
         if "ai_busy=0" in out:
             ai_done = True
@@ -737,13 +741,21 @@ def main():
         gx, gy, gw, gh, gpid = map(int, m.groups())
         vm.click(gx + 80, gy + 80)
         check("WASM window receives real mouse click",
-              vm.expect("[gui-hello] click at", 15))
+              vm.expect("[gui-hello] click at", 30))
         vm.cmd(f"wasm stop {gpid}", "stopped wasm-gui-hello",
                name="WASM GUI app terminated", timeout=15)
-        time.sleep(0.5)
-        out = vm.desktop_status()
-        check("window cleaned up after app death",
-              "gui-hello (WASM)" not in out)
+        # Cleanup runs in the GUI task; poll until a real status
+        # reply shows the window gone (an empty/stale reply must
+        # not satisfy this), with a CI-slow deadline.
+        cleaned = False
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            out = vm.desktop_status()
+            if "windows" in out and "gui-hello (WASM)" not in out:
+                cleaned = True
+                break
+            time.sleep(0.5)
+        check("window cleaned up after app death", cleaned)
     vm.cmd("echo desktop-survives", "desktop-survives",
            name="desktop/kernel survive WASM app termination")
     # ---- networking subsystem ----

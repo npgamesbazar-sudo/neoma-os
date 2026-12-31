@@ -3441,19 +3441,29 @@ static void GUI_COLD ai_click(struct window*w,int lx,int ly,int cw,int ch){
 }
 static void ai_poll(struct window*w){
     if(!w->ai_busy) return;
-    char chunk[128];
-    int done=0;
-    int n=ai_recv_chunk(gui_pid,chunk,sizeof chunk,0,&done);
-    if(n>0){
-        chunk[n]=0;
-        ai_append(w,chunk);
-    } else if(n==-1){
-        ai_append(w,"\n");
-        w->ai_busy=0;
-        /* completion is visible in the transcript; no toast */
-    } else if(n==-2){
-        ai_append(w,"\n[service died; monitor will restart it]\n");
-        w->ai_busy=0;
+    /* Drain every queued chunk, not one per frame: on a slow
+     * (TCG/CI) host a full premium redraw between chunks left the
+     * END message queued behind up to 160 tokens, so ai_busy
+     * stayed set long after generation finished and starved the
+     * WASM click/cleanup checks that follow in the suite. */
+    for(int i=0;i<256&&w->ai_busy;i++){
+        char chunk[128];
+        int done=0;
+        int n=ai_recv_chunk(gui_pid,chunk,sizeof chunk,0,&done);
+        if(n>0){
+            chunk[n]=0;
+            ai_append(w,chunk);
+            dirty=1;
+        } else if(n==-1){
+            ai_append(w,"\n");
+            w->ai_busy=0;
+            dirty=1;
+            /* completion is visible in the transcript; no toast */
+        } else if(n==-2){
+            ai_append(w,"\n[service died; monitor will restart it]\n");
+            w->ai_busy=0;
+            dirty=1;
+        } else break;               /* nothing queued yet */
     }
 }
 
@@ -4490,9 +4500,17 @@ void gui_task(void*arg){
         for(int i=0;i<MAX_WINDOWS;i++)
             if(windows[i].used&&!windows[i].minimized&&
                ticks-windows[i].anim_tick<14) dirty=1;
-        if(dirty||had){
+        /* Bound compositor CPU: a full premium redraw on slow
+         * TCG hosts can take longer than the tick interval that
+         * re-dirties it (terminal/monitor/animation), so the GUI
+         * task redrew back-to-back and starved the AI service and
+         * WASM cells. Input still redraws immediately; periodic
+         * redraws coalesce to at most one frame per 5 ticks. */
+        static u32 last_frame_tick;
+        if(had||(dirty&&ticks-last_frame_tick>=5)){
             draw_desktop_gui();
             dirty=0;
+            last_frame_tick=ticks;
         }
         sleep_ticks(2);
     }
